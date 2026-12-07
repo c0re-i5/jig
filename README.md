@@ -38,7 +38,10 @@ Exit status is `0` for a halt (`BKPT` or a configured halt address), `1` for a f
 ```text
 src/rehost/
   backends/         CpuBackend, plus Unicorn Cortex-M, QEMU Cortex-M, Renode Cortex-M, and Unicorn RV32
-  peripherals/      plugin registry plus UART, GPIO, SysTick, timer, register block, bit-band
+  peripherals/      plugin registry plus UART, GPIO, SysTick, timer, register block, bit-band, DWT, STM32F4
+  chips/            part profiles (stm32f405, stm32f407, stm32f429) layered on those behaviors
+  svd.py            CMSIS-SVD loader (names and reset values; behavior stays in the chip model)
+  poll.py           deterministic satisfaction of a spin on an unmodeled register
   fixtures/         Thumb and RV32I assemblers and the synthetic programs
   modbus.py         Modbus RTU framing on the existing UART plugin
   serial.py         line-oriented UART RX injection
@@ -52,8 +55,8 @@ src/rehost/
   forkserver.py     AFL++ persistent-mode forkserver
   triage.py         fault class, bucket id, crash report
   cli.py
-examples/           fixture sources, the STM32F4 map, and the P2IM smoke maps
-tests/
+examples/           fixture sources, the STM32F4 map, a generic F407 board, and the P2IM smoke maps
+tests/              includes tests/fw/stm32f407, a small boot image built with ARM GCC
 ```
 
 ## Architecture
@@ -96,6 +99,31 @@ flowchart TD
 ```
 
 `Machine` is the object that ties these together. It asks the backend to map pages, execute, and read registers. It asks plugins what an MMIO load or store means. The Unicorn Cortex-M backend models the NVIC and exception entry in front of each instruction. The QEMU backend executes ordinary Thumb on `qemu-system-arm` and sends decoded plugin accesses through the same MMIO hooks; it does not take those NVIC exceptions. The Renode backend does the same kind of dispatch on `renode`'s monitor, on the `nrf52840` platform. The RV32 backend executes on Unicorn's RISC-V32 engine and sends plugin accesses through those same hooks. It has no interrupt controller. `jig-emu fuzz` and the AFL++ forkserver stay on Unicorn Cortex-M. Snapshots are plain data (register names, region bytes, plugin dicts, and the NVIC image). A QEMU, Renode, or RV32 run's NVIC image is empty. See [QEMU Cortex-M](#qemu-cortex-m), [Renode Cortex-M](#renode-cortex-m), and [RISC-V](#risc-v).
+
+## Adding a board
+
+A new controller should not need a Jig code change. Name the chip, point at an image you built, and list the pins and external devices that are actually wired. The profile brings up flash, SRAM, the peripheral windows, both bit-band aliases, SysTick, and DWT. [docs/adding-a-board.md](docs/adding-a-board.md) is the short version. `examples/stm32f407_generic.yaml` is the file:
+
+```yaml
+name: generic-f407
+arch: cortex-m
+chip: stm32f407
+cpu: cortex-m4f
+load:
+  base: 0x08000000
+pins:
+  - {name: led, port: C, pin: 13, level: 1}
+devices:
+  - {name: spi1_idle, kind: spi, peripheral: spi1, miso: 0xFF}
+run:
+  execution: block
+```
+
+`chip: stm32f405` and `chip: stm32f429` reuse the same F4 behaviors with different memories and idcodes. `cpu: cortex-m4f` selects the Unicorn CPU model and turns on lazy FPU stacking (EXC_RETURN bit 4, FPCCR). `run.execution: block` counts and clocks a basic block in one hook; `instruction` is the per-instruction hook. On a 16-nop loop here that was about 49,000 instructions/s against about 490,000, roughly ten times. `clock.virtual_us: true` makes one retired instruction one microsecond at the current SYSCLK (`instructions_per_us` raises that), and peripheral time holds while a handler is active so a fast timer cannot re-enter forever. SysTick and DWT CYCCNT use the same count.
+
+A spin on a register the model does not drive is satisfied and logged, for example `spinning on DAC.CR bit 0, satisfied after 8 reads`. The same image and the same threshold always produce the same value. An SVD you supply (`chip_config.svd`) names every register and supplies reset values the behavior does not already own. ST's SVD is under their own license and is not in this tree; the doc says where to get it.
+
+What is still board-side, not part of the chip model: the SPI NOR or panel behind a handshake, an I2C EEPROM's contents, an SD card, thermistor curves, and USB enumeration. The SPI, I2C, and ADC blocks answer the handshake (TXE, NACK, EOC) so boot can get past them.
 
 ## Run your own image
 

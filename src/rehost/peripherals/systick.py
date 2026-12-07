@@ -93,14 +93,38 @@ class SysTick(Peripheral):
         # CALIB is read-only.
         return
 
-    def consume_cpu_tick(self) -> bool:
-        """Step once if ``Machine`` is clocking this counter.
+    def consume_cpu_tick(self, cycles: int = 1) -> bool:
+        """Step ``cycles`` counts if ``Machine`` is clocking this counter.
 
-        Returns True on the edge that should pend the SysTick exception.
+        One cycle is the historical instruction step. A virtual clock passes
+        the dilation (several cycles per retired instruction). Returns True
+        when any of those counts raises the SysTick edge. The pending bit
+        stays set, so several wraps in one call still deliver one exception.
+        ``cycles == 1`` is the original single step.
         """
-        if not self.cpu_clock or not (self.ctrl & ENABLE):
+        if not self.cpu_clock or not (self.ctrl & ENABLE) or cycles <= 0:
             return False
-        return self._step()
+        if cycles == 1:
+            return self._step()
+        fired = False
+        remaining = cycles
+        while remaining:
+            if self.val == 0:
+                self.val = self.load & 0xFFFFFF
+                self.countflag = True
+                if self.ctrl & TICKINT:
+                    self.irq_pending = True
+                    fired = True
+                remaining -= 1
+                if self.val == 0:
+                    return fired
+                continue
+            if self.val > remaining:
+                self.val -= remaining
+                return fired
+            remaining -= self.val
+            self.val = 0
+        return fired
 
     def _step(self) -> bool:
         if self.val == 0:

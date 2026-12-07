@@ -106,13 +106,16 @@ class Timer(Peripheral):
         if word == self.cr_offset and (merged & (1 << self.enable_bit)) == 0:
             self._div = 0
 
-    def consume_cpu_tick(self) -> int | None:
-        """Count one instruction. Return ``irq`` when an enabled flag is newly set.
+    def consume_cpu_tick(self, steps: int = 1) -> int | None:
+        """Count ``steps`` instructions. Return ``irq`` when an enabled flag is newly set.
 
         The machine pends that line. A timer with no ``irq`` still sets flags
-        so firmware can poll them. The enable bit gates the counter.
+        so firmware can poll them. The enable bit gates the counter. One
+        step is one retired instruction, including inside a block hook that
+        retires several instructions together. Several elapsed periods in
+        one call still raise a single event.
         """
-        if not self.cpu_clock:
+        if not self.cpu_clock or steps <= 0:
             return None
         if (self._reg(self.cr_offset) & (1 << self.enable_bit)) == 0:
             return None
@@ -122,10 +125,10 @@ class Timer(Peripheral):
         if self._reg(self.sr_offset) & self._reg(self.dier_offset) & self._event_mask:
             self._div = 0
             return None
-        self._div += 1
+        self._div += steps
         if self._div < self.tick_every:
             return None
-        self._div = 0
+        self._div = self._div % self.tick_every
         return self._event()
 
     def _event(self) -> int | None:

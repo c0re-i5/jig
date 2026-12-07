@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tiny CMSIS-SVD written for the loader test. Not a vendor file. -->
+<device schemaVersion="1.1">
+  <name>TINY</name>
+  <width>32</width>
+  <resetValue>0</resetValue>
+  <peripherals>
+    <peripheral>
+      <name>RNG</name>
+      <baseAddress>0x50060800</baseAddress>
+      <addressBlock>
+        <offset>0</offset>
+        <size>0x400</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <registers>
+        <register>
+          <name>CR</name>
+          <addressOffset>0x00</addressOffset>
+          <resetValue>0x0</resetValue>
+          <fields>
+            <field>
+              <name>RNGEN</name>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>SR</name>
+          <addressOffset>0x04</addressOffset>
+          <resetValue>0x0</resetValue>
+          <fields>
+            <field>
+              <name>DRDY</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral derivedFrom="RNG">
+      <name>RNG2</name>
+      <baseAddress>0x50060C00</baseAddress>
+    </peripheral>
+  </peripherals>
+</device>

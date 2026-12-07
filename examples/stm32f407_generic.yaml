@@ -1,0 +1,50 @@
+# Generic STM32F407 board.
+#
+# The chip profile supplies flash, SRAM, CCM, the F4 peripheral windows,
+# both bit-band aliases, SysTick, and DWT. This file only names the part,
+# where a raw image is copied, and the pins and external devices the board
+# actually wires. There is no hand-written RCC or GPIO stub.
+#
+# Point --firmware at an image you built. The in-repo proof is the
+# synthetic boot in tests/fw/stm32f407, compiled by pytest.
+
+name: generic-f407
+description: >
+  STM32F407 with the built-in chip model. Pins and external devices are
+  the only board-specific lines.
+arch: cortex-m
+chip: stm32f407
+cpu: cortex-m4f
+
+load:
+  base: 0x08000000
+
+boot:
+  mode: vector
+  vector_base: 0x08000000
+
+clock:
+  # One retired instruction is one microsecond at the current SYSCLK.
+  # Leave this off for instruction-accurate cycle counts.
+  virtual_us: false
+
+pins:
+  - {name: led, port: C, pin: 13, level: 1}
+
+devices:
+  # MISO byte for a missing SPI NOR. Replace with a real device model
+  # when the board has one. I2C addresses in ack_addresses are present;
+  # every other address NACKs. ADC samples default to mid-scale.
+  - {name: spi1_idle, kind: spi, peripheral: spi1, miso: 0xFF}
+
+run:
+  # Block hooks are the fast path. instruction is the debug hook.
+  execution: block
+  timeout_ms: 2000
+  max_instructions: 2000000
+  halt_on_bkpt: true
+  trace_limit: 64
+
+poll:
+  enabled: true
+  threshold: 8

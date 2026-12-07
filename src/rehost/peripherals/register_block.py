@@ -132,8 +132,10 @@ class RegisterBlock(Peripheral):
     def read(self, offset: int, size: int) -> int:
         cell = self._cell_for(offset, size)
         if cell is None:
+            self.last_modeled = False
             self.log_unhandled("read", offset, size, None)
             return self.read_default & access_mask(size)
+        self.last_modeled = True
         return extract_field(self._shown(cell), offset, size, cell.offset)
 
     def write(self, offset: int, size: int, value: int) -> None:

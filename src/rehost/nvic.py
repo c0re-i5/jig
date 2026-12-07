@@ -29,15 +29,22 @@ Modeled
     BASEPRI. BASEPRI compares group priority and is disabled when its group
     field is 0. NMI is -2, HardFault is -1, and both are fixed.
 
+    IT blocks
+    An asynchronous exception waits until the predicated instructions have
+    finished. The extent is the byte range after the ``IT`` encoding, not a
+    count of code-hook calls: Unicorn does not call the hook for a predicate
+    that fails, and it does not expose ITSTATE in xPSR. Redirecting PC
+    between the predicated instructions does not stick on this backend, and
+    the stacked xPSR would be read back as data.
+
     Not modeled
-    Taking an asynchronous exception in the middle of an IT block. The block
-    runs to completion and the pending exception is taken on the next
-    instruction. Redirecting PC between the predicated instructions does not
-    stick on this backend, and the stacked xPSR would be read back as data.
     Tail-chaining and late arrival. A new exception taken as another returns is
     unstacked and then stacked again, so register state matches the architecture
     and the stack pointer briefly moves back up.
-    Lazy floating-point stacking. An EXC_RETURN with bit 4 clear stops the run.
+    Lazy floating-point stacking when the backend was not built with an FPU
+    (``cpu`` omitted, or a part without one). An EXC_RETURN with bit 4 clear
+    stops that run. With an FPU cpu the extended frame, FPCCR lazy state, and
+    EXC_RETURN bit 4 are modeled.
     v8-M stack-limit registers and security extensions.
     Priority bits narrower than 8. Unimplemented low bits on a real core read
     as zero; here all eight bits are writable.
@@ -99,6 +106,15 @@ _STIR = 0xE000EF00
 _SYSTICK_LO = 0xE000E010
 _SYSTICK_HI = 0xE000E020
 _CPUID_VALUE = 0x410FC231  # Cortex-M3 r0p1, a generic v7-M identity.
+_CPACR = 0xE000ED88
+_FPCCR = 0xE000EF34
+_FPCAR = 0xE000EF38
+_FPDSCR = 0xE000EF3C
+_MVFR0 = 0xE000EF40
+_MVFR1 = 0xE000EF44
+_MVFR0_VALUE = 0x10110021
+_MVFR1_VALUE = 0x11000011
+_FP_READY = (1 << 8) | (1 << 6) | (1 << 5) | (1 << 4)
 
 _SHPR_BYTES = {
     1: (4, 5, 6, None),
@@ -119,6 +135,12 @@ _WORD_OWNERS = {
     "shpr3",
     "shcsr",
     "stir",
+    "cpacr",
+    "fpccr",
+    "fpcar",
+    "fpdscr",
+    "mvfr0",
+    "mvfr1",
 }
 
 
@@ -137,8 +159,10 @@ class CoreView(Protocol):
 class Nvic:
     """NVIC plus the SCB registers that exception delivery consults."""
 
-    def __init__(self, core: CoreView) -> None:
+    def __init__(self, core: CoreView, *, fpu: bool = False, cpuid: int = _CPUID_VALUE) -> None:
         self.core = core
+        self.fpu = bool(fpu)
+        self.cpuid_value = cpuid & 0xFFFFFFFF
         self.fault: str | None = None
         self.reset()
 
@@ -158,16 +182,26 @@ class Nvic:
         self.scr = 0
         self.shcsr = 0
         self.fault = None
+        self.fpca = False
+        self.fpccr = 0xC0000000 if self.fpu else 0
+        self.fpcar = 0
+        self.fpdscr = 0
+        self.cpacr = 0
         # AIRCR.SYSRESETREQ or VECTRESET, consumed by the machine on the next
         # instruction. Not a fault: the core resets and execution continues
         # unless the machine file asked to halt.
         self.reset_request: str | None = None
-        # Instructions still inside an IT block. Asynchronous entry waits.
+        # Instructions still inside an IT block. Asynchronous entry waits
+        # until ``it_end``, the address of the first instruction after the
+        # predicated ones. ``it_remaining`` is the count those instructions
+        # started with, kept for snapshots; the address is what entry uses,
+        # because a failed predicate never reaches ``service``.
         self.it_remaining = 0
+        self.it_end = 0
 
     def snapshot_state(self) -> dict:
         """Plain data for a machine snapshot. Keys stay JSON-friendly."""
-        return {
+        state = {
             "vtor": self.vtor,
             "prigroup": self.prigroup,
             "ccr": self.ccr,
@@ -182,7 +216,17 @@ class Nvic:
             "priority": list(self.external_priority),
             "shpr": {str(exc): self.shpr[exc] for exc in _SHPR_EXCEPTIONS},
             "it_remaining": self.it_remaining,
+            "it_end": self.it_end,
         }
+        if self.fpu:
+            state["fpu"] = {
+                "fpca": self.fpca,
+                "fpccr": self.fpccr,
+                "fpcar": self.fpcar,
+                "fpdscr": self.fpdscr,
+                "cpacr": self.cpacr,
+            }
+        return state
 
     def restore_state(self, state: dict) -> None:
         """Replace NVIC state. An empty mapping is a reset."""
@@ -228,6 +272,15 @@ class Nvic:
         self.it_remaining = int(state.get("it_remaining", 0))
         if self.it_remaining < 0 or self.it_remaining > 4:
             raise MachineError(f"nvic it_remaining {self.it_remaining} is out of range")
+        self.it_end = int(state.get("it_end", 0)) & 0xFFFFFFFF
+        fpu_state = state.get("fpu")
+        if self.fpu and isinstance(fpu_state, dict):
+            self.fpca = bool(fpu_state.get("fpca", False))
+            self.fpccr = int(fpu_state.get("fpccr", 0xC0000000)) & 0xFFFFFFFF
+            self.fpcar = int(fpu_state.get("fpcar", 0)) & 0xFFFFFFFF
+            self.fpdscr = int(fpu_state.get("fpdscr", 0)) & 0xFFFFFFFF
+            self.cpacr = int(fpu_state.get("cpacr", 0)) & 0x00F00000
+            self._mirror_fpca()
 
     def pend(self, exc: int) -> None:
         """Latch a system exception, or an external exception number."""
@@ -256,37 +309,60 @@ class Nvic:
         """
         if self.fault:
             return STOP
+        address &= 0xFFFFFFFE
         try:
             first = self._half(address)
         except BackendError as exc:
             self.fault = f"could not read instruction at {address:#x}: {exc}"
             return STOP
-        in_it = self.it_remaining > 0
-        if in_it:
-            self.it_remaining -= 1
+        # A failed IT predicate is not hooked, so a countdown of calls drifts
+        # and the next hooked instruction can still be inside the block.
+        # The byte range does not move when a predicate is skipped.
+        inside = bool(self.it_end) and address < self.it_end
+        if inside:
+            if self.it_remaining:
+                self.it_remaining -= 1
+        else:
+            self.it_end = 0
+            self.it_remaining = 0
         if first in (_WFI, _WFE):
-            exc_num = None if in_it else self.select_exception()
+            exc_num = None if inside else self.select_exception()
             if exc_num is not None:
                 # The hint completes; the stacked PC is the following instruction.
                 self.enter(exc_num, (address + 2) & 0xFFFFFFFF)
                 return STOP if self.fault else REDIRECT
             self._write_pc((address + 2) & 0xFFFFFFFF)
             return SKIP
-        if not in_it:
+        if not inside:
             exc_num = self.select_exception()
             if exc_num is not None:
-                self.enter(exc_num, address & ~1)
+                self.enter(exc_num, address)
                 return STOP if self.fault else REDIRECT
         outcome = self._try_exception_return(address, first)
         if self.fault:
             return STOP
         if outcome is not None:
             return outcome
-        if not in_it:
+        if not inside:
             length = _it_block_length(first)
             if length:
-                self.it_remaining = length
+                self._arm_it_block(address, length)
         return RETIRE
+
+    def _arm_it_block(self, address: int, count: int) -> None:
+        """Remember the predicated instructions that follow ``IT`` at ``address``."""
+        cursor = (address + 2) & 0xFFFFFFFF
+        for _ in range(count):
+            try:
+                half = self._half(cursor)
+            except BackendError:
+                self.it_end = 0
+                self.it_remaining = 0
+                return
+            step = 4 if _is_thumb32(half) else 2
+            cursor = (cursor + step) & 0xFFFFFFFF
+        self.it_end = cursor
+        self.it_remaining = count
 
     def request_exception(self, exc: int, return_pc: int) -> None:
         """Take a synchronous exception, escalating to HardFault or lockup."""
@@ -300,6 +376,10 @@ class Nvic:
 
     def enter(self, exc: int, return_pc: int) -> None:
         """Stack the integer frame and branch to the vector."""
+        # Exception entry clears ITSTATE. A handler must not inherit the
+        # thread's predicated range.
+        self.it_end = 0
+        self.it_remaining = 0
         if exc in self.active:
             self.fault = f"lockup: exception {exc} is already active"
             return
@@ -314,13 +394,17 @@ class Nvic:
             exc_return = 0xFFFFFFFD
         else:
             exc_return = 0xFFFFFFF9
+        extended = self._extended_frame()
+        if extended:
+            exc_return &= ~0x10
         bank = "psp" if use_psp else "msp"
         sp = self._align_bank(bank)
         vector = self._read_vector(exc)
         if vector is None:
             return
         align = 1 if (self.ccr & (1 << 9)) and (sp & 0x4) else 0
-        frame = (sp - (4 * align) - 32) & 0xFFFFFFFF
+        frame_bytes = 0x68 if extended else 32
+        frame = (sp - (4 * align) - frame_bytes) & 0xFFFFFFFF
         stacked_xpsr = (xpsr & ~(1 << 9)) | (align << 9)
         blob = struct.pack(
             "<8I",
@@ -337,6 +421,8 @@ class Nvic:
             self.core.write_mem(frame, blob)
         except BackendError as exc_err:
             self.fault = f"exception {exc} could not stack at {frame:#x}: {exc_err}"
+            return
+        if extended and not self._open_fp_frame(frame, in_handler=in_handler, control=control):
             return
         if use_psp:
             self.core.write_reg("psp", frame)
@@ -387,7 +473,20 @@ class Nvic:
         if (stacked & (1 << 24)) == 0:
             self.fault = "exception return stacked xPSR.T is clear"
             return
-        new_sp = (sp + 32 + (4 if (stacked & (1 << 9)) else 0)) & 0xFFFFFFFF
+        extended = self.fpu and (exc_return & 0x10) == 0
+        if extended:
+            if self.fpccr & 1:
+                # Lazy slot was reserved and never written. The live S
+                # registers are still the caller's.
+                self.fpccr &= ~1
+            elif not self._read_fp_context((sp + 32) & 0xFFFFFFFF):
+                return
+            self.fpca = True
+        else:
+            self.fpca = False
+        self._mirror_fpca()
+        frame_bytes = 0x68 if extended else 32
+        new_sp = (sp + frame_bytes + (4 if (stacked & (1 << 9)) else 0)) & 0xFFFFFFFF
         for name, value in (
             ("r0", r0),
             ("r1", r1),
@@ -497,7 +596,7 @@ class Nvic:
         """None when ``value`` is a basic integer EXC_RETURN we can perform."""
         if (value & 0xFFFFFFE0) != 0xFFFFFFE0:
             return f"invalid EXC_RETURN {value:#x}"
-        if (value & 0x10) == 0:
+        if (value & 0x10) == 0 and not self.fpu:
             return (
                 "EXC_RETURN requests an extended floating-point stack frame, "
                 "which is not modeled"
@@ -507,6 +606,112 @@ class Nvic:
         if (value & 0x8) == 0 and (value & 0x4):
             return f"invalid EXC_RETURN {value:#x}"
         return None
+
+    def on_fp_instruction(self) -> None:
+        """Stack a lazy FP frame, then mark the current context as using the FPU.
+
+        Called before a coprocessor instruction retires. The first such
+        instruction after an exception with LSPACT set writes S0-S15 and
+        FPSCR to FPCAR. Later ones only keep FPCA set.
+        """
+        if not self.fpu or self.fault:
+            return
+        if self.fpccr & 1:
+            if not self._write_fp_context(self.fpcar):
+                return
+            self.fpccr &= ~1
+        if not self.fpca:
+            self.fpca = True
+            self._mirror_fpca()
+
+    def _extended_frame(self) -> bool:
+        if not self.fpu or not self.fpca:
+            return False
+        return bool(self.fpccr & (1 << 31))
+
+    def _open_fp_frame(self, frame: int, *, in_handler: bool, control: int) -> bool:
+        self.fpcar = (frame + 0x20) & 0xFFFFFFFF
+        fpccr = self.fpccr & ~((1 << 3) | (1 << 1) | 1)
+        if not in_handler:
+            fpccr |= 1 << 3
+        if control & 1:
+            fpccr |= 1 << 1
+        if fpccr & (1 << 30):
+            fpccr |= 1
+            self.fpccr = fpccr
+        else:
+            self.fpccr = fpccr
+            if not self._write_fp_context(self.fpcar):
+                return False
+        self.fpca = False
+        self._mirror_fpca()
+        return True
+
+    def _write_fp_context(self, address: int) -> bool:
+        if not hasattr(self.core, "read_sreg"):
+            self.fault = "floating-point context requested but the CPU has no S registers"
+            return False
+        try:
+            words = [int(self.core.read_sreg(index)) & 0xFFFFFFFF for index in range(16)]
+            words.append(int(self.core.read_fpscr()) & 0xFFFFFFFF)
+            words.append(0)
+            self.core.write_mem(address & 0xFFFFFFFF, struct.pack("<18I", *words))
+        except (BackendError, AttributeError) as exc:
+            self.fault = f"could not stack floating-point context at {address:#x}: {exc}"
+            return False
+        return True
+
+    def _read_fp_context(self, address: int) -> bool:
+        if not hasattr(self.core, "write_sreg"):
+            self.fault = "floating-point context requested but the CPU has no S registers"
+            return False
+        try:
+            blob = self.core.read_mem(address & 0xFFFFFFFF, 68)
+        except BackendError as exc:
+            self.fault = f"could not unstack floating-point context at {address:#x}: {exc}"
+            return False
+        if len(blob) != 68:
+            self.fault = f"could not unstack floating-point context at {address:#x}"
+            return False
+        words = struct.unpack("<17I", blob[:68])
+        try:
+            for index, value in enumerate(words[:16]):
+                self.core.write_sreg(index, value)
+            self.core.write_fpscr(words[16])
+        except (BackendError, AttributeError) as exc:
+            self.fault = f"could not restore floating-point registers: {exc}"
+            return False
+        return True
+
+    def _mirror_fpca(self) -> None:
+        try:
+            control = self.core.read_reg("control") & 0xFFFFFFFF
+        except (BackendError, KeyError, AttributeError):
+            return
+        if self.fpca:
+            control |= 0x4
+        else:
+            control &= ~0x4
+        try:
+            self.core.write_reg("control", control)
+        except (BackendError, KeyError, AttributeError):
+            return
+
+    def _apply_cpacr(self, bits: int, mask: int) -> None:
+        writable = mask & 0x00F00000
+        self.cpacr = (self.cpacr & ~writable) | (bits & writable)
+
+    def _apply_fpccr(self, bits: int, mask: int) -> None:
+        writable = mask & ((1 << 31) | (1 << 30))
+        self.fpccr = (self.fpccr & ~writable) | (bits & writable)
+
+    def _apply_fpcar(self, bits: int, mask: int) -> None:
+        writable = mask & 0xFFFFFFF8
+        self.fpcar = (self.fpcar & ~writable) | (bits & writable)
+
+    def _apply_fpdscr(self, bits: int, mask: int) -> None:
+        writable = mask & 0xFC000000
+        self.fpdscr = (self.fpdscr & ~writable) | (bits & writable)
 
     def _execution_priority(self) -> int:
         primask = self.core.read_reg("primask") & 1
@@ -774,13 +979,37 @@ class Nvic:
             return "shcsr"
         if _STIR <= address < _STIR + 4:
             return "stir"
+        if self.fpu and _CPACR <= address < _CPACR + 4:
+            return "cpacr"
+        if self.fpu and _FPCCR <= address < _FPCCR + 4:
+            return "fpccr"
+        if self.fpu and _FPCAR <= address < _FPCAR + 4:
+            return "fpcar"
+        if self.fpu and _FPDSCR <= address < _FPDSCR + 4:
+            return "fpdscr"
+        if self.fpu and _MVFR0 <= address < _MVFR0 + 4:
+            return "mvfr0"
+        if self.fpu and _MVFR1 <= address < _MVFR1 + 4:
+            return "mvfr1"
         return None
 
     def _read_word(self, owner: str, ipsr: int) -> int:
         if owner == "ictr":
             return (NUM_EXTERNAL // 32) - 1
         if owner == "cpuid":
-            return _CPUID_VALUE
+            return self.cpuid_value
+        if owner == "cpacr":
+            return self.cpacr & 0x00F00000
+        if owner == "fpccr":
+            return (self.fpccr | _FP_READY) & 0xFFFFFFFF
+        if owner == "fpcar":
+            return self.fpcar & ~0x7
+        if owner == "fpdscr":
+            return self.fpdscr
+        if owner == "mvfr0":
+            return _MVFR0_VALUE if self.fpu else 0
+        if owner == "mvfr1":
+            return _MVFR1_VALUE if self.fpu else 0
         if owner == "icsr":
             return self._read_icsr(ipsr)
         if owner == "vtor":
@@ -840,6 +1069,20 @@ class Nvic:
             return
         if owner == "stir":
             self._write_masked(_STIR, address, size, value, self._apply_stir)
+            return
+        if owner == "cpacr":
+            self._write_masked(_CPACR, address, size, value, self._apply_cpacr)
+            return
+        if owner == "fpccr":
+            self._write_masked(_FPCCR, address, size, value, self._apply_fpccr)
+            return
+        if owner == "fpcar":
+            self._write_masked(_FPCAR, address, size, value, self._apply_fpcar)
+            return
+        if owner == "fpdscr":
+            self._write_masked(_FPDSCR, address, size, value, self._apply_fpdscr)
+            return
+        if owner in {"mvfr0", "mvfr1"}:
             return
         if owner == "icsr":
             self._write_masked(_ICSR, address, size, value, self._apply_icsr)

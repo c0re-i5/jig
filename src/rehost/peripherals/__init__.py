@@ -3,9 +3,11 @@
 
 from rehost.peripherals.base import Peripheral
 from rehost.peripherals.bitband import Bitband
+from rehost.peripherals.dwt import Dwt
 from rehost.peripherals.gpio import Gpio
 from rehost.peripherals.register_block import RegisterBlock
 from rehost.peripherals.registry import available_plugins, create_peripheral, register
+from rehost.peripherals import stm32f4 as _stm32f4  # noqa: F401  (plugin registration)
 from rehost.peripherals.systick import SysTick
 from rehost.peripherals.timer import Timer
 from rehost.peripherals.uart import Uart
