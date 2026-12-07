@@ -29,11 +29,15 @@ Modeled
     BASEPRI. BASEPRI compares group priority and is disabled when its group
     field is 0. NMI is -2, HardFault is -1, and both are fixed.
 
+    IT blocks
+    An asynchronous exception waits until the predicated instructions have
+    finished. The extent is the byte range after the ``IT`` encoding, not a
+    count of code-hook calls: Unicorn does not call the hook for a predicate
+    that fails, and it does not expose ITSTATE in xPSR. Redirecting PC
+    between the predicated instructions does not stick on this backend, and
+    the stacked xPSR would be read back as data.
+
     Not modeled
-    Taking an asynchronous exception in the middle of an IT block. The block
-    runs to completion and the pending exception is taken on the next
-    instruction. Redirecting PC between the predicated instructions does not
-    stick on this backend, and the stacked xPSR would be read back as data.
     Tail-chaining and late arrival. A new exception taken as another returns is
     unstacked and then stacked again, so register state matches the architecture
     and the stack pointer briefly moves back up.
@@ -187,8 +191,13 @@ class Nvic:
         # instruction. Not a fault: the core resets and execution continues
         # unless the machine file asked to halt.
         self.reset_request: str | None = None
-        # Instructions still inside an IT block. Asynchronous entry waits.
+        # Instructions still inside an IT block. Asynchronous entry waits
+        # until ``it_end``, the address of the first instruction after the
+        # predicated ones. ``it_remaining`` is the count those instructions
+        # started with, kept for snapshots; the address is what entry uses,
+        # because a failed predicate never reaches ``service``.
         self.it_remaining = 0
+        self.it_end = 0
 
     def snapshot_state(self) -> dict:
         """Plain data for a machine snapshot. Keys stay JSON-friendly."""
@@ -207,6 +216,7 @@ class Nvic:
             "priority": list(self.external_priority),
             "shpr": {str(exc): self.shpr[exc] for exc in _SHPR_EXCEPTIONS},
             "it_remaining": self.it_remaining,
+            "it_end": self.it_end,
         }
         if self.fpu:
             state["fpu"] = {
@@ -262,6 +272,7 @@ class Nvic:
         self.it_remaining = int(state.get("it_remaining", 0))
         if self.it_remaining < 0 or self.it_remaining > 4:
             raise MachineError(f"nvic it_remaining {self.it_remaining} is out of range")
+        self.it_end = int(state.get("it_end", 0)) & 0xFFFFFFFF
         fpu_state = state.get("fpu")
         if self.fpu and isinstance(fpu_state, dict):
             self.fpca = bool(fpu_state.get("fpca", False))
@@ -298,37 +309,60 @@ class Nvic:
         """
         if self.fault:
             return STOP
+        address &= 0xFFFFFFFE
         try:
             first = self._half(address)
         except BackendError as exc:
             self.fault = f"could not read instruction at {address:#x}: {exc}"
             return STOP
-        in_it = self.it_remaining > 0
-        if in_it:
-            self.it_remaining -= 1
+        # A failed IT predicate is not hooked, so a countdown of calls drifts
+        # and the next hooked instruction can still be inside the block.
+        # The byte range does not move when a predicate is skipped.
+        inside = bool(self.it_end) and address < self.it_end
+        if inside:
+            if self.it_remaining:
+                self.it_remaining -= 1
+        else:
+            self.it_end = 0
+            self.it_remaining = 0
         if first in (_WFI, _WFE):
-            exc_num = None if in_it else self.select_exception()
+            exc_num = None if inside else self.select_exception()
             if exc_num is not None:
                 # The hint completes; the stacked PC is the following instruction.
                 self.enter(exc_num, (address + 2) & 0xFFFFFFFF)
                 return STOP if self.fault else REDIRECT
             self._write_pc((address + 2) & 0xFFFFFFFF)
             return SKIP
-        if not in_it:
+        if not inside:
             exc_num = self.select_exception()
             if exc_num is not None:
-                self.enter(exc_num, address & ~1)
+                self.enter(exc_num, address)
                 return STOP if self.fault else REDIRECT
         outcome = self._try_exception_return(address, first)
         if self.fault:
             return STOP
         if outcome is not None:
             return outcome
-        if not in_it:
+        if not inside:
             length = _it_block_length(first)
             if length:
-                self.it_remaining = length
+                self._arm_it_block(address, length)
         return RETIRE
+
+    def _arm_it_block(self, address: int, count: int) -> None:
+        """Remember the predicated instructions that follow ``IT`` at ``address``."""
+        cursor = (address + 2) & 0xFFFFFFFF
+        for _ in range(count):
+            try:
+                half = self._half(cursor)
+            except BackendError:
+                self.it_end = 0
+                self.it_remaining = 0
+                return
+            step = 4 if _is_thumb32(half) else 2
+            cursor = (cursor + step) & 0xFFFFFFFF
+        self.it_end = cursor
+        self.it_remaining = count
 
     def request_exception(self, exc: int, return_pc: int) -> None:
         """Take a synchronous exception, escalating to HardFault or lockup."""
@@ -342,6 +376,10 @@ class Nvic:
 
     def enter(self, exc: int, return_pc: int) -> None:
         """Stack the integer frame and branch to the vector."""
+        # Exception entry clears ITSTATE. A handler must not inherit the
+        # thread's predicated range.
+        self.it_end = 0
+        self.it_remaining = 0
         if exc in self.active:
             self.fault = f"lockup: exception {exc} is already active"
             return

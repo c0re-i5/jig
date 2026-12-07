@@ -329,6 +329,171 @@ def test_firmware_boots_through_clocks_systick_and_fpu(tmp_path: Path, execution
     assert "spinning on DAC.CR bit 0, satisfied after 8 reads" in caplog.text
 
 
+def _timer_isr_source() -> str:
+    """Thread counts to 8. IRQ 0's handler burns longer than the timer period."""
+    lines = [
+        ".word 0x20001000",
+        ".thumb_word reset",
+    ]
+    for exc in range(2, 16):
+        lines.append(".word 0")
+    lines.append(".thumb_word irq")
+    lines.append(
+        """
+        reset:
+            movw r0, #0xe100
+            movt r0, #0xe000
+            movs r1, #1
+            str r1, [r0, #0]
+            movw r0, #0
+            movt r0, #0x4000
+            movs r1, #4
+            str r1, [r0, #44]
+            movs r1, #1
+            str r1, [r0, #12]
+            str r1, [r0, #0]
+            movs r7, #0
+        loop:
+            adds r7, #1
+            movw r5, #0
+            movt r5, #0x2000
+            str r7, [r5, #0]
+            cmp r7, #8
+            bne loop
+            bkpt #0
+        irq:
+            movw r5, #0
+            movt r5, #0x2000
+            ldr r6, [r5, #4]
+            adds r6, #1
+            str r6, [r5, #4]
+            movw r0, #0
+            movt r0, #0x4000
+            movs r1, #0
+            str r1, [r0, #16]
+            movs r6, #40
+        burn:
+            subs r6, #1
+            bne burn
+            bx lr
+        """
+    )
+    return "\n".join(lines)
+
+
+def test_virtual_time_lets_the_thread_run_between_timer_irqs():
+    """A timer faster than its ISR must not starve the thread.
+
+    One instruction per virtual microsecond makes a short period wrap
+    again before the handler returns. Holding the clock while the handler
+    is active leaves a single pending event, and the thread reaches its
+    counter. Turning the hold off is the storm.
+    """
+    from rehost.fixtures.assemble import assemble_image
+
+    source = _timer_isr_source()
+
+    def run(hold: bool | None) -> Machine:
+        clock: dict = {
+            "virtual_us": True,
+            "cpu_hz": 1_000_000,
+            "instructions_per_us": 1,
+        }
+        if hold is not None:
+            clock["hold_in_handler"] = hold
+        config = parse_config(
+            {
+                "name": "timer-storm",
+                "arch": "cortex-m",
+                "memory": [
+                    {"name": "flash", "base": 0, "size": 0x1000, "perms": "rx"},
+                    {"name": "sram", "base": 0x20000000, "size": 0x1000, "perms": "rw"},
+                    {
+                        "name": "tim2",
+                        "base": 0x40000000,
+                        "size": 0x400,
+                        "perms": "rw",
+                        "peripheral": "stm32_tim",
+                        "config": {"irq": 0, "bits": 16},
+                    },
+                ],
+                "boot": {"mode": "vector", "vector_base": 0},
+                "run": {
+                    "timeout_ms": 2000,
+                    "max_instructions": 2000,
+                    "halt_on_bkpt": True,
+                    "execution": "instruction",
+                },
+                "clock": clock,
+            }
+        )
+        machine = Machine(config)
+        image, _labels = assemble_image(source)
+        machine.load_image(image)
+        return machine
+
+    held = run(None)
+    held_result = held.run()
+    assert held_result.status == "halted", held_result.detail
+    assert held.read_u32(0x20000000) == 8
+    isrs = held.read_u32(0x20000004)
+    assert 1 <= isrs <= 40
+
+    storm = run(False)
+    storm_result = storm.run()
+    assert storm_result.status == "instruction_limit", storm_result.detail
+    assert storm.read_u32(0x20000000) == 0
+    assert storm.read_u32(0x20000004) > isrs
+
+
+def test_instructions_per_us_slows_virtual_timers():
+    from rehost.fixtures.assemble import assemble_image
+
+    source = _timer_isr_source()
+
+    def isr_count(per_us: int) -> int:
+        config = parse_config(
+            {
+                "name": "timer-rate",
+                "arch": "cortex-m",
+                "memory": [
+                    {"name": "flash", "base": 0, "size": 0x1000, "perms": "rx"},
+                    {"name": "sram", "base": 0x20000000, "size": 0x1000, "perms": "rw"},
+                    {
+                        "name": "tim2",
+                        "base": 0x40000000,
+                        "size": 0x400,
+                        "perms": "rw",
+                        "peripheral": "stm32_tim",
+                        "config": {"irq": 0, "bits": 16},
+                    },
+                ],
+                "boot": {"mode": "vector", "vector_base": 0},
+                "run": {
+                    "timeout_ms": 2000,
+                    "max_instructions": 5000,
+                    "halt_on_bkpt": True,
+                    "execution": "instruction",
+                },
+                "clock": {
+                    "virtual_us": True,
+                    "cpu_hz": 1_000_000,
+                    "instructions_per_us": per_us,
+                },
+            }
+        )
+        machine = Machine(config)
+        image, _labels = assemble_image(source)
+        machine.load_image(image)
+        result = machine.run()
+        assert result.status == "halted", result.detail
+        return machine.read_u32(0x20000004)
+
+    fast = isr_count(1)
+    slow = isr_count(8)
+    assert fast > slow >= 1
+
+
 def test_decode_poll_matches_gcc_ready_bit_loops():
     # ldr r3, [r0]; tst.w r3, #1<<25; beq.n back to the load
     blob = bytes.fromhex("0368 13f0 007f fbd0".replace(" ", ""))

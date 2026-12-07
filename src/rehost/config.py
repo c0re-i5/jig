@@ -64,7 +64,13 @@ _RUN_KEYS = {
     "svc_nop",
     "execution",
 }
-_CLOCK_KEYS = {"cycles_per_instruction", "virtual_us", "cpu_hz"}
+_CLOCK_KEYS = {
+    "cycles_per_instruction",
+    "virtual_us",
+    "cpu_hz",
+    "instructions_per_us",
+    "hold_in_handler",
+}
 _POLL_KEYS = {"enabled", "threshold"}
 _CHIP_CONFIG_KEYS = {"hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode"}
 _PIN_KEYS = {"name", "port", "pin", "level"}
@@ -261,14 +267,23 @@ class ClockConfig:
     """How many guest cycles one retired instruction stands for.
 
     ``cycles_per_instruction`` is a fixed dilation. ``virtual_us`` instead
-    advances time by ``sysclk / 1_000_000`` cycles, so one instruction is one
-    microsecond at the chip model's current SYSCLK (or ``cpu_hz`` when the
-    map has no clock tree). SysTick and DWT CYCCNT both use that count.
+    advances time by ``sysclk / 1_000_000 / instructions_per_us`` cycles, so
+    ``instructions_per_us`` retired instructions are one microsecond at the
+    chip model's current SYSCLK (or ``cpu_hz`` when the map has no clock
+    tree). SysTick and DWT CYCCNT both use that count.
+
+    ``hold_in_handler`` stops that advance while an exception is active.
+    A 57.6 kHz timer at one instruction per microsecond otherwise wraps
+    again before its ISR returns and the thread never runs. The default
+    follows ``virtual_us``.
     """
 
     cycles_per_instruction: int = 1
     virtual_us: bool = False
     cpu_hz: int = 16_000_000
+    instructions_per_us: int = 1
+    # None means "follow virtual_us".
+    hold_in_handler: bool | None = None
 
 
 @dataclass
@@ -526,10 +541,20 @@ def _parse_clock(value: Any) -> ClockConfig:
     if cpu_hz < 1:
         raise ConfigError("clock.cpu_hz must be >= 1")
     virtual_us = _bool(raw.get("virtual_us", False), "clock.virtual_us")
+    per_us = parse_int(raw.get("instructions_per_us", 1), what="clock.instructions_per_us")
+    if per_us < 1:
+        raise ConfigError("clock.instructions_per_us must be >= 1")
+    hold: bool | None
+    if "hold_in_handler" in raw and raw["hold_in_handler"] is not None:
+        hold = _bool(raw["hold_in_handler"], "clock.hold_in_handler")
+    else:
+        hold = None
     return ClockConfig(
         cycles_per_instruction=cycles,
         virtual_us=virtual_us,
         cpu_hz=cpu_hz,
+        instructions_per_us=per_us,
+        hold_in_handler=hold,
     )
 
 

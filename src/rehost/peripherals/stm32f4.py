@@ -583,8 +583,12 @@ class Tim(RegFile):
         self.cells[0x24] = total % period
         if not wraps:
             return None
+        # UIF already set means the update is still latched. Another wrap
+        # does not raise a second edge; the NVIC bit stays pending until
+        # software clears the flag. That is the hardware coalesce.
+        already = self.cells.get(0x10, 0) & 1
         self.cells[0x10] = self.cells.get(0x10, 0) | 1
-        if self.cells.get(0x0C, 0) & 1:
+        if not already and (self.cells.get(0x0C, 0) & 1):
             return self.irq
         return None
 

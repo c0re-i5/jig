@@ -65,7 +65,9 @@ The threshold and the decoded condition are a pure function of the instruction b
 
 `cpu:` is passed to the Unicorn backend (`ctl_set_cpu_model`) and selects the CPUID the NVIC reports. `cortex-m4`, `cortex-m4f`, `cortex-m7`, and `cortex-m33` enable the FPU model: CPACR, FPCCR, FPCAR, MVFR0/MVFR1, lazy stacking when FPCCR.LSPEN is set, and an extended exception frame when CONTROL.FPCA was set. EXC_RETURN bit 4 is clear for that frame. Without `cpu:`, the backend stays on its previous default and extended frames are still rejected.
 
-`clock.cycles_per_instruction` (default 1) is how many guest cycles one retired instruction advances SysTick and DWT CYCCNT. `clock.virtual_us: true` uses `SYSCLK / 1_000_000` instead, so one instruction is one microsecond at the clock the RCC model currently has. A 1 ms SysTick reload programmed for 168 MHz then completes in 1000 instructions.
+`clock.cycles_per_instruction` (default 1) is how many guest cycles one retired instruction advances SysTick and DWT CYCCNT. `clock.virtual_us: true` uses `SYSCLK / 1_000_000 / instructions_per_us` instead. `instructions_per_us` defaults to 1, so one instruction is one microsecond at the clock the RCC model currently has. Raising it (four instructions per microsecond, for example) gives a timer ISR more instructions per period. A 1 ms SysTick reload programmed for 168 MHz then completes in `1000 * instructions_per_us` instructions.
+
+While `virtual_us` is on, peripheral time does not advance inside an exception handler (`clock.hold_in_handler` overrides that). A 57.6 kHz timer at one instruction per microsecond would otherwise wrap again before its ISR returned, and the thread would never run. Timer wraps that arrive while the update flag is already set do not raise a second edge; the pending line stays one bit, as on the NVIC.
 
 `run.execution`:
 

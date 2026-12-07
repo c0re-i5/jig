@@ -1206,3 +1206,74 @@ def test_it_block_on_unicorn_does_not_fault_the_return():
     assert result.status == "halted", result.detail
     assert machine.read_u32(0x20000000) == 1
     assert machine.read_u32(0x20000004) == 7
+
+
+def test_skipped_it_predicate_still_defers_until_the_block_ends():
+    """A missing hook for the failed predicate must not open the block early.
+
+    Unicorn does not call the code hook for that instruction, so a countdown
+    of hook calls still thinks the block has instructions left, or, if the
+    countdown was short, takes the interrupt on the instruction that did run.
+    The byte range after ``IT`` is the extent that matters.
+    """
+    core = FakeCore()
+    nvic = Nvic(core)
+    core.regs["msp"] = core.regs["sp"] = 0x20001000
+    core.regs["xpsr"] = 1 << 24
+    core.w32(EXC_SYSTICK * 4, 0x201)
+    # ite eq, then-halfword, else-halfword, then the instruction after the block.
+    core.write_mem(0x100, bytes.fromhex("0cbf1121222200bf"))
+    assert nvic.service(0x100, 2) == "retire"
+    assert nvic.it_end == 0x106
+    assert nvic.it_remaining == 2
+    # The then-instruction at 0x102 is the one Unicorn would not report.
+    nvic.systick_pending = True
+    assert nvic.service(0x104, 2) == "retire"
+    assert EXC_SYSTICK not in nvic.active
+    assert nvic.service(0x106, 2) == REDIRECT
+    assert nvic.fault is None
+    assert core.regs["pc"] & ~1 == 0x200
+
+
+def test_unicorn_irq_waits_out_a_failed_it_predicate():
+    """Stacked return PC is the instruction after ITE, not the skipped one."""
+    source = _vector_table((16, "irq")) + """
+        reset:
+            movw r5, #0xe100
+            movt r5, #0xe000
+            movs r1, #1
+            str r1, [r5, #0]
+            movs r0, #0
+            cmp r0, #1
+        it:
+            .word 0x2111BF0C
+            .word 0x23332222
+            movs r4, #1
+            bkpt #0
+        irq:
+            movw r4, #0
+            movt r4, #0x2000
+            str r1, [r4, #4]
+            str r2, [r4, #8]
+            str r3, [r4, #12]
+            bx lr
+    """
+    machine = machine_from_asm(
+        source,
+        boot={"mode": "vector", "vector_base": 0},
+        run={"timeout_ms": 1000, "max_instructions": 2000, "execution": "instruction"},
+    )
+
+    def pend_on_it(_count: int) -> None:
+        if machine.backend.read_register("pc") & ~1 == machine.labels["it"]:
+            machine.inject_irq(0)
+
+    machine._retire_hook = pend_on_it
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    # moveq did not run, movne did, and movs r3 has not run yet at entry.
+    # r1 was 1 from the ISER write. moveq r1, #0x11 did not run. movne did,
+    # and movs r3, #0x33 has not run yet: entry is after the IT block.
+    assert machine.read_u32(0x20000004) == 1
+    assert machine.read_u32(0x20000008) == 0x22
+    assert machine.read_u32(0x2000000C) == 0

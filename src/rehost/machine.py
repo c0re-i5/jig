@@ -61,6 +61,11 @@ def _sensitive_insn(first: int, second: int | None) -> bool:
     """
     if first in (0xBF20, 0xBF30) or (first & 0xFF00) == 0xDF00:
         return True
+    # IT with a non-zero mask. NOP/YIELD/WFE/WFI/SEV use a zero mask.
+    # The per-instruction hook has to see each predicated instruction,
+    # including the ones Unicorn skips, via the block's end address.
+    if (first & 0xFF00) == 0xBF00 and (first & 0xF) != 0:
+        return True
     if (first & 0xFF87) in (0x4700, 0x4780) or (first & 0xFF00) == 0xBD00:
         return True
     if (first & 0xFF87) == 0x4687:
@@ -143,6 +148,9 @@ class Machine:
             enabled=config.poll.enabled,
             threshold=config.poll.threshold,
         )
+        # Remainder for virtual_us when instructions_per_us does not divide
+        # the cycle rate. Reset at each run(); snapshotted with the CPU.
+        self._cycle_acc = 0
         self._execution = config.run.execution
         self._use_insn = config.run.execution != "block"
         self._block_cache: dict[tuple[int, bytes], list[tuple[int, int, int, int | None]]] = {}
@@ -386,6 +394,7 @@ class Machine:
         self._resets = 0
         self._silent_resets = 0
         self._reset_tx_mark = self._uart_tx_len()
+        self._cycle_acc = 0
         if self._coverage_map is not None:
             self._coverage_map.begin_run()
         if self._cmplog is not None and self._cmplog.active:
@@ -435,9 +444,12 @@ class Machine:
         }
         cpu_state = self.backend.snapshot_cpu_state()
         poll_state = self.poll.snapshot_state()
-        if poll_state:
+        if poll_state or self._cycle_acc:
             cpu_state = dict(cpu_state)
-            cpu_state["poll"] = poll_state
+            if poll_state:
+                cpu_state["poll"] = poll_state
+            if self._cycle_acc:
+                cpu_state["cycle_acc"] = self._cycle_acc
         return Snapshot(
             arch=self.config.arch,
             registers=self.backend.read_registers(),
@@ -485,6 +497,7 @@ class Machine:
         self.backend.write_registers(snap.registers)
         cpu_state = dict(snap.cpu)
         poll_state = cpu_state.pop("poll", None)
+        self._cycle_acc = int(cpu_state.pop("cycle_acc", 0) or 0)
         self.backend.restore_cpu_state(cpu_state)
         self.poll.restore_state(poll_state if isinstance(poll_state, dict) else None)
         self._booted = True
@@ -922,7 +935,7 @@ class Machine:
         SysTick and DWT, not the UART phase, which still moves once per
         instruction.
         """
-        if steps <= 0:
+        if steps <= 0 or self._hold_clocks():
             return
         cycles = self._cycle_count(steps)
         for plugin in self._peripherals:
@@ -948,15 +961,33 @@ class Machine:
                 if isinstance(irq, int):
                     self.inject_irq(irq)
 
+    def _hold_clocks(self) -> bool:
+        """True when virtual time should not move inside a handler.
+
+        A timer whose period is shorter than its ISR, counted in virtual
+        microseconds, otherwise wraps again before the handler returns and
+        the thread never runs. Holding the advance while any exception is
+        active leaves one pending event for the thread, which is the
+        coalesced hardware behaviour at this time scale.
+        """
+        clock = self.config.clock
+        hold = clock.virtual_us if clock.hold_in_handler is None else clock.hold_in_handler
+        if not hold:
+            return False
+        nvic = getattr(self.backend, "nvic", None)
+        if nvic is None:
+            return False
+        return bool(nvic.active)
+
     def _cycle_count(self, steps: int) -> int:
         clock = self.config.clock
         if clock.virtual_us:
-            per = self._cpu_hz() // 1_000_000
-            if per < 1:
-                per = 1
-        else:
-            per = clock.cycles_per_instruction
-        return per * steps
+            self._cycle_acc += steps * self._cpu_hz()
+            denom = 1_000_000 * clock.instructions_per_us
+            cycles = self._cycle_acc // denom
+            self._cycle_acc %= denom
+            return cycles
+        return clock.cycles_per_instruction * steps
 
     def _cpu_hz(self) -> int:
         for plugin in self._peripherals:
