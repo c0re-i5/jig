@@ -60,6 +60,19 @@ class Peripheral:
         else:
             self.read_default = int(read_default)
         self._logged: set[tuple[str, int, int]] = set()
+        # A read sets this. True means a model produced the value and the
+        # poll loop must not replace it.
+        self.last_modeled = True
+
+    def describe_access(self, offset: int, bit: int | None) -> str:
+        """Name used when a poll of this offset is logged."""
+        if bit is None:
+            return f"{self.name}+{offset:#x}"
+        return f"{self.name}+{offset:#x} bit {bit}"
+
+    def accept_poll(self, offset: int, size: int, value: int) -> None:
+        """Store a value the poll loop decided this register should read as."""
+        return None
 
     def read(self, offset: int, size: int) -> int:
         self.log_unhandled("read", offset, size, None)

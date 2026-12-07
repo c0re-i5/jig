@@ -39,6 +39,8 @@ class CpuBackend(ABC):
 
     arch: str
     page_size: int = 0x1000
+    # True when ``hook_block`` is implemented. Block execution is opt-in.
+    supports_block: bool = False
     # ``cortex-m`` loads MSP, XPSR, and the Thumb bit. ``rv32`` loads sp and pc.
     boot_isa: str = "cortex-m"
     # False when CmpLog, the in-process campaign, and the forkserver must refuse.
@@ -92,6 +94,14 @@ class CpuBackend(ABC):
     @abstractmethod
     def stop(self) -> None:
         """Stop the current ``start`` from inside a hook."""
+
+    def hook_block(self, callback) -> None:
+        """Call ``callback(address, size)`` at the start of each basic block.
+
+        ``size`` is the block length in bytes. The default backend has no
+        block hook; ``supports_block`` says whether ``hook_block`` works.
+        """
+        return None
 
     @abstractmethod
     def hook_code(self, callback) -> None:

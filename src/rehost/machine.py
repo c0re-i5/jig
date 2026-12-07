@@ -26,12 +26,14 @@ from rehost.config import MachineConfig, load_config
 from rehost.errors import BackendError, ConfigError, MachineError
 from rehost.image import LoadSegment, parse_firmware
 from rehost.memory import PERM_READ, PERM_WRITE, MemoryMap, access_mask, pages_touched
-from rehost.nvic import EXC_SYSTICK, REDIRECT, STOP
+from rehost.nvic import EXC_SYSTICK, REDIRECT, SKIP, STOP
 from rehost.peripherals import create_peripheral
 from rehost.peripherals.bitband import Bitband
+from rehost.peripherals.stm32f4 import Rcc
 from rehost.peripherals.systick import SysTick
 from rehost.peripherals.timer import Timer
 from rehost.peripherals.uart import Uart
+from rehost.poll import PollTracker
 from rehost.result import (
     STATUS_FAULT,
     STATUS_HALTED,
@@ -48,6 +50,24 @@ logger = logging.getLogger(__name__)
 # CoverageMap.on_instruction for a 65536-byte map, including when no bitmap
 # is attached, so a fuzz run and a later replay hash the same tail.
 _RECENT_LIMIT = 8
+
+
+def _sensitive_insn(first: int, second: int | None) -> bool:
+    """True when the block must be single-stepped for this instruction.
+
+    Exception return, SVC, and WFI/WFE change control flow inside the
+    model. A block hook that lets Unicorn run them would miss the return
+    or the NOP'd SVC.
+    """
+    if first in (0xBF20, 0xBF30) or (first & 0xFF00) == 0xDF00:
+        return True
+    if (first & 0xFF87) in (0x4700, 0x4780) or (first & 0xFF00) == 0xBD00:
+        return True
+    if (first & 0xFF87) == 0x4687:
+        return True
+    if second is not None and (first & 0xFFD0) == 0xE890 and (second & (1 << 15)):
+        return True
+    return False
 
 
 def _contiguous_spans(pages: dict[int, int], page_size: int) -> list[tuple[int, int, int]]:
@@ -72,7 +92,7 @@ class Machine:
 
     def __init__(self, config: MachineConfig, backend: CpuBackend | None = None) -> None:
         self.config = config
-        self.backend = backend or create_backend(config.arch)
+        self.backend = backend or create_backend(config.arch, cpu=config.cpu)
         regions = []
         for spec in config.memory:
             plugin = None
@@ -106,9 +126,26 @@ class Machine:
                 plugin.bind_rx_irq(self.inject_irq)
             elif isinstance(plugin, Bitband):
                 plugin.bind(self._bitband_load_byte, self._bitband_store_byte)
+        rcc = next((plugin for plugin in self._peripherals if isinstance(plugin, Rcc)), None)
+        for plugin in self._peripherals:
+            bind_rcc = getattr(plugin, "bind_rcc", None)
+            if bind_rcc is not None:
+                bind_rcc(rcc)
         self._final_perms: dict[int, int] = {}
         self._hook_pages: set[int] = set()
         self._map_pages()
+        for address, blob in config.seeds:
+            try:
+                self.backend.write_memory(address, blob)
+            except BackendError as exc:
+                raise MachineError(f"failed to seed {address:#x}") from exc
+        self.poll = PollTracker(
+            enabled=config.poll.enabled,
+            threshold=config.poll.threshold,
+        )
+        self._execution = config.run.execution
+        self._use_insn = config.run.execution != "block"
+        self._block_cache: dict[tuple[int, bytes], list[tuple[int, int, int, int | None]]] = {}
         self._install_hooks()
         self.backend.ensure_system_control()
         self._image_loaded = False
@@ -354,10 +391,10 @@ class Machine:
         if self._cmplog is not None and self._cmplog.active:
             self._cmplog.begin_run()
         self.backend.prepare_run()
-        pc = self.backend.read_register("pc")
         timeout_us = self.config.run.timeout_ms * 1000
         timed_out = False
         try:
+            pc = self.backend.read_register("pc")
             timed_out = self.backend.start(
                 pc,
                 until=UNTIL_NEVER,
@@ -396,13 +433,18 @@ class Machine:
         peripherals = {
             plugin.name: copy.deepcopy(plugin.snapshot_state()) for plugin in self._peripherals
         }
+        cpu_state = self.backend.snapshot_cpu_state()
+        poll_state = self.poll.snapshot_state()
+        if poll_state:
+            cpu_state = dict(cpu_state)
+            cpu_state["poll"] = poll_state
         return Snapshot(
             arch=self.config.arch,
             registers=self.backend.read_registers(),
             memory=memory,
             memory_base=bases,
             peripherals=peripherals,
-            cpu=self.backend.snapshot_cpu_state(),
+            cpu=cpu_state,
         )
 
     def restore(self, snap: Snapshot) -> None:
@@ -441,7 +483,10 @@ class Machine:
         for plugin in self._peripherals:
             plugin.restore_state(copy.deepcopy(snap.peripherals[plugin.name]))
         self.backend.write_registers(snap.registers)
-        self.backend.restore_cpu_state(snap.cpu)
+        cpu_state = dict(snap.cpu)
+        poll_state = cpu_state.pop("poll", None)
+        self.backend.restore_cpu_state(cpu_state)
+        self.poll.restore_state(poll_state if isinstance(poll_state, dict) else None)
         self._booted = True
 
     def inject_irq(self, irq: int) -> None:
@@ -524,7 +569,25 @@ class Machine:
             self.backend.map_memory(start, size, perms | PERM_WRITE)
 
     def _install_hooks(self) -> None:
-        self.backend.hook_code(self._on_code)
+        if self._execution == "block" and self.config.run.svc_nop:
+            logger.info(
+                "run.svc_nop keeps the per-instruction hook; "
+                "block execution would retire an SVC inside the block"
+            )
+            self._execution = "instruction"
+            self._use_insn = True
+        if self._execution == "block":
+            if not self.backend.supports_block:
+                raise ConfigError(
+                    f"run.execution block is not available on the {self.config.arch} backend"
+                )
+            # The code hook is installed up front and returns immediately
+            # until a block needs per-instruction checks. Unicorn does not
+            # call a code hook that is added after the first start.
+            self.backend.hook_block(self._on_block)
+            self.backend.hook_code(self._code_gate)
+        else:
+            self.backend.hook_code(self._on_code)
         self.backend.hook_interrupt(self._on_interrupt)
         self.backend.hook_unmapped(self._on_unmapped)
         self.backend.hook_prot(self._on_prot)
@@ -578,7 +641,153 @@ class Machine:
         except BackendError:
             return
 
+    def _on_block(self, address: int, size: int) -> None:
+        """Retire a basic block in one hook, or hand it to the instruction hook.
+
+        Straight-line blocks are counted and clocked here, then Unicorn runs
+        them with no per-instruction callback. A block that can return from
+        an exception, execute SVC or WFI, hit a halt address, or cross the
+        instruction cap switches the rest of the run to the per-instruction
+        hook. That hook is exact; the block path is the fast one.
+        """
+        if self._use_insn:
+            return
+        pcs = self._decode_block(address, size)
+        if self._needs_step(pcs):
+            # The code hook is already installed and will see this flag
+            # before the instructions in this block retire.
+            self._use_insn = True
+            return
+        self.backend.align_stack_pointers()
+        self._fast_block(pcs)
+
+    def _code_gate(self, address: int, size: int) -> None:
+        """Per-instruction hook used only after a block asks for it."""
+        if not self._use_insn:
+            return
+        self._on_code(address, size)
+
+    def _needs_step(self, pcs: list[tuple[int, int, int, int | None]]) -> bool:
+        limit = self.config.run.max_instructions
+        if limit and self._instructions + len(pcs) > limit:
+            return True
+        for pc, _size, first, second in pcs:
+            if pc in self._halt_addresses or _sensitive_insn(first, second):
+                return True
+        return False
+
+    def _fast_block(self, pcs: list[tuple[int, int, int, int | None]]) -> None:
+        address, size, _first, _second = pcs[0]
+        if address in self._halt_addresses:
+            self._reason = STATUS_HALTED
+            self._detail = f"halt address {address:#x}"
+            self.backend.stop()
+            return
+        limit = self.config.run.max_instructions
+        if limit and self._instructions >= limit:
+            self._reason = STATUS_LIMIT
+            self._detail = f"stopped after {self._instructions} instructions"
+            self.backend.stop()
+            return
+        if self._consume_reset_request():
+            return
+        self._clock_peripherals(1)
+        effect = self.backend.service_interrupts(address, size)
+        if effect == STOP or self.backend.cpu_fault:
+            self._reason = STATUS_FAULT
+            self._detail = self.backend.cpu_fault or "cpu fault"
+            self.backend.stop()
+            return
+        if effect == REDIRECT:
+            return
+        if effect == SKIP or self._svc_nop(address):
+            if self._svc_nop(address):
+                self.backend.write_register("pc", (address + 2) | 1)
+            self._instructions += 1
+            self._note_retired(address)
+            return
+        if len(pcs) > 1:
+            self._clock_peripherals(len(pcs) - 1)
+        self._touch_fpu(pcs)
+        for pc, insn_size, _insn, _rest in pcs:
+            self._instructions += 1
+            self._note_retired(pc)
+            if self.config.run.collect_coverage:
+                self._coverage.add(pc)
+            coverage_map = self._coverage_map
+            if coverage_map is not None:
+                coverage_map.on_instruction(pc)
+            cmplog = self._cmplog
+            if cmplog is not None and cmplog.active:
+                cmplog.on_instruction(self, pc, insn_size)
+            feed = self._rx_feed
+            if feed is not None:
+                feed.on_retired(self._instructions)
+            hook = self._retire_hook
+            if hook is not None:
+                hook(self._instructions)
+                if self._reason is not None:
+                    self.backend.stop()
+                    return
+
+    def _decode_block(self, address: int, size: int) -> list[tuple[int, int, int, int | None]]:
+        try:
+            blob = bytes(self.backend.read_memory(address, size))
+        except BackendError:
+            return [(address, size, 0, None)]
+        cached = self._block_cache.get((address, blob))
+        if cached is not None:
+            return cached
+        pcs: list[tuple[int, int, int, int | None]] = []
+        offset = 0
+        while offset + 1 < len(blob):
+            first = int.from_bytes(blob[offset : offset + 2], "little")
+            length = 4 if (first >> 11) >= 0x1D else 2
+            second: int | None = None
+            if length == 4 and offset + 4 <= len(blob):
+                second = int.from_bytes(blob[offset + 2 : offset + 4], "little")
+            elif length == 4:
+                length = 2
+            pcs.append((address + offset, length, first, second))
+            offset += length
+        if not pcs:
+            pcs = [(address, max(size, 2), 0, None)]
+        if len(self._block_cache) > 4096:
+            self._block_cache.clear()
+        self._block_cache[(address, blob)] = pcs
+        return pcs
+
+    def _touch_fpu(self, pcs: list[tuple[int, int, int, int | None]]) -> None:
+        nvic = getattr(self.backend, "nvic", None)
+        if nvic is None or not getattr(nvic, "fpu", False):
+            return
+        for _pc, size, first, _second in pcs:
+            if size == 4 and (first & 0xFC00) == 0xEC00:
+                nvic.on_fp_instruction()
+                return
+
+    def _read_half(self, address: int) -> int:
+        return int.from_bytes(self.backend.read_memory(address & 0xFFFFFFFF, 2), "little")
+
+    def _read_low_reg(self, index: int) -> int:
+        try:
+            if index == 15:
+                return self.backend.read_register("pc")
+            if index == 14:
+                return self.backend.read_register("lr")
+            if index == 13:
+                return self.backend.read_register("sp")
+            return self.backend.read_register(f"r{index}")
+        except (BackendError, ValueError):
+            return 0
+
     def _on_code(self, address: int, size: int) -> None:
+        # Guest writes to SP skip write_register. Clear the low bits before
+        # the instruction and before exception entry. Only the Unicorn
+        # backend tracks those bits this way.
+        align = getattr(self.backend, "align_stack_pointers", None)
+        if align is not None:
+            align()
         if address in self._halt_addresses:
             self._reason = STATUS_HALTED
             self._detail = f"halt address {address:#x}"
@@ -605,6 +814,7 @@ class Machine:
             # Unicorn reports SVC only after it executes. Moving PC first
             # retires the listed immediate as a NOP.
             self.backend.write_register("pc", (address + 2) | 1)
+        self._note_fp(address, size)
         self._instructions += 1
         self._note_retired(address)
         feed = self._rx_feed
@@ -700,28 +910,75 @@ class Machine:
             return False
         return (half & 0xFF00) == 0xDF00 and (half & 0xFF) in immediates
 
-    def _clock_peripherals(self) -> None:
+    def _clock_peripherals(self, steps: int = 1) -> None:
         """Step SysTick, timers, and UART IRQ edges before this instruction.
 
         They use the NVIC pending bits the backend already delivers. A UART
         with no ``rx_irq`` contributes no RX edge. TXE / TC edges pend only
         when ``cr1_offset`` (or ``tx_complete_mask``) is set and the matching
         enable is on. A timer that is stopped or still inside its period
-        contributes nothing.
+        contributes nothing. ``steps`` is 1 in the per-instruction hook and
+        the length of a basic block in the fast path. Virtual cycles scale
+        SysTick and DWT, not the UART phase, which still moves once per
+        instruction.
         """
+        if steps <= 0:
+            return
+        cycles = self._cycle_count(steps)
         for plugin in self._peripherals:
             if isinstance(plugin, SysTick):
-                if plugin.consume_cpu_tick():
+                if plugin.consume_cpu_tick(cycles):
                     self.backend.pend_exception(EXC_SYSTICK)
             elif isinstance(plugin, Timer):
-                irq = plugin.consume_cpu_tick()
+                irq = plugin.consume_cpu_tick(steps)
                 if irq is not None:
                     self.inject_irq(irq)
             elif isinstance(plugin, Uart):
                 irq = plugin.take_rx_irq_edge()
                 if irq is not None:
                     self.inject_irq(irq)
-                plugin.consume_tx()
+                # Two phases reach TC. A long block does not need more.
+                for _ in range(steps if steps < 4 else 4):
+                    plugin.consume_tx()
+            else:
+                hook = getattr(plugin, "on_instructions", None)
+                if hook is None:
+                    continue
+                irq = hook(steps, cycles)
+                if isinstance(irq, int):
+                    self.inject_irq(irq)
+
+    def _cycle_count(self, steps: int) -> int:
+        clock = self.config.clock
+        if clock.virtual_us:
+            per = self._cpu_hz() // 1_000_000
+            if per < 1:
+                per = 1
+        else:
+            per = clock.cycles_per_instruction
+        return per * steps
+
+    def _cpu_hz(self) -> int:
+        for plugin in self._peripherals:
+            reader = getattr(plugin, "cpu_hz", None)
+            if not callable(reader):
+                continue
+            value = int(reader())
+            if value > 0:
+                return value
+        return self.config.clock.cpu_hz
+
+    def _note_fp(self, address: int, size: int) -> None:
+        """Lazy-stack and set FPCA before a coprocessor instruction runs."""
+        nvic = getattr(self.backend, "nvic", None)
+        if nvic is None or not getattr(nvic, "fpu", False) or size != 4:
+            return
+        try:
+            first = int.from_bytes(self.backend.read_memory(address, 2), "little")
+        except BackendError:
+            return
+        if (first & 0xFC00) == 0xEC00:
+            nvic.on_fp_instruction()
 
     def _on_interrupt(self, vector: int) -> None:
         # A halt address or an instruction cap already recorded in the code
@@ -754,7 +1011,32 @@ class Machine:
         region = self._plugin_region(address, size)
         if region is None:
             return
-        result = region.peripheral.read(address - region.base, size) & access_mask(size)
+        peripheral = region.peripheral
+        peripheral.last_modeled = True
+        result = peripheral.read(address - region.base, size) & access_mask(size)
+        if self.poll.enabled:
+            try:
+                pc = self.backend.read_register("pc") & ~1
+            except BackendError:
+                pc = 0
+            region_base = region.base
+
+            def describe(offset: int, bit: int | None, _base: int = region_base) -> str:
+                return peripheral.describe_access(offset - _base, bit)
+
+            updated = self.poll.observe_read(
+                pc=pc,
+                address=address,
+                size=size,
+                value=result,
+                modeled=bool(peripheral.last_modeled),
+                describe=describe,
+                read_half=self._read_half,
+                read_reg=self._read_low_reg,
+            )
+            if updated != result:
+                peripheral.accept_poll(address - region.base, size, updated)
+                result = updated
         self._record("read", address, size, result)
         # Unicorn 2 invokes this hook before the load retires, so the bytes
         # written here are the value the instruction observes.
@@ -770,6 +1052,8 @@ class Machine:
             return
         masked = value & access_mask(size)
         region.peripheral.write(address - region.base, size, masked)
+        if self.poll.enabled:
+            self.poll.observe_write(address, size)
         self._record("write", address, size, masked)
 
     def _on_prot(self, access: MemAccess) -> bool:

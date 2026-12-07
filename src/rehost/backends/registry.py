@@ -34,7 +34,7 @@ def available_backends() -> list[str]:
     return sorted(_BACKENDS)
 
 
-def create_backend(arch: str) -> CpuBackend:
+def create_backend(arch: str, *, cpu: str | None = None) -> CpuBackend:
     try:
         cls = _BACKENDS[arch]
     except KeyError as exc:
@@ -43,4 +43,9 @@ def create_backend(arch: str) -> CpuBackend:
         if arch in _PLANNED:
             hint = " That backend is a planned adapter behind CpuBackend; it is not implemented."
         raise ConfigError(f"unknown arch {arch!r}. Available: {known}.{hint}") from exc
-    return cls()
+    if cpu is None:
+        return cls()
+    try:
+        return cls(cpu=cpu)
+    except TypeError:
+        return cls()

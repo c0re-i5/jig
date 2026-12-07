@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: MIT
+"""STM32F4 chip model, poll loops, virtual clock, block execution, and FPU."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from rehost.config import parse_config
+from rehost.errors import ConfigError
+from rehost.machine import Machine
+from rehost.nvic import EXC_SYSTICK, Nvic
+from rehost.peripherals.stm32f4 import compute_clocks
+from rehost.poll import decode_poll
+from rehost.svd import load_svd
+from tests.helpers import machine_from_asm
+
+_FW = Path(__file__).resolve().parent / "fw" / "stm32f407"
+_SVD = Path(__file__).resolve().parent / "data" / "tiny.svd"
+
+
+class _Core:
+    def __init__(self) -> None:
+        self.regs = {f"r{i}": 0 for i in range(13)}
+        self.regs.update(
+            {
+                "sp": 0x20001000,
+                "lr": 0,
+                "pc": 0,
+                "xpsr": 1 << 24,
+                "msp": 0x20001000,
+                "psp": 0,
+                "control": 0,
+                "primask": 0,
+                "basepri": 0,
+                "faultmask": 0,
+            }
+        )
+        self.sregs = [0] * 32
+        self.fpscr = 0
+        self.mem: dict[int, int] = {}
+
+    def read_reg(self, name: str) -> int:
+        return self.regs[name]
+
+    def write_reg(self, name: str, value: int) -> None:
+        self.regs[name] = value & 0xFFFFFFFF
+
+    def read_mem(self, address: int, size: int) -> bytes:
+        return bytes(self.mem.get((address + i) & 0xFFFFFFFF, 0) for i in range(size))
+
+    def write_mem(self, address: int, data: bytes) -> None:
+        for index, byte in enumerate(data):
+            self.mem[(address + index) & 0xFFFFFFFF] = byte
+
+    def read_sreg(self, index: int) -> int:
+        return self.sregs[index]
+
+    def write_sreg(self, index: int, value: int) -> None:
+        self.sregs[index] = value & 0xFFFFFFFF
+
+    def read_fpscr(self) -> int:
+        return self.fpscr
+
+    def write_fpscr(self, value: int) -> None:
+        self.fpscr = value & 0xFFFFFFFF
+
+    def w32(self, address: int, value: int) -> None:
+        self.write_mem(address, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def r32(self, address: int) -> int:
+        return int.from_bytes(self.read_mem(address, 4), "little")
+
+
+def test_minimal_chip_config_has_no_hand_written_peripherals():
+    text = Path("examples/stm32f407_generic.yaml").read_text(encoding="utf-8")
+    # The board file names devices. It does not list memory windows or plugin classes.
+    assert "\nmemory:" not in text
+    assert "register_block" not in text
+    config = parse_config(
+        {
+            "name": "board",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "cpu": "cortex-m4f",
+            "pins": [{"name": "led", "port": "C", "pin": 13, "level": 1}],
+        }
+    )
+    assert config.cpu == "cortex-m4f"
+    assert config.boot.vector_base == 0x08000000
+    assert config.unmapped.action == "log"
+    names = {region.name for region in config.memory}
+    assert {"flash", "sram", "rcc", "peripheral_bitband", "sram_bitband", "dwt", "systick"} <= names
+    machine = Machine(config)
+    assert machine.backend.nvic.fpu is True
+    assert machine.backend.nvic.cpuid_value == 0x410FC241
+    assert machine.peripheral("dbgmcu").read(0, 4) == 0x10076413
+    assert int.from_bytes(machine.backend.read_memory(0x1FFF7A22, 2), "little") == 0x0400
+    gpio = machine.peripheral("gpioc")
+    assert gpio.levels[13] == 1
+
+
+def test_f405_drops_eth_and_f429_grows_flash():
+    f405 = parse_config({"name": "a", "arch": "cortex-m", "chip": "stm32f405"})
+    assert all(region.name != "eth" for region in f405.memory)
+    assert all(region.name != "otg_hs" for region in f405.memory)
+    f429 = parse_config({"name": "b", "arch": "cortex-m", "chip": "stm32f429"})
+    flash = next(region for region in f429.memory if region.name == "flash")
+    assert flash.size == 2 * 1024 * 1024
+    with pytest.raises(ConfigError, match="unknown chip"):
+        parse_config({"name": "c", "arch": "cortex-m", "chip": "stm32f999"})
+
+
+def test_clock_tree_168_mhz_and_ready_bits():
+    clocks = compute_clocks(
+        0,
+        8 | (336 << 6) | (1 << 22) | (7 << 24),
+        2,
+        hse_hz=8_000_000,
+    )
+    assert clocks["pll"] == 168_000_000
+    assert clocks["sysclk"] == 168_000_000
+    machine = Machine(
+        parse_config({"name": "clk", "arch": "cortex-m", "chip": "stm32f407", "cpu": "cortex-m4"})
+    )
+    rcc = machine.peripheral("rcc")
+    assert rcc.cpu_hz() == 16_000_000
+    machine.write_mmio(0x40023800, 1 << 16, 4)
+    assert machine.read_mmio(0x40023800, 4) & (1 << 17)
+    machine.write_mmio(0x40023804, 8 | (336 << 6) | (1 << 22) | (7 << 24), 4)
+    machine.write_mmio(0x40023800, machine.read_mmio(0x40023800, 4) | (1 << 24), 4)
+    assert machine.read_mmio(0x40023800, 4) & (1 << 25)
+    machine.write_mmio(0x40023808, 2, 4)
+    assert ((machine.read_mmio(0x40023808, 4) >> 2) & 3) == 2
+    assert rcc.cpu_hz() == 168_000_000
+    # Peripheral bit-band sets LSION. LSIRDY follows.
+    machine.write_mmio(0x42470E80, 1, 4)
+    assert machine.read_mmio(0x40023874, 4) & 0x3
+
+
+def test_poll_loop_satisfies_an_unmodeled_bit(caplog):
+    source = """
+        movs r2, #1
+        movw r1, #0
+        movt r1, #0x4000
+    loop:
+        ldr r0, [r1]
+        ands r0, r2
+        beq loop
+        bkpt #0
+    """
+    machine = machine_from_asm(
+        source,
+        regions=[
+            {
+                "name": "hole",
+                "base": 0x40000000,
+                "size": 0x100,
+                "perms": "rw",
+                "peripheral": "unimplemented",
+            }
+        ],
+    )
+    caplog.set_level(logging.INFO, logger="rehost.poll")
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    assert "spinning on hole+0x0 bit 0, satisfied after 8 reads" in caplog.text
+    assert machine.read_mmio(0x40000000, 4) & 1
+
+
+def test_svd_loader_names_and_derived_peripherals():
+    device = load_svd(_SVD)
+    assert device.name == "TINY"
+    rng = device.peripherals[0]
+    assert rng.base == 0x50060800
+    cr = next(reg for reg in rng.registers if reg.name == "CR")
+    assert cr.offset == 0
+    assert cr.fields[0].name == "RNGEN"
+    assert cr.fields[0].bit_offset == 2
+    derived = device.peripherals[1]
+    assert derived.name == "RNG2"
+    assert any(reg.name == "SR" for reg in derived.registers)
+
+
+def test_virtual_clock_advances_systick_and_dwt():
+    machine = machine_from_asm(
+        "nop\nnop\nnop\nbkpt #0",
+        regions=[
+            {"name": "systick", "base": 0xE000E010, "size": 0x10, "perms": "rw", "peripheral": "systick"},
+            {"name": "dwt", "base": 0xE0001000, "size": 0x1000, "perms": "rw", "peripheral": "dwt"},
+        ],
+        run={"max_instructions": 100, "timeout_ms": 1000},
+    )
+    # Rebuild is unnecessary: poke the clock config the loader stored.
+    machine.config.clock.cycles_per_instruction = 10
+    machine.boot()
+    systick = machine.peripheral("systick")
+    systick.ctrl = 1
+    systick.load = 1000
+    systick.val = 500
+    dwt = machine.peripheral("dwt")
+    dwt.ctrl = 1
+    dwt.cyccnt = 0
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    assert result.instructions == 4
+    assert systick.val == 500 - 40
+    assert dwt.cyccnt == 40
+
+
+def test_block_execution_matches_the_instruction_cap_and_is_faster():
+    body = "    nop\n" * 16 + "    b loop\n"
+    source = "loop:\n" + body
+    def once(execution: str) -> tuple[float, int]:
+        machine = machine_from_asm(
+            source,
+            run={"execution": execution, "max_instructions": 100000, "timeout_ms": 5000},
+        )
+        started = time.perf_counter()
+        result = machine.run()
+        elapsed = time.perf_counter() - started
+        assert result.status == "instruction_limit", result.detail
+        assert result.instructions == 100000
+        return elapsed, result.instructions
+
+    slow, _ = once("instruction")
+    fast, _ = once("block")
+    assert fast < slow / 3
+
+
+def test_fpu_lazy_frame_stacks_s0_and_clears_exc_return_bit4():
+    core = _Core()
+    nvic = Nvic(core, fpu=True, cpuid=0x410FC241)
+    core.sregs[0] = 0x3F800000
+    core.w32(EXC_SYSTICK * 4, 0x81)
+    nvic.fpca = True
+    nvic.enter(EXC_SYSTICK, 0x40)
+    assert nvic.fault is None
+    assert core.regs["lr"] == 0xFFFFFFE9
+    assert (core.regs["control"] & 4) == 0
+    frame = 0x20001000 - 0x68
+    assert core.regs["sp"] == frame
+    # Lazy: the slot is reserved and not written yet.
+    assert nvic.fpccr & 1
+    assert core.r32(frame + 0x20) == 0
+    nvic.on_fp_instruction()
+    assert (nvic.fpccr & 1) == 0
+    assert core.r32(frame + 0x20) == 0x3F800000
+    core.sregs[0] = 0x11111111
+    nvic.exception_return(0xFFFFFFE9)
+    assert nvic.fault is None
+    assert core.sregs[0] == 0x3F800000
+    assert core.regs["sp"] == 0x20001000
+    assert nvic.fpca is True
+
+
+def _build_boot(tmp: Path) -> bytes:
+    gcc = shutil.which("arm-none-eabi-gcc")
+    if gcc is None:
+        pytest.fail("arm-none-eabi-gcc is required to build the STM32F407 boot fixture")
+    elf = tmp / "boot.elf"
+    binary = tmp / "boot.bin"
+    subprocess.check_call(
+        [
+            gcc,
+            "-mcpu=cortex-m4",
+            "-mthumb",
+            "-mfpu=fpv4-sp-d16",
+            "-mfloat-abi=softfp",
+            "-Os",
+            "-ffreestanding",
+            "-nostdlib",
+            f"-Wl,-T,{_FW / 'linker.ld'}",
+            "-o",
+            str(elf),
+            str(_FW / "boot.c"),
+        ]
+    )
+    subprocess.check_call([shutil.which("arm-none-eabi-objcopy"), "-O", "binary", str(elf), str(binary)])
+    return binary.read_bytes()
+
+
+def _boot_machine(execution: str) -> Machine:
+    config = parse_config(
+        {
+            "name": "boot",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "cpu": "cortex-m4f",
+            "pins": [{"name": "led", "port": "C", "pin": 13, "level": 1}],
+            "run": {
+                "execution": execution,
+                "timeout_ms": 5000,
+                "max_instructions": 2_000_000,
+                "halt_on_bkpt": True,
+            },
+        }
+    )
+    return Machine(config)
+
+
+@pytest.mark.parametrize("execution", ["instruction", "block"])
+def test_firmware_boots_through_clocks_systick_and_fpu(tmp_path: Path, execution: str, caplog):
+    image = _build_boot(tmp_path)
+    machine = _boot_machine(execution)
+    machine.load_image(image)
+    caplog.set_level(logging.INFO, logger="rehost.poll")
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    assert machine.read_u32(0x20000000) == 0xF407C0DE
+    flags = machine.read_u32(0x20000004)
+    assert flags == 0x1FF, hex(flags)
+    assert machine.read_u32(0x20000008) == 0x10076413
+    assert machine.read_u32(0x2000000C) == 0x0400
+    assert machine.read_u32(0x20000010) == 0x0047494A
+    assert machine.read_u32(0x20000014) >= 1
+    assert machine.read_u32(0x20000018) == 0x3F800000
+    assert machine.read_u32(0x2000001C) == 0x3F800000
+    assert machine.read_u32(0x20000020) == 0xFFFFFFE9
+    assert machine.read_u32(0x20000024) & 1
+    assert machine.read_u32(0x20000028) & 0x3
+    assert machine.peripheral("rcc").cpu_hz() == 168_000_000
+    assert "spinning on DAC.CR bit 0, satisfied after 8 reads" in caplog.text
+
+
+def test_decode_poll_matches_gcc_ready_bit_loops():
+    # ldr r3, [r0]; tst.w r3, #1<<25; beq.n back to the load
+    blob = bytes.fromhex("0368 13f0 007f fbd0".replace(" ", ""))
+    # The branch target math uses the addresses, so lay the bytes at 0.
+    memory = {index: blob[index] for index in range(len(blob))}
+
+    def read_half(addr: int) -> int:
+        return memory[addr] | (memory[addr + 1] << 8)
+
+    condition = decode_poll(0, read_half, lambda _index: 0)
+    assert condition is not None
+    assert condition.kind == "beq"
+    assert condition.mask == 1 << 25
+    # ldr.w r2, [r3, #imm]; lsls r2, r2, #31; bpl.n back. Tests bit 0.
+    shifted = bytes.fromhex("d3f80024d207fbd5")
+    memory = {index: shifted[index] for index in range(len(shifted))}
+    condition = decode_poll(0, read_half, lambda _index: 0)
+    assert condition is not None and condition.kind == "beq" and condition.mask == 1

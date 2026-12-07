@@ -32,6 +32,13 @@ _TOP_KEYS = {
     "unmapped",
     "fuzz",
     "load",
+    "chip",
+    "chip_config",
+    "cpu",
+    "clock",
+    "poll",
+    "pins",
+    "devices",
 }
 _REGION_KEYS = {
     "name",
@@ -55,7 +62,16 @@ _RUN_KEYS = {
     "trace_limit",
     "collect_coverage",
     "svc_nop",
+    "execution",
 }
+_CLOCK_KEYS = {"cycles_per_instruction", "virtual_us", "cpu_hz"}
+_POLL_KEYS = {"enabled", "threshold"}
+_CHIP_CONFIG_KEYS = {"hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode"}
+_PIN_KEYS = {"name", "port", "pin", "level"}
+_DEVICE_KEYS = {"name", "kind", "peripheral", "miso", "address", "channel", "value"}
+_CPUS = frozenset(
+    {"cortex-m0", "cortex-m3", "cortex-m4", "cortex-m4f", "cortex-m7", "cortex-m33"}
+)
 _UNMAPPED_KEYS = {"action", "read_default", "log"}
 _FUZZ_KEYS = {
     "mode",
@@ -138,6 +154,9 @@ class RunConfig:
     # SVC immediates that retire as NOP. A research image can use one as a
     # harness hook (P2IM ``svc #63``) that must not enter the SVCall handler.
     svc_nop: frozenset[int] = frozenset()
+    # ``block`` retires whole basic blocks in one hook. ``instruction`` is
+    # the per-instruction hook, kept for exact interrupt timing.
+    execution: str = "instruction"
 
 
 @dataclass
@@ -238,6 +257,29 @@ class RegionSpec:
 
 
 @dataclass
+class ClockConfig:
+    """How many guest cycles one retired instruction stands for.
+
+    ``cycles_per_instruction`` is a fixed dilation. ``virtual_us`` instead
+    advances time by ``sysclk / 1_000_000`` cycles, so one instruction is one
+    microsecond at the chip model's current SYSCLK (or ``cpu_hz`` when the
+    map has no clock tree). SysTick and DWT CYCCNT both use that count.
+    """
+
+    cycles_per_instruction: int = 1
+    virtual_us: bool = False
+    cpu_hz: int = 16_000_000
+
+
+@dataclass
+class PollConfig:
+    """Automatic satisfaction of a spin on an unmodeled MMIO register."""
+
+    enabled: bool = True
+    threshold: int = 8
+
+
+@dataclass
 class MachineConfig:
     name: str
     arch: str
@@ -249,6 +291,12 @@ class MachineConfig:
     unmapped: UnmappedConfig = field(default_factory=UnmappedConfig)
     fuzz: FuzzConfig | None = None
     load_base: int = 0
+    cpu: str | None = None
+    chip: str | None = None
+    clock: ClockConfig = field(default_factory=ClockConfig)
+    poll: PollConfig = field(default_factory=PollConfig)
+    # Host bytes written into read-only windows (chip UID, flash size) after map.
+    seeds: tuple[tuple[int, bytes], ...] = ()
 
 
 def load_config(path: str | Path) -> MachineConfig:
@@ -293,14 +341,24 @@ def parse_config(data: Any) -> MachineConfig:
     description = root.get("description", "")
     if not isinstance(description, str):
         raise ConfigError("description must be a string")
-    memory = _parse_memory(root.get("memory"))
-    boot = _parse_boot(root.get("boot"))
+    cpu = _parse_cpu(root.get("cpu"), arch=arch)
+    clock = _parse_clock(root.get("clock"))
+    poll = _parse_poll(root.get("poll"))
+    chip_name, memory_value, seeds, flash_base = _expand_chip(root)
+    memory = _parse_memory(memory_value)
+    boot_value = root.get("boot")
+    if chip_name and boot_value is None:
+        boot_value = {"mode": "vector", "vector_base": flash_base}
+    boot = _parse_boot(boot_value)
     run = _parse_run(root.get("run"))
-    unmapped = _parse_unmapped(root.get("unmapped"))
+    if chip_name and "unmapped" not in root:
+        unmapped = UnmappedConfig(action="log", read_default=0, log=True)
+    else:
+        unmapped = _parse_unmapped(root.get("unmapped"))
     fuzz = _parse_fuzz(root.get("fuzz")) if "fuzz" in root and root.get("fuzz") is not None else None
     if fuzz is not None:
         _check_exec_limits(run, fuzz)
-    load_base = 0
+    load_base = flash_base if chip_name else 0
     if "load" in root and root.get("load") is not None:
         load = _mapping(root["load"], "load")
         _check_keys(load, _LOAD_KEYS, "load")
@@ -318,6 +376,11 @@ def parse_config(data: Any) -> MachineConfig:
         unmapped=unmapped,
         fuzz=fuzz,
         load_base=load_base,
+        cpu=cpu,
+        chip=chip_name,
+        clock=clock,
+        poll=poll,
+        seeds=seeds,
     )
 
 
@@ -423,6 +486,9 @@ def _parse_run(value: Any) -> RunConfig:
         raise ConfigError("run.trace_limit must be >= 0")
     collect_coverage = _bool(raw.get("collect_coverage", False), "run.collect_coverage")
     svc_nop = _parse_svc_nop(raw.get("svc_nop", []))
+    execution = raw.get("execution", "instruction")
+    if execution not in {"instruction", "block"}:
+        raise ConfigError("run.execution must be 'instruction' or 'block'")
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -433,7 +499,192 @@ def _parse_run(value: Any) -> RunConfig:
         trace_limit=trace_limit,
         collect_coverage=collect_coverage,
         svc_nop=svc_nop,
+        execution=execution,
     )
+
+
+def _parse_cpu(value: Any, *, arch: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in _CPUS:
+        known = ", ".join(sorted(_CPUS))
+        raise ConfigError(f"cpu must be one of: {known}")
+    if not arch.startswith("cortex-m"):
+        raise ConfigError(f"cpu {value!r} is only valid for arch cortex-m")
+    return value
+
+
+def _parse_clock(value: Any) -> ClockConfig:
+    if value is None:
+        return ClockConfig()
+    raw = _mapping(value, "clock")
+    _check_keys(raw, _CLOCK_KEYS, "clock")
+    cycles = parse_int(raw.get("cycles_per_instruction", 1), what="clock.cycles_per_instruction")
+    if cycles < 1:
+        raise ConfigError("clock.cycles_per_instruction must be >= 1")
+    cpu_hz = parse_int(raw.get("cpu_hz", 16_000_000), what="clock.cpu_hz")
+    if cpu_hz < 1:
+        raise ConfigError("clock.cpu_hz must be >= 1")
+    virtual_us = _bool(raw.get("virtual_us", False), "clock.virtual_us")
+    return ClockConfig(
+        cycles_per_instruction=cycles,
+        virtual_us=virtual_us,
+        cpu_hz=cpu_hz,
+    )
+
+
+def _parse_poll(value: Any) -> PollConfig:
+    if value is None:
+        return PollConfig()
+    raw = _mapping(value, "poll")
+    _check_keys(raw, _POLL_KEYS, "poll")
+    enabled = _bool(raw.get("enabled", True), "poll.enabled")
+    threshold = parse_int(raw.get("threshold", 8), what="poll.threshold")
+    if threshold < 2:
+        raise ConfigError("poll.threshold must be >= 2")
+    return PollConfig(enabled=enabled, threshold=threshold)
+
+
+def _expand_chip(root: dict[str, Any]) -> tuple[str | None, Any, tuple[tuple[int, bytes], ...], int]:
+    """Return ``(chip, memory, seeds, flash_base)``.
+
+    ``flash_base`` is 0 when the file names no chip. With a chip, the
+    profile supplies the memory map and the caller's regions replace
+    entries that share a name.
+    """
+    if "chip" not in root or root.get("chip") is None:
+        if root.get("chip_config") is not None or root.get("pins") is not None or root.get("devices"):
+            raise ConfigError("pins, devices, and chip_config require chip")
+        return None, root.get("memory"), (), 0
+    chip_name = root.get("chip")
+    if not isinstance(chip_name, str) or not chip_name:
+        raise ConfigError("chip must be a non-empty string")
+    options = _parse_chip_config(root.get("chip_config"))
+    options["pins"] = _parse_pins(root.get("pins"))
+    options["devices"] = _parse_devices(root.get("devices"))
+    from rehost.chips import get_chip
+
+    profile = get_chip(chip_name)
+    built, seeds = profile.build(options)
+    merged = _merge_regions(built, root.get("memory") or [])
+    return chip_name, merged, tuple(seeds), int(profile.flash_base)
+
+
+def _merge_regions(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(extra, list):
+        raise ConfigError("memory must be a list of regions")
+    by_name = {region["name"]: region for region in base}
+    order = [region["name"] for region in base]
+    for item in extra:
+        raw = _mapping(item, "memory region")
+        name = raw.get("name")
+        if not isinstance(name, str) or not name:
+            raise ConfigError("memory region name must be a non-empty string")
+        if name in by_name:
+            by_name[name] = raw
+        else:
+            by_name[name] = raw
+            order.append(name)
+    return [by_name[name] for name in order]
+
+
+def _parse_chip_config(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    raw = _mapping(value, "chip_config")
+    _check_keys(raw, _CHIP_CONFIG_KEYS, "chip_config")
+    options: dict[str, Any] = {}
+    for key in ("hse_hz", "hsi_hz", "flash_kb", "sram_kb", "ccm_kb"):
+        if key in raw and raw[key] is not None:
+            number = parse_int(raw[key], what=f"chip_config.{key}")
+            if number <= 0:
+                raise ConfigError(f"chip_config.{key} must be positive")
+            options[key] = number
+    if "idcode" in raw and raw["idcode"] is not None:
+        options["idcode"] = parse_u32(raw["idcode"], what="chip_config.idcode")
+    if "svd" in raw and raw["svd"] is not None:
+        if not isinstance(raw["svd"], str) or not raw["svd"]:
+            raise ConfigError("chip_config.svd must be a file path")
+        from rehost.chips.stm32f4 import resolve_svd
+
+        options["svd"] = resolve_svd(raw["svd"])
+    if "uid" in raw and raw["uid"] is not None:
+        options["uid"] = _parse_uid(raw["uid"])
+    return options
+
+
+def _parse_uid(value: Any) -> bytes:
+    if isinstance(value, str):
+        text = value.replace(" ", "")
+        try:
+            blob = bytes.fromhex(text)
+        except ValueError as exc:
+            raise ConfigError("chip_config.uid must be 12 hex bytes") from exc
+    elif isinstance(value, list):
+        blob = bytes(parse_int(item, what="chip_config.uid") & 0xFF for item in value)
+    else:
+        raise ConfigError("chip_config.uid must be a hex string or a list of bytes")
+    if len(blob) != 12:
+        raise ConfigError("chip_config.uid must be 12 bytes")
+    return blob
+
+
+def _parse_pins(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("pins must be a list")
+    pins: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        raw = _mapping(item, f"pins[{index}]")
+        _check_keys(raw, _PIN_KEYS, f"pins[{index}]")
+        port = raw.get("port")
+        if not isinstance(port, str) or len(port) != 1 or port.upper() not in "ABCDEFGHI":
+            raise ConfigError(f"pins[{index}].port must be a GPIO port letter A..I")
+        pin = parse_int(raw.get("pin"), what=f"pins[{index}].pin")
+        if not 0 <= pin <= 15:
+            raise ConfigError(f"pins[{index}].pin must be 0..15")
+        name = raw.get("name", "")
+        if not isinstance(name, str):
+            raise ConfigError(f"pins[{index}].name must be a string")
+        level = raw.get("level")
+        if level is not None and not isinstance(level, (bool, int)):
+            raise ConfigError(f"pins[{index}].level must be an integer")
+        if isinstance(level, int) and not isinstance(level, bool) and level not in (0, 1):
+            raise ConfigError(f"pins[{index}].level must be 0 or 1")
+        pins.append({"name": name, "port": port.upper(), "pin": pin, "level": level})
+    return pins
+
+
+def _parse_devices(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("devices must be a list")
+    devices: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        raw = _mapping(item, f"devices[{index}]")
+        _check_keys(raw, _DEVICE_KEYS, f"devices[{index}]")
+        name = raw.get("name")
+        kind = raw.get("kind")
+        target = raw.get("peripheral")
+        if not isinstance(name, str) or not name:
+            raise ConfigError(f"devices[{index}].name must be a non-empty string")
+        if kind not in {"spi", "i2c", "adc"}:
+            raise ConfigError(f"devices[{index}].kind must be spi, i2c, or adc")
+        if not isinstance(target, str) or not target:
+            raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
+        device: dict[str, Any] = {"name": name, "kind": kind, "on": target}
+        if kind == "spi":
+            if "miso" in raw and raw["miso"] is not None:
+                device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
+        elif kind == "i2c":
+            device["address"] = parse_int(raw.get("address"), what=f"devices[{index}].address") & 0x7F
+        else:
+            device["channel"] = parse_int(raw.get("channel"), what=f"devices[{index}].channel")
+            device["value"] = parse_u32(raw.get("value", 2048), what=f"devices[{index}].value")
+        devices.append(device)
+    return devices
 
 
 def _parse_svc_nop(value: Any) -> frozenset[int]:

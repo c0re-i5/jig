@@ -1,0 +1,1017 @@
+# SPDX-License-Identifier: MIT
+"""STM32F4 peripheral behaviors layered on a named register file.
+
+Reset values and field names come from the block itself, or from an SVD
+overlay passed in ``config['svd']``. A behavior only replaces the registers
+it actually has to answer (ready bits, a running counter, a handshake).
+Every other named register is sticky storage. Reads of sticky storage are
+unmodeled, so the machine's poll loop can satisfy a wait the behavior does
+not know about. Reads of a behavior register are modeled and are not rewritten.
+
+These classes are the F4 family. A part profile (F405, F407, F429) chooses
+which instances exist, their base addresses, and the idcode. It does not
+fork the register behavior.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rehost.config import parse_int, parse_u32
+from rehost.errors import ConfigError
+from rehost.memory import access_mask
+from rehost.peripherals.base import Peripheral, extract_field, insert_field
+from rehost.peripherals.registry import register
+
+_AHB_SHIFT = (0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 7, 8, 9)
+_APB_SHIFT = (0, 0, 0, 0, 1, 2, 3, 4)
+
+
+def compute_clocks(
+    cr: int,
+    pllcfgr: int,
+    cfgr: int,
+    *,
+    hse_hz: int,
+    hsi_hz: int = 16_000_000,
+) -> dict[str, int]:
+    """SYSCLK, HCLK, PCLK, and timer clocks from the RCC words.
+
+    Integer division, matching the reference-manual formulas. ``PLLM`` of 0
+    is treated as 1 so a half-programmed PLL does not raise. The source
+    follows ``SW`` (the value firmware just wrote). ``SWS`` is a separate
+    read-side copy of ``SW`` and is not an input here.
+    """
+    hse_hz = hse_hz if hse_hz > 0 else hsi_hz
+    pllm = pllcfgr & 0x3F or 1
+    plln = (pllcfgr >> 6) & 0x1FF
+    pllp = (((pllcfgr >> 16) & 3) + 1) * 2
+    pllq = (pllcfgr >> 24) & 0xF or 1
+    src = hse_hz if (pllcfgr & (1 << 22)) else hsi_hz
+    vco = (src // pllm) * plln
+    pll = vco // pllp if pllp else 0
+    pll48 = vco // pllq
+    sw = cfgr & 3
+    if sw == 0x1:
+        sysclk = hse_hz
+    elif sw == 0x2:
+        sysclk = pll or hsi_hz
+    else:
+        sysclk = hsi_hz
+    hpre = _AHB_SHIFT[(cfgr >> 4) & 0xF]
+    ppre1 = _APB_SHIFT[(cfgr >> 10) & 7]
+    ppre2 = _APB_SHIFT[(cfgr >> 13) & 7]
+    hclk = sysclk >> hpre
+    pclk1 = hclk >> ppre1
+    pclk2 = hclk >> ppre2
+    return {
+        "hsi": hsi_hz,
+        "hse": hse_hz,
+        "pll": pll,
+        "pll48": pll48,
+        "sysclk": sysclk,
+        "hclk": hclk,
+        "pclk1": pclk1,
+        "pclk2": pclk2,
+        "timclk1": pclk1 if ppre1 == 0 else pclk1 * 2,
+        "timclk2": pclk2 if ppre2 == 0 else pclk2 * 2,
+    }
+
+
+def _svd_map(config: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    raw = config.get("svd") or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("svd overlay must be a mapping of offset to register spec")
+    parsed: dict[int, dict[str, Any]] = {}
+    for key, spec in raw.items():
+        offset = parse_u32(key, what="svd register offset")
+        if isinstance(spec, int) and not isinstance(spec, bool):
+            spec = {"reset": spec}
+        if not isinstance(spec, dict):
+            raise ConfigError(f"svd register {offset:#x} spec must be a mapping")
+        parsed[offset] = spec
+    return parsed
+
+
+class RegFile(Peripheral):
+    """Sparse 32-bit register file with optional SVD names and resets."""
+
+    config_keys = frozenset({"read_default", "svd", "names", "resets"})
+    modeled_offsets: frozenset[int] = frozenset()
+    reset_values: dict[int, int] = {}
+    register_names: dict[int, str] = {}
+    register_fields: dict[int, dict[int, str]] = {}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.cells: dict[int, int] = dict(self.reset_values)
+        self._names: dict[int, str] = dict(self.register_names)
+        self._fields: dict[int, dict[int, str]] = {
+            offset: dict(bits) for offset, bits in self.register_fields.items()
+        }
+        for offset, spec in _svd_map(self.config).items():
+            # The behavior's own reset wins. SVD fills registers it does not list.
+            if "reset" in spec and offset not in self.cells:
+                self.cells[offset] = parse_u32(spec["reset"], what=f"{self.name} svd reset")
+            if "name" in spec and isinstance(spec["name"], str):
+                self._names[offset] = spec["name"]
+            fields = spec.get("fields") or {}
+            if isinstance(fields, dict):
+                bucket = self._fields.setdefault(offset, {})
+                for bit, field_name in fields.items():
+                    if isinstance(field_name, str):
+                        bucket[int(bit)] = field_name
+        extra_names = self.config.get("names") or {}
+        if isinstance(extra_names, dict):
+            for key, field_name in extra_names.items():
+                if isinstance(field_name, str):
+                    self._names[parse_u32(key, what=f"{self.name} name")] = field_name
+        extra_resets = self.config.get("resets") or {}
+        if isinstance(extra_resets, dict):
+            for key, reset in extra_resets.items():
+                offset = parse_u32(key, what=f"{self.name} reset")
+                self.cells[offset] = parse_u32(reset, what=f"{self.name} reset value")
+        self._modeled = set(self.modeled_offsets)
+
+    def read(self, offset: int, size: int) -> int:
+        word = self._word(offset, size)
+        if word is None:
+            self.last_modeled = False
+            self.log_unhandled("read", offset, size, None)
+            return self.read_default & access_mask(size)
+        self.last_modeled = word in self._modeled
+        stored = self.cells.get(word, 0)
+        shown = self.transform_read(word, stored) & 0xFFFFFFFF
+        return extract_field(shown, offset, size, word)
+
+    def write(self, offset: int, size: int, value: int) -> None:
+        word = self._word(offset, size)
+        if word is None:
+            self.log_unhandled("write", offset, size, value)
+            return
+        old = self.cells.get(word, 0)
+        merged = insert_field(old, offset, size, word, value) & 0xFFFFFFFF
+        self.cells[word] = self.transform_write(word, old, merged) & 0xFFFFFFFF
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        return new
+
+    def accept_poll(self, offset: int, size: int, value: int) -> None:
+        """Remember a poll-loop value so the next read returns it."""
+        word = offset & ~3
+        old = self.cells.get(word, 0)
+        self.cells[word] = insert_field(old, offset, size, word, value) & 0xFFFFFFFF
+        self._modeled.add(word)
+
+    def describe_access(self, offset: int, bit: int | None) -> str:
+        word = offset & ~3
+        reg = self._names.get(word)
+        title = f"{self.name.upper()}.{reg}" if reg else f"{self.name}+{word:#x}"
+        if bit is None:
+            return title
+        field_name = self._fields.get(word, {}).get(bit)
+        if field_name:
+            return f"{title} bit {field_name}"
+        return f"{title} bit {bit}"
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {"cells": {f"{offset:#x}": value for offset, value in sorted(self.cells.items())}}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.cells = {}
+        for key, value in dict(state.get("cells", {})).items():
+            self.cells[int(str(key), 0)] = int(value) & 0xFFFFFFFF
+        self._modeled = set(self.modeled_offsets)
+
+    def _word(self, offset: int, size: int) -> int | None:
+        if size not in (1, 2, 4):
+            return None
+        if offset < 0 or offset + size > self.size:
+            return None
+        word = offset & ~3
+        if offset + size > word + 4:
+            return None
+        return word
+
+
+def _follow_bits(stored: int, pairs: tuple[tuple[int, int], ...]) -> int:
+    """Copy enable bits onto ready bits. Clearing the enable clears ready."""
+    value = stored
+    for src, dst in pairs:
+        bit = (stored >> src) & 1
+        value = (value & ~(1 << dst)) | (bit << dst)
+    return value
+
+
+@register("stm32_rcc")
+class Rcc(RegFile):
+    """F4 RCC: ready bits, SWS tracking SW, and the clock-tree integers."""
+
+    config_keys = RegFile.config_keys | {"hse_hz", "hsi_hz"}
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x70, 0x74})
+    reset_values = {0x00: 0x00000083, 0x04: 0x24003010}
+    register_names = {
+        0x00: "CR",
+        0x04: "PLLCFGR",
+        0x08: "CFGR",
+        0x0C: "CIR",
+        0x10: "AHB1RSTR",
+        0x14: "AHB2RSTR",
+        0x18: "AHB3RSTR",
+        0x20: "APB1RSTR",
+        0x24: "APB2RSTR",
+        0x30: "AHB1ENR",
+        0x34: "AHB2ENR",
+        0x38: "AHB3ENR",
+        0x40: "APB1ENR",
+        0x44: "APB2ENR",
+        0x70: "BDCR",
+        0x74: "CSR",
+    }
+    register_fields = {
+        0x00: {
+            0: "HSION",
+            1: "HSIRDY",
+            16: "HSEON",
+            17: "HSERDY",
+            24: "PLLON",
+            25: "PLLRDY",
+            26: "PLLI2SON",
+            27: "PLLI2SRDY",
+        },
+        0x08: {0: "SW", 2: "SWS"},
+        0x70: {0: "LSEON", 1: "LSERDY"},
+        0x74: {0: "LSION", 1: "LSIRDY"},
+    }
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.hse_hz = parse_int(self.config.get("hse_hz", 8_000_000), what=f"{self.name} hse_hz")
+        self.hsi_hz = parse_int(self.config.get("hsi_hz", 16_000_000), what=f"{self.name} hsi_hz")
+        if self.hse_hz <= 0 or self.hsi_hz <= 0:
+            raise ConfigError(f"{self.name} clock frequency must be positive")
+        self.clocks = self._recompute()
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x00:
+            return _follow_bits(stored, ((0, 1), (16, 17), (24, 25), (26, 27)))
+        if offset == 0x08:
+            sw = stored & 3
+            return (stored & ~0xC) | (sw << 2)
+        if offset == 0x70:
+            return _follow_bits(stored, ((0, 1),))
+        if offset == 0x74:
+            return _follow_bits(stored, ((0, 1),))
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        self.cells[offset] = new
+        self.clocks = self._recompute()
+        return new
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self.clocks = self._recompute()
+
+    def cpu_hz(self) -> int:
+        return int(self.clocks.get("sysclk", self.hsi_hz))
+
+    def timer_hz(self, *, apb2: bool) -> int:
+        key = "timclk2" if apb2 else "timclk1"
+        return int(self.clocks.get(key, self.cpu_hz()))
+
+    def debug_lines(self) -> list[str]:
+        clocks = self.clocks
+        return [
+            f"{self.name} sysclk: {clocks['sysclk']} hclk: {clocks['hclk']} "
+            f"pclk1: {clocks['pclk1']} pclk2: {clocks['pclk2']}"
+        ]
+
+    def _recompute(self) -> dict[str, int]:
+        return compute_clocks(
+            self.cells.get(0x00, 0),
+            self.cells.get(0x04, 0),
+            self.cells.get(0x08, 0),
+            hse_hz=self.hse_hz,
+            hsi_hz=self.hsi_hz,
+        )
+
+
+@register("stm32_pwr")
+class Pwr(RegFile):
+    """PWR. ``VOSRDY`` reads set once ``VOS`` is not zero, which is SystemInit's wait."""
+
+    modeled_offsets = frozenset({0x00, 0x04})
+    register_names = {0x00: "CR", 0x04: "CSR"}
+    register_fields = {0x00: {8: "DBP", 14: "VOS"}, 0x04: {14: "VOSRDY"}}
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x04:
+            vos = (self.cells.get(0x00, 0) >> 14) & 3
+            if vos:
+                return stored | (1 << 14)
+            return stored & ~(1 << 14)
+        return stored
+
+
+@register("stm32_flash")
+class Flash(RegFile):
+    """FLASH interface. ACR reads back. KEYR unlocks. SR.BSY stays clear."""
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10})
+    register_names = {0x00: "ACR", 0x04: "KEYR", 0x08: "OPTKEYR", 0x0C: "SR", 0x10: "CR"}
+    register_fields = {0x0C: {16: "BSY"}, 0x10: {31: "LOCK"}}
+    _KEY1 = 0x45670123
+    _KEY2 = 0xCDEF89AB
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.cells.setdefault(0x10, 1 << 31)  # LOCK
+        self._key_stage = 0
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x04 or offset == 0x08:
+            return 0
+        if offset == 0x0C:
+            return stored & ~(1 << 16)
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x04:
+            if self._key_stage == 0 and new == self._KEY1:
+                self._key_stage = 1
+            elif self._key_stage == 1 and new == self._KEY2:
+                self.cells[0x10] = self.cells.get(0x10, 0) & ~(1 << 31)
+                self._key_stage = 0
+            else:
+                self._key_stage = 0
+            return 0
+        if offset == 0x0C:
+            # rc_w1 status flags. BSY is not writable.
+            return old & ~new & ~(1 << 16)
+        return new
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["key_stage"] = self._key_stage
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self._key_stage = int(state.get("key_stage", 0))
+
+
+@register("stm32_syscfg")
+class SysCfg(RegFile):
+    """SYSCFG. The compensation cell's READY bit follows CMP_PD."""
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20})
+    register_names = {
+        0x00: "MEMRMP",
+        0x04: "PMC",
+        0x08: "EXTICR1",
+        0x0C: "EXTICR2",
+        0x10: "EXTICR3",
+        0x14: "EXTICR4",
+        0x20: "CMPCR",
+    }
+    register_fields = {0x20: {0: "CMP_PD", 8: "READY"}}
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x20:
+            return _follow_bits(stored, ((0, 8),))
+        return stored
+
+
+@register("stm32_exti")
+class Exti(RegFile):
+    """EXTI mask, edge, and pending bits. Pending clears on a write of 1."""
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14})
+    register_names = {
+        0x00: "IMR",
+        0x04: "EMR",
+        0x08: "RTSR",
+        0x0C: "FTSR",
+        0x10: "SWIER",
+        0x14: "PR",
+    }
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x14:
+            return old & ~new
+        if offset == 0x10:
+            pending = self.cells.get(0x14, 0) | new
+            self.cells[0x14] = pending & 0xFFFFFFFF
+            return old | new
+        return new
+
+
+@register("stm32_gpio")
+class Gpio(RegFile):
+    """F4 GPIO. IDR follows ODR for outputs and the board level or pull for inputs."""
+
+    config_keys = RegFile.config_keys | {"pins"}
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24})
+    register_names = {
+        0x00: "MODER",
+        0x04: "OTYPER",
+        0x08: "OSPEEDR",
+        0x0C: "PUPDR",
+        0x10: "IDR",
+        0x14: "ODR",
+        0x18: "BSRR",
+        0x1C: "LCKR",
+        0x20: "AFRL",
+        0x24: "AFRH",
+    }
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.levels: dict[int, int] = {}
+        pins = self.config.get("pins") or []
+        if not isinstance(pins, list):
+            raise ConfigError(f"{self.name} pins must be a list")
+        for item in pins:
+            if not isinstance(item, dict):
+                raise ConfigError(f"{self.name} pin entry must be a mapping")
+            pin = parse_int(item.get("pin"), what=f"{self.name} pin")
+            if not 0 <= pin <= 15:
+                raise ConfigError(f"{self.name} pin {pin} is outside 0..15")
+            if "level" in item and item["level"] is not None:
+                level = item["level"]
+                if isinstance(level, bool):
+                    self.levels[pin] = 1 if level else 0
+                else:
+                    self.levels[pin] = 1 if parse_int(level, what=f"{self.name} pin level") else 0
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x10:
+            return self._idr()
+        if offset == 0x18:
+            return 0
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x18:
+            sets = new & 0xFFFF
+            clears = (new >> 16) & 0xFFFF
+            odr = self.cells.get(0x14, 0)
+            # BRx wins when both halves name the same pin.
+            odr = (odr | sets) & ~clears
+            odr = (odr & ~clears) | (sets & ~clears)
+            self.cells[0x14] = odr & 0xFFFF
+            return 0
+        if offset == 0x10:
+            return old
+        if offset == 0x14:
+            return new & 0xFFFF
+        return new
+
+    def _idr(self) -> int:
+        moder = self.cells.get(0x00, 0)
+        pupdr = self.cells.get(0x0C, 0)
+        odr = self.cells.get(0x14, 0) & 0xFFFF
+        value = 0
+        for pin in range(16):
+            mode = (moder >> (2 * pin)) & 3
+            if mode == 1 or mode == 2:
+                bit = (odr >> pin) & 1
+            elif pin in self.levels:
+                bit = self.levels[pin]
+            else:
+                pull = (pupdr >> (2 * pin)) & 3
+                bit = 1 if pull == 1 else 0
+            value |= bit << pin
+        return value
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["levels"] = {str(pin): level for pin, level in self.levels.items()}
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self.levels = {}
+        for key, level in dict(state.get("levels", {})).items():
+            self.levels[int(key)] = 1 if int(level) else 0
+
+
+@register("stm32_tim")
+class Tim(RegFile):
+    """General-purpose timer with a counter that advances in virtual cycles.
+
+    The counter counts ``0 .. ARR`` and sets ``UIF`` on the wrap. ``UIE``
+    pends ``irq``. The prescaler and the RCC timer clock scale the advance,
+    so a wait on ``CNT`` finishes. Capture/compare channels are sticky.
+    """
+
+    config_keys = RegFile.config_keys | {"irq", "bits", "apb2"}
+    modeled_offsets = frozenset({0x00, 0x0C, 0x10, 0x24, 0x28, 0x2C})
+    register_names = {
+        0x00: "CR1",
+        0x04: "CR2",
+        0x08: "SMCR",
+        0x0C: "DIER",
+        0x10: "SR",
+        0x14: "EGR",
+        0x24: "CNT",
+        0x28: "PSC",
+        0x2C: "ARR",
+        0x34: "CCR1",
+    }
+    register_fields = {0x00: {0: "CEN"}, 0x0C: {0: "UIE"}, 0x10: {0: "UIF"}}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        irq = self.config.get("irq")
+        self.irq = None if irq is None else parse_int(irq, what=f"{self.name} irq")
+        if self.irq is not None and not 0 <= self.irq <= 255:
+            raise ConfigError(f"{self.name} irq must be 0..255")
+        self.bits = parse_int(self.config.get("bits", 16), what=f"{self.name} bits")
+        if self.bits not in (16, 32):
+            raise ConfigError(f"{self.name} bits must be 16 or 32")
+        apb2 = self.config.get("apb2", False)
+        if not isinstance(apb2, bool):
+            raise ConfigError(f"{self.name} apb2 must be true or false")
+        self.apb2 = apb2
+        self._acc = 0
+        self._rcc = None
+
+    def bind_rcc(self, rcc: Rcc | None) -> None:
+        self._rcc = rcc
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset in (0x24, 0x28, 0x2C):
+            mask = 0xFFFFFFFF if self.bits == 32 else 0xFFFF
+            return stored & mask
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x10:
+            return old & new
+        if offset == 0x24:
+            self._acc = 0
+        return new
+
+    def on_instructions(self, steps: int, cycles: int):
+        if steps <= 0 or not (self.cells.get(0x00, 0) & 1):
+            return None
+        cpu_hz = 1
+        tim_hz = 1
+        if self._rcc is not None:
+            cpu_hz = max(self._rcc.cpu_hz(), 1)
+            tim_hz = max(self._rcc.timer_hz(apb2=self.apb2), 1)
+        div = (self.cells.get(0x28, 0) & 0xFFFF) + 1
+        self._acc += max(cycles, 0) * tim_hz
+        quantum = cpu_hz * div
+        ticks = self._acc // quantum
+        self._acc %= quantum
+        if ticks <= 0:
+            return None
+        mask = 0xFFFFFFFF if self.bits == 32 else 0xFFFF
+        arr = self.cells.get(0x2C, 0) & mask
+        period = arr + 1
+        pos = self.cells.get(0x24, 0) & mask
+        if pos > arr:
+            pos = 0
+        total = pos + ticks
+        wraps = total // period
+        self.cells[0x24] = total % period
+        if not wraps:
+            return None
+        self.cells[0x10] = self.cells.get(0x10, 0) | 1
+        if self.cells.get(0x0C, 0) & 1:
+            return self.irq
+        return None
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["acc"] = self._acc
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self._acc = int(state.get("acc", 0))
+
+
+@register("stm32_dma")
+class Dma(RegFile):
+    """F4 DMA. Enabling a stream completes the transfer and sets its TCIF.
+
+    The copy itself is not performed. Firmware that polls the transfer
+    complete flag, or that waits for EN to clear, proceeds. Flags clear
+    through LIFCR / HIFCR.
+    """
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
+    register_names = {0x00: "LISR", 0x04: "HISR", 0x08: "LIFCR", 0x0C: "HIFCR"}
+    _TCIF = (5, 11, 21, 27)
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        for stream in range(8):
+            base = 0x10 + stream * 0x18
+            self._names[base] = f"S{stream}CR"
+            self._names[base + 4] = f"S{stream}NDTR"
+            self._names[base + 8] = f"S{stream}PAR"
+            self._names[base + 12] = f"S{stream}M0AR"
+            self._modeled.add(base)
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset in (0x08, 0x0C):
+            status = 0x00 if offset == 0x08 else 0x04
+            self.cells[status] = self.cells.get(status, 0) & ~new
+            return 0
+        if offset < 0x10 or (offset - 0x10) % 0x18 != 0:
+            return new
+        stream = (offset - 0x10) // 0x18
+        if stream > 7:
+            return new
+        if (new & 1) and not (old & 1):
+            self.cells[offset + 4] = 0  # NDTR
+            self._set_tc(stream)
+            if (new & (1 << 8)) == 0:
+                # EN clears when the transfer finishes, unless the guest
+                # asked the peripheral to hold it. CIRC is bit 8.
+                return new & ~1
+        return new
+
+    def _set_tc(self, stream: int) -> None:
+        group = stream if stream < 4 else stream - 4
+        bit = self._TCIF[group]
+        status = 0x00 if stream < 4 else 0x04
+        self.cells[status] = self.cells.get(status, 0) | (1 << bit)
+
+
+@register("stm32_iwdg")
+class Iwdg(RegFile):
+    """Independent watchdog. PVU and RVU read as 0 so the init loop exits."""
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
+    register_names = {0x00: "KR", 0x04: "PR", 0x08: "RLR", 0x0C: "SR"}
+    register_fields = {0x0C: {0: "PVU", 1: "RVU"}}
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x00 or offset == 0x0C:
+            return 0
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x00:
+            return 0
+        return new
+
+
+@register("stm32_wwdg")
+class Wwdg(RegFile):
+    modeled_offsets = frozenset({0x00, 0x04, 0x08})
+    register_names = {0x00: "CR", 0x04: "CFR", 0x08: "SR"}
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x08:
+            return old & new
+        return new
+
+
+@register("stm32_rtc")
+class Rtc(RegFile):
+    """RTC. INIT sets INITF. RSF and the write-flag bits read as ready."""
+
+    modeled_offsets = frozenset({0x0C})
+    reset_values = {0x0C: 0x00000027}
+    register_names = {0x00: "TR", 0x04: "DR", 0x08: "CR", 0x0C: "ISR", 0x10: "PRER"}
+    register_fields = {0x0C: {5: "RSF", 6: "INITF", 7: "INIT"}}
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset != 0x0C:
+            return stored
+        value = stored | 0x27  # ALRAWF, ALRBWF, WUTWF, RSF
+        if stored & (1 << 7):
+            value |= 1 << 6
+        else:
+            value &= ~(1 << 6)
+        return value
+
+
+@register("stm32_crc")
+class Crc(RegFile):
+    """CRC unit. Word writes fold the STM32 polynomial. The RESET bit reloads."""
+
+    modeled_offsets = frozenset({0x00, 0x04, 0x08})
+    reset_values = {0x00: 0xFFFFFFFF}
+    register_names = {0x00: "DR", 0x04: "IDR", 0x08: "CR"}
+    _POLY = 0x04C11DB7
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x08:
+            return 0
+        if offset == 0x04:
+            return stored & 0xFF
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x00:
+            return _crc_word(old, new)
+        if offset == 0x08:
+            if new & 1:
+                self.cells[0x00] = 0xFFFFFFFF
+            return 0
+        if offset == 0x04:
+            return new & 0xFF
+        return new
+
+
+def _crc_word(crc: int, word: int) -> int:
+    crc = (crc ^ word) & 0xFFFFFFFF
+    for _ in range(32):
+        if crc & 0x80000000:
+            crc = ((crc << 1) ^ Crc._POLY) & 0xFFFFFFFF
+        else:
+            crc = (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+@register("stm32_otg")
+class Otg(RegFile):
+    """USB OTG core-reset handshake. Enumeration is not modeled.
+
+    ``GRSTCTL.CSRST`` reads as 0 after the write that set it, and
+    ``AHBIDL`` reads as 1 so the core-reset poll finishes.
+    """
+
+    modeled_offsets = frozenset({0x10, 0x14})
+    reset_values = {0x10: 0x80000000}
+    register_names = {0x10: "GRSTCTL", 0x14: "GINTSTS", 0x18: "GINTMSK"}
+    register_fields = {0x10: {0: "CSRST", 31: "AHBIDL"}}
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x10:
+            return (stored & ~1) | (1 << 31)
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x10:
+            return new & ~1
+        return new
+
+
+@register("stm32_spi")
+class Spi(RegFile):
+    """SPI handshake. TXE reads set, BSY reads clear, and a DR write makes RXNE.
+
+    The byte shifted out is kept in ``tx``. The byte shifted in is ``miso``
+    (0xFF when the board names no device). A board device can replace ``miso``
+    through ``config`` or ``transfer``.
+    """
+
+    config_keys = RegFile.config_keys | {"miso"}
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
+    reset_values = {0x08: 0x00000002}  # TXE
+    register_names = {0x00: "CR1", 0x04: "CR2", 0x08: "SR", 0x0C: "DR"}
+    register_fields = {0x08: {0: "RXNE", 1: "TXE", 7: "BSY"}}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.miso = parse_u32(self.config.get("miso", 0xFF), what=f"{self.name} miso") & 0xFF
+        self.tx = bytearray()
+        self._rx_byte = self.miso
+        self._rx_pending = False
+        self._transfer = None
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x08:
+            value = (stored & ~0x83) | 0x02  # TXE, not BSY
+            if self.cells.get(0x0C) is not None and self._rx_pending:
+                value |= 1
+            return value
+        if offset == 0x0C:
+            self._rx_pending = False
+            return self._rx_byte & 0xFF
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x0C:
+            byte = new & 0xFF
+            if len(self.tx) < (1 << 20):
+                self.tx.append(byte)
+            produced = self.miso
+            if self._transfer is not None:
+                produced = int(self._transfer(byte)) & 0xFF
+            self._rx_byte = produced
+            self._rx_pending = True
+            return produced
+        return new
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["tx"] = bytes(self.tx)
+        state["rx_byte"] = self._rx_byte
+        state["rx_pending"] = self._rx_pending
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self.tx = bytearray(state.get("tx", b""))
+        self._rx_byte = int(state.get("rx_byte", self.miso)) & 0xFF
+        self._rx_pending = bool(state.get("rx_pending", False))
+
+    def bind_transfer(self, transfer) -> None:
+        self._transfer = transfer
+
+
+@register("stm32_i2c")
+class I2c(RegFile):
+    """I2C master handshake. A start sets SB. The address phase NACKs.
+
+    ``ack_addresses`` lists 7-bit addresses that instead set ADDR, so a
+    board can say the EEPROM is present. The default is to NACK every
+    address and let the probe fall through.
+    """
+
+    config_keys = RegFile.config_keys | {"ack_addresses"}
+    modeled_offsets = frozenset({0x00, 0x04, 0x10, 0x14, 0x18})
+    register_names = {
+        0x00: "CR1",
+        0x04: "CR2",
+        0x08: "OAR1",
+        0x10: "DR",
+        0x14: "SR1",
+        0x18: "SR2",
+        0x1C: "CCR",
+        0x20: "TRISE",
+    }
+    register_fields = {0x14: {0: "SB", 1: "ADDR", 2: "BTF", 7: "TXE", 10: "AF"}}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        raw = self.config.get("ack_addresses") or []
+        if not isinstance(raw, list):
+            raise ConfigError(f"{self.name} ack_addresses must be a list")
+        self.ack = {parse_int(item, what=f"{self.name} address") & 0x7F for item in raw}
+        self.sr1 = 0
+        self._sr1_read = False
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x14:
+            self._sr1_read = True
+            value = self.sr1 | (1 << 7)  # TXE, so a transmit attempt is not stuck
+            return value
+        if offset == 0x18:
+            if self._sr1_read:
+                self.sr1 &= ~0x2  # reading SR2 clears ADDR
+                self._sr1_read = False
+            return 0
+        if offset == 0x10:
+            return 0xFF
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x00:
+            if new & (1 << 8):  # START
+                self.sr1 = (self.sr1 & ~0x406) | 1  # SB, clear ADDR/AF
+            if (new & 1) == 0:
+                self.sr1 = 0
+            return new
+        if offset == 0x10:
+            address = (new >> 1) & 0x7F
+            self.sr1 &= ~1  # SB clears when DR is written
+            if address in self.ack:
+                self.sr1 = (self.sr1 | 0x2) & ~(1 << 10)
+            else:
+                self.sr1 = (self.sr1 | (1 << 10)) & ~0x2
+            return new & 0xFF
+        if offset == 0x14:
+            # Writing 0 to AF clears it. Other flags are not set by software.
+            if (new & (1 << 10)) == 0:
+                self.sr1 &= ~(1 << 10)
+            return old
+        return new
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["sr1"] = self.sr1
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self.sr1 = int(state.get("sr1", 0)) & 0xFFFFFFFF
+        self._sr1_read = False
+
+
+@register("stm32_adc")
+class Adc(RegFile):
+    """ADC1/2/3 in one window. SWSTART raises EOC. DR reads the channel sample.
+
+    The sample defaults to mid-scale so a temperature manager does not see
+    an open or shorted thermistor. ``channels`` overrides a channel number.
+    """
+
+    config_keys = RegFile.config_keys | {"channels", "default_sample"}
+    register_names = {0x00: "SR", 0x04: "CR1", 0x08: "CR2", 0x4C: "DR"}
+    register_fields = {0x00: {1: "EOC", 4: "STRT"}, 0x08: {0: "ADON", 30: "SWSTART"}}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.default_sample = parse_u32(
+            self.config.get("default_sample", 2048), what=f"{self.name} default_sample"
+        ) & 0xFFF
+        raw = self.config.get("channels") or {}
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{self.name} channels must be a mapping")
+        self.channels: dict[int, int] = {}
+        for key, sample in raw.items():
+            channel = parse_int(key, what=f"{self.name} channel")
+            self.channels[channel] = parse_u32(sample, what=f"{self.name} sample") & 0xFFF
+        self._eoc = [False, False, False]
+        self._sample = [self.default_sample, self.default_sample, self.default_sample]
+        for offset in (0x00, 0x08, 0x4C, 0x100, 0x108, 0x14C, 0x200, 0x208, 0x24C):
+            self._modeled.add(offset)
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        bank, local = self._bank(offset)
+        if bank is None:
+            return stored
+        if local == 0x00:
+            value = stored & ~0x12
+            if self._eoc[bank]:
+                value |= 1 << 1
+            return value
+        if local == 0x4C:
+            self._eoc[bank] = False
+            return self._sample[bank] & 0xFFF
+        if local == 0x08:
+            return stored & ~(1 << 30)
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        bank, local = self._bank(offset)
+        if bank is None:
+            return new
+        if local == 0x08 and (new & (1 << 30)):
+            self._eoc[bank] = True
+            channel = self.cells.get(self._sqr3(bank), 0) & 0x1F
+            self._sample[bank] = self.channels.get(channel, self.default_sample)
+            return new & ~(1 << 30)
+        if local == 0x00:
+            return old & new
+        return new
+
+    def _bank(self, offset: int) -> tuple[int | None, int]:
+        if offset >= 0x300:
+            return None, offset
+        return offset // 0x100, offset % 0x100
+
+    def _sqr3(self, bank: int) -> int:
+        return bank * 0x100 + 0x34
+
+    def snapshot_state(self) -> dict[str, Any]:
+        state = super().snapshot_state()
+        state["eoc"] = list(self._eoc)
+        state["sample"] = list(self._sample)
+        return state
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        eoc = list(state.get("eoc", [False, False, False]))
+        sample = list(state.get("sample", [self.default_sample] * 3))
+        self._eoc = [bool(item) for item in (eoc + [False, False, False])[:3]]
+        self._sample = [int(item) & 0xFFF for item in (sample + [self.default_sample] * 3)[:3]]
+
+
+@register("stm32_dbgmcu")
+class Dbgmcu(RegFile):
+    """DBGMCU. IDCODE is the part identity the bootloader branches on."""
+
+    config_keys = RegFile.config_keys | {"idcode"}
+    modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
+    register_names = {0x00: "IDCODE", 0x04: "CR", 0x08: "APB1_FZ", 0x0C: "APB2_FZ"}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.idcode = parse_u32(self.config.get("idcode", 0x10076413), what=f"{self.name} idcode")
+        self.cells[0x00] = self.idcode
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x00:
+            return self.idcode
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x00:
+            return self.idcode
+        return new
+
+
+@register("stm32_mmio")
+class Mmio(RegFile):
+    """Sticky register file for an F4 peripheral that has no behavior yet.
+
+    Reads stay unmodeled, so a poll of a ready bit in here is satisfied by
+    the machine poll loop instead of by a hand-written stub.
+    """
+
+    modeled_offsets = frozenset()

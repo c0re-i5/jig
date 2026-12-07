@@ -11,6 +11,7 @@ import logging
 
 from unicorn import (
     UC_ARCH_ARM,
+    UC_HOOK_BLOCK,
     UC_HOOK_CODE,
     UC_HOOK_INTR,
     UC_HOOK_MEM_PROT,
@@ -31,12 +32,14 @@ from unicorn.arm_const import (
     UC_ARM_REG_BASEPRI,
     UC_ARM_REG_CONTROL,
     UC_ARM_REG_FAULTMASK,
+    UC_ARM_REG_FPSCR,
     UC_ARM_REG_LR,
     UC_ARM_REG_MSP,
     UC_ARM_REG_PC,
     UC_ARM_REG_PRIMASK,
     UC_ARM_REG_PSP,
     UC_ARM_REG_R0,
+    UC_ARM_REG_S0,
     UC_ARM_REG_R1,
     UC_ARM_REG_R2,
     UC_ARM_REG_R3,
@@ -51,6 +54,11 @@ from unicorn.arm_const import (
     UC_ARM_REG_R12,
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
+    UC_CPU_ARM_CORTEX_M0,
+    UC_CPU_ARM_CORTEX_M3,
+    UC_CPU_ARM_CORTEX_M33,
+    UC_CPU_ARM_CORTEX_M4,
+    UC_CPU_ARM_CORTEX_M7,
 )
 from unicorn.unicorn_const import (
     UC_MEM_FETCH_PROT,
@@ -74,6 +82,18 @@ BKPT_VECTOR = 7
 SVC_VECTOR = 2
 
 _SCS_PAGE = 0xE000E000
+
+# (unicorn cpu id, CPUID, FPU present). cortex-m4f is the FPU build of M4:
+# Unicorn has one M4 model, and the NVIC uses the flag for extended frames.
+_CPU_MODELS = {
+    "cortex-m0": (UC_CPU_ARM_CORTEX_M0, 0x410CC200, False),
+    "cortex-m3": (UC_CPU_ARM_CORTEX_M3, 0x410FC231, False),
+    "cortex-m4": (UC_CPU_ARM_CORTEX_M4, 0x410FC241, True),
+    "cortex-m4f": (UC_CPU_ARM_CORTEX_M4, 0x410FC241, True),
+    "cortex-m7": (UC_CPU_ARM_CORTEX_M7, 0x411FC270, True),
+    "cortex-m33": (UC_CPU_ARM_CORTEX_M33, 0x410FD213, True),
+}
+_DEFAULT_CPUID = 0x410FC231
 
 _REGISTERS: tuple[tuple[str, int], ...] = (
     ("r0", UC_ARM_REG_R0),
@@ -120,14 +140,29 @@ class UnicornCortexM(CpuBackend):
     """Cortex-M via ``UC_ARCH_ARM`` + ``UC_MODE_THUMB | UC_MODE_MCLASS``."""
 
     arch = "cortex-m"
+    supports_block = True
 
-    def __init__(self) -> None:
+    def __init__(self, cpu: str | None = None) -> None:
         super().__init__()
         # The C API times out in microseconds. The Python docstring that says
         # milliseconds does not match Unicorn 2.1 (uc_emu_start).
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS | UC_MODE_LITTLE_ENDIAN)
-        self.nvic = Nvic(_UnicornCore(self))
+        self.cpu_name = cpu
+        cpuid = _DEFAULT_CPUID
+        fpu = False
+        if cpu is not None:
+            try:
+                model, cpuid, fpu = _CPU_MODELS[cpu]
+            except KeyError as exc:
+                known = ", ".join(sorted(_CPU_MODELS))
+                raise BackendError(f"unknown cpu {cpu!r}. Known: {known}") from exc
+            try:
+                self.uc.ctl_set_cpu_model(model)
+            except UcError as exc:
+                raise BackendError(f"unicorn rejected cpu {cpu}: {exc}") from exc
+        self.nvic = Nvic(_UnicornCore(self), fpu=fpu, cpuid=cpuid)
         self._scs_ready = False
+        self._code_hooked = False
 
     def map_memory(self, address: int, size: int, perms: int) -> None:
         self._check_pages(address, size)
@@ -204,14 +239,51 @@ class UnicornCortexM(CpuBackend):
             raise BackendError(f"emu_stop failed: {exc}") from exc
 
     def hook_code(self, callback) -> None:
+        if self._code_hooked:
+            return
+        self._code_hooked = True
+
         def inner(_uc, address, size, _user) -> None:
-            # Guest MSR/MOV/LDR into SP happen inside Unicorn and skip
-            # write_register. Clear the bits before the instruction, and
-            # before exception entry, so the next use sees hardware RAZ.
-            self.align_stack_pointers()
+            # Alignment lives in the machine hook. Doing it here makes a
+            # block-mode gate, which returns immediately, pay three register
+            # reads on every instruction.
             callback(address, size)
 
         self.uc.hook_add(UC_HOOK_CODE, inner)
+
+    def hook_block(self, callback) -> None:
+        def inner(_uc, address, size, _user) -> None:
+            callback(address, size)
+
+        self.uc.hook_add(UC_HOOK_BLOCK, inner)
+
+    def read_sreg(self, index: int) -> int:
+        if not 0 <= index <= 31:
+            raise BackendError(f"S register {index} is out of range")
+        try:
+            return self._u32(self.uc.reg_read(UC_ARM_REG_S0 + index))
+        except UcError as exc:
+            raise BackendError(f"cannot read s{index}: {exc}") from exc
+
+    def write_sreg(self, index: int, value: int) -> None:
+        if not 0 <= index <= 31:
+            raise BackendError(f"S register {index} is out of range")
+        try:
+            self.uc.reg_write(UC_ARM_REG_S0 + index, value & 0xFFFFFFFF)
+        except UcError as exc:
+            raise BackendError(f"cannot write s{index}: {exc}") from exc
+
+    def read_fpscr(self) -> int:
+        try:
+            return self._u32(self.uc.reg_read(UC_ARM_REG_FPSCR))
+        except UcError as exc:
+            raise BackendError(f"cannot read fpscr: {exc}") from exc
+
+    def write_fpscr(self, value: int) -> None:
+        try:
+            self.uc.reg_write(UC_ARM_REG_FPSCR, value & 0xFFFFFFFF)
+        except UcError as exc:
+            raise BackendError(f"cannot write fpscr: {exc}") from exc
 
     def align_stack_pointers(self) -> None:
         """Force SP, MSP, and PSP to word alignment if a guest write left them odd."""
@@ -393,3 +465,15 @@ class _UnicornCore:
 
     def write_mem(self, address: int, data: bytes) -> None:
         self._backend.write_memory(address, data)
+
+    def read_sreg(self, index: int) -> int:
+        return self._backend.read_sreg(index)
+
+    def write_sreg(self, index: int, value: int) -> None:
+        self._backend.write_sreg(index, value)
+
+    def read_fpscr(self) -> int:
+        return self._backend.read_fpscr()
+
+    def write_fpscr(self, value: int) -> None:
+        self._backend.write_fpscr(value)
