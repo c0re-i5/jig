@@ -73,7 +73,7 @@ from rehost.backends.base import CpuBackend, MemAccess
 from rehost.backends.registry import register_backend
 from rehost.errors import BackendError
 from rehost.memory import PERM_EXEC, PERM_READ, PERM_WRITE
-from rehost.nvic import EXC_SVCALL, Nvic, raz_sp
+from rehost.nvic import EXC_SVCALL, REDIRECT, Nvic, raz_sp
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,12 @@ BKPT_VECTOR = 7
 SVC_VECTOR = 2
 
 _SCS_PAGE = 0xE000E000
+
+# EPSR ITSTATE, split as bits [15:10] and [26:25]. Predication is compiled
+# into the current translation block, so clearing these during a memory
+# hook does not change that instruction. Leaving them set makes Unicorn
+# translate the next block as still inside the IT block.
+_ITSTATE_MASK = (3 << 25) | (0x3F << 10)
 
 # (unicorn cpu id, CPUID, FPU present). cortex-m4f is the FPU build of M4:
 # Unicorn has one M4 model, and the NVIC uses the flag for extended frames.
@@ -163,6 +169,9 @@ class UnicornCortexM(CpuBackend):
         self.nvic = Nvic(_UnicornCore(self), fpu=fpu, cpuid=cpuid)
         self._scs_ready = False
         self._code_hooked = False
+        # PC written by interrupt entry or exception return. The next code
+        # hook must land there. None on the common path.
+        self._redirect_pc: int | None = None
 
     def map_memory(self, address: int, size: int, perms: int) -> None:
         self._check_pages(address, size)
@@ -246,7 +255,10 @@ class UnicornCortexM(CpuBackend):
         def inner(_uc, address, size, _user) -> None:
             # Alignment lives in the machine hook. Doing it here makes a
             # block-mode gate, which returns immediately, pay three register
-            # reads on every instruction.
+            # reads on every instruction. The redirect check is one pointer
+            # compare unless an entry or exception return is outstanding.
+            if self._reject_missed_redirect(address):
+                return
             callback(address, size)
 
         self.uc.hook_add(UC_HOOK_CODE, inner)
@@ -300,12 +312,14 @@ class UnicornCortexM(CpuBackend):
 
     def hook_memory_read(self, callback, start: int, end: int) -> None:
         def inner(_uc, _access, address, size, value, _user) -> None:
+            self._clear_stale_itstate()
             callback(address, size, value)
 
         self.uc.hook_add(UC_HOOK_MEM_READ, inner, begin=start, end=end)
 
     def hook_memory_write(self, callback, start: int, end: int) -> None:
         def inner(_uc, _access, address, size, value, _user) -> None:
+            self._clear_stale_itstate()
             callback(address, size, value)
 
         self.uc.hook_add(UC_HOOK_MEM_WRITE, inner, begin=start, end=end)
@@ -340,6 +354,11 @@ class UnicornCortexM(CpuBackend):
         self._sync_pending_irqs()
         if self.nvic.fault:
             self.cpu_fault = self.nvic.fault
+        elif effect == REDIRECT:
+            # Entry and EXC_RETURN both come back as redirect. The next
+            # code hook has to be this PC; a stale ITSTATE makes Unicorn
+            # drop the write and execute the hooked instruction instead.
+            self._redirect_pc = self.read_register("pc") & ~1
         return effect
 
     def take_svc(self) -> None:
@@ -353,6 +372,7 @@ class UnicornCortexM(CpuBackend):
         super().prepare_run()
         self.nvic.fault = None
         self.nvic.reset_request = None
+        self._redirect_pc = None
 
     def take_reset_request(self) -> str | None:
         request = self.nvic.reset_request
@@ -363,6 +383,7 @@ class UnicornCortexM(CpuBackend):
         self.nvic.reset()
         self._sync_pending_irqs()
         self.cpu_fault = None
+        self._redirect_pc = None
 
     def set_vector_table(self, address: int) -> None:
         self.nvic.vtor = address & 0xFFFFFF80
@@ -389,6 +410,7 @@ class UnicornCortexM(CpuBackend):
         self.nvic.restore_state(state or {})
         self._sync_pending_irqs()
         self.cpu_fault = None
+        self._redirect_pc = None
 
     def _on_scs_read(self, address: int, size: int, _value: int) -> None:
         data = self.nvic.io_read(address, size, ipsr=self.read_register("xpsr") & 0x1FF)
@@ -442,6 +464,45 @@ class UnicornCortexM(CpuBackend):
             return self._u32(self.uc.reg_read(UC_ARM_REG_PC))
         except UcError:
             return None
+
+    def _clear_stale_itstate(self) -> None:
+        """Drop ITSTATE left behind by a memory hook inside an IT block.
+
+        Unicorn's ``restore_state_to_opc`` writes the in-block condexec bits
+        into xPSR and then continues the same translation block. The next
+        block is translated as conditional, and its code hook is emitted
+        with ``UC_HOOK_FLAG_NO_STOP``, so a later PC write is ignored.
+        The read is the common cost; the write happens only while the bits
+        are set.
+        """
+        xpsr = self.uc.reg_read(UC_ARM_REG_XPSR)
+        if xpsr & _ITSTATE_MASK:
+            self.uc.reg_write(UC_ARM_REG_XPSR, xpsr & ~_ITSTATE_MASK)
+
+    def _reject_missed_redirect(self, address: int) -> bool:
+        """Stop if the previous entry or exception return did not land.
+
+        Returns True when the guest instruction must not be dispatched.
+        The hook that first sees the miss was often translated with
+        ``UC_HOOK_FLAG_NO_STOP``, so ``emu_stop`` is reverted and the next
+        hook has to request the stop again. The fault text stays the first
+        landing.
+        """
+        expected = self._redirect_pc
+        if expected is None:
+            return False
+        landed = address & ~1
+        if landed == expected and self.cpu_fault is None:
+            self._redirect_pc = None
+            return False
+        if self.cpu_fault is None:
+            self.cpu_fault = (
+                "Unicorn dropped the PC write "
+                f"(redirect to {expected:#x}, landed at {landed:#x})"
+            )
+            self._clear_stale_itstate()
+        self.stop()
+        return True
 
     @staticmethod
     def _u32(value: int) -> int:

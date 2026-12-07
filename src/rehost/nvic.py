@@ -33,9 +33,11 @@ Modeled
     An asynchronous exception waits until the predicated instructions have
     finished. The extent is the byte range after the ``IT`` encoding, not a
     count of code-hook calls: Unicorn does not call the hook for a predicate
-    that fails, and it does not expose ITSTATE in xPSR. Redirecting PC
-    between the predicated instructions does not stick on this backend, and
-    the stacked xPSR would be read back as data.
+    that fails. A memory hook on an instruction inside the block can leave
+    a stale ITSTATE in xPSR; the Unicorn backend clears those bits in the
+    hook, because predication was fixed when the block was translated.
+    Redirecting PC between the predicated instructions does not stick on
+    this backend, and the stacked xPSR would be read back as data.
 
     Not modeled
     Tail-chaining and late arrival. A new exception taken as another returns is
