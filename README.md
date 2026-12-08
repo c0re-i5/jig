@@ -1,5 +1,7 @@
 # Jig
 
+[![CI](https://github.com/c0re-i5/jig/actions/workflows/ci.yml/badge.svg)](https://github.com/c0re-i5/jig/actions/workflows/ci.yml)
+
 Jig is a machine shop for plant-controller firmware: emulate it, instrument it, fuzz it, and triage what breaks. The command is `jig-emu`. The installable distribution name is `jigfw`. The import package is still `rehost` (`import rehost`, `python -m rehost`), so existing imports keep working. The default CPU backend is [Unicorn](https://www.unicorn-engine.org/) emulating Cortex-M (Thumb and Thumb-2). Memory maps and peripherals come from a YAML or TOML file. A second backend drives `qemu-system-arm` on the Cortex-M3 board QEMU already ships (`mps2-an385`); select it with `--backend qemu`. A third drives [Renode](https://renode.io/) on the Cortex-M4 platform Renode already ships (`@platforms/cpus/nrf52840.repl`); select it with `--backend renode`. A fourth is Unicorn on RV32 (`UC_ARCH_RISCV`, `UC_MODE_RISCV32`); select it with `--backend riscv` or `arch: riscv` / `arch: riscv32`. That backend is a first RV32I slice. See [RISC-V](#risc-v).
 
 The tool does not download firmware. Tests and the built-in fixtures are synthetic programs assembled from source in this repository. `--firmware` accepts a raw bin, a little-endian ARM ELF32, or Intel HEX. Two local smokes on published images are written up and are not in this tree, and CI does not run them: P2IM CNC (grbl 0.8c on STM32F407VG) through a Grbl session, and P2IM Console (RIOT on an NXP FRDM-K64F) through the shell banner and one `help`. See [P2IM CNC](#p2im-cnc) and [P2IM Console](#p2im-console). Read [RESPONSIBLE_USE.md](RESPONSIBLE_USE.md) before you point the tool at a real image.
@@ -15,6 +17,8 @@ jig-emu run --fixture uart-gpio
 ```
 
 `pip install -e .` is enough to run the CLI. The `[dev]` extra adds pytest.
+
+[CI](https://github.com/c0re-i5/jig/actions/workflows/ci.yml) runs that suite on Python 3.11 and 3.12. The job installs Ubuntu `gcc-arm-none-eabi` first, so the STM32F407 boot test compiles `tests/fw/stm32f407` and runs. Without `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`, that test skips. Tests that spawn `qemu-system-arm` or `renode` skip when those binaries are absent. CI does not install them: Renode is not an Ubuntu package, and the QEMU tests stay optional the same way, so a green run is the Unicorn suite plus the ARM boot image.
 
 A successful fixture run looks like this:
 
