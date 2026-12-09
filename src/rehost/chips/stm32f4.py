@@ -266,6 +266,8 @@ class Stm32F4:
             if existing is not None:
                 if "peripheral" not in existing:
                     continue
+                # Every plugin accepts this overlay. Poll logs use the names.
+                # Resets fill registers the plugin does not already own.
                 config = existing.setdefault("config", {})
                 merged = dict(spec)
                 merged.update(config.get("svd") or {})

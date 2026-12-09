@@ -16,6 +16,8 @@ from rehost.config import parse_config
 from rehost.errors import ConfigError
 from rehost.machine import Machine
 from rehost.nvic import EXC_SYSTICK, Nvic
+from rehost.peripherals import create_peripheral
+from rehost.peripherals.base import Peripheral
 from rehost.peripherals.stm32f4 import compute_clocks
 from rehost.poll import decode_poll
 from rehost.svd import load_svd
@@ -23,6 +25,7 @@ from tests.helpers import machine_from_asm
 
 _FW = Path(__file__).resolve().parent / "fw" / "stm32f407"
 _SVD = Path(__file__).resolve().parent / "data" / "tiny.svd"
+_SLICE = Path(__file__).resolve().parent / "data" / "chip_slice.svd"
 
 
 class _Core:
@@ -186,6 +189,235 @@ def test_svd_loader_names_and_derived_peripherals():
     derived = device.peripherals[1]
     assert derived.name == "RNG2"
     assert any(reg.name == "SR" for reg in derived.registers)
+
+
+def test_svd_overlay_is_reserved_on_every_peripheral():
+    """``svd`` is a register overlay, not a behavior knob.
+
+    A subclass that replaces ``config_keys`` and never mentions ``svd``
+    still accepts the overlay. Names show up in ``describe_access``.
+    Resets fill registers the subclass does not drive. Any other unknown
+    field is still rejected.
+    """
+
+    class Probe(Peripheral):
+        config_keys = frozenset({"read_default", "kept"})
+
+    probe = Probe(
+        name="probe",
+        base=0,
+        size=0x20,
+        config={
+            "kept": 1,
+            "svd": {"0x4": {"name": "CR", "reset": 0x70, "fields": {"4": "EN"}}},
+        },
+    )
+    assert probe.config["kept"] == 1
+    assert probe.describe_access(4, 4) == "PROBE.CR bit EN"
+    assert probe.read(4, 4) == 0x70
+    assert probe.last_modeled is False
+    # No overlay: the old offset form, and the default read.
+    bare = Probe(name="probe", base=0, size=0x20, config={})
+    assert bare.describe_access(4, 4) == "probe+0x4 bit 4"
+    assert bare.read(4, 4) == 0
+    with pytest.raises(ConfigError, match=r"does not accept config field\(s\): nope$"):
+        Probe(name="probe", base=0, size=0x20, config={"svd": {}, "nope": 1})
+
+    # Plugins that replace config_keys outright, including ones the chip
+    # profile never points an SVD window at.
+    uart = create_peripheral(
+        "uart",
+        name="usart2",
+        base=0x40004400,
+        size=0x400,
+        config={
+            "data_offset": 0x04,
+            "status_offset": 0x00,
+            "tx_empty_mask": 0x80,
+            "cr1_offset": 0x0C,
+            "control_offsets": [0x08, 0x10, 0x14, 0x18],
+            "svd": {
+                "0x0": {"name": "SR", "reset": 0, "fields": {"7": "TXE"}},
+                "0x8": {"name": "BRR", "reset": 0x1234},
+                "0x1c": {"name": "EXTRA", "reset": 0x55, "fields": {"0": "EN"}},
+            },
+        },
+    )
+    uart.last_modeled = True
+    assert uart.read(0, 4) & 0x80
+    assert uart.last_modeled is True
+    assert uart.read(0x08, 4) == 0x1234
+    uart.last_modeled = True
+    assert uart.read(0x1C, 4) == 0x55
+    assert uart.last_modeled is False
+    assert uart.describe_access(0, 7) == "USART2.SR bit TXE"
+
+    timer = create_peripheral(
+        "timer",
+        name="tim2",
+        base=0x40000000,
+        size=0x400,
+        config={"svd": {"0x0": {"name": "CR1", "reset": 1}}},
+    )
+    assert timer.read(0, 4) == 0
+    assert timer.describe_access(0, None) == "TIM2.CR1"
+
+    systick = create_peripheral(
+        "systick",
+        name="systick",
+        base=0xE000E010,
+        size=0x10,
+        config={
+            "svd": {
+                "0x0": {"name": "CTRL", "reset": 0xFFFFFFFF, "fields": {"0": "ENABLE"}},
+                "0xc": {"name": "CALIB", "reset": 0},
+            }
+        },
+    )
+    assert systick.read(0, 4) == 0
+    assert systick.read(0x0C, 4) == 0x00FFFFFF
+    assert systick.describe_access(0, 0) == "SYSTICK.CTRL bit ENABLE"
+
+    dwt = create_peripheral(
+        "dwt",
+        name="dwt",
+        base=0xE0001000,
+        size=0x1000,
+        config={
+            "svd": {
+                "0x0": {"name": "CTRL", "reset": 0x40000000},
+                "0x8": {"name": "CPICNT", "reset": 0xABC},
+            }
+        },
+    )
+    assert dwt.read(0, 4) == 0
+    assert dwt.read(0x08, 4) == 0xABC
+    assert dwt.describe_access(0x08, None) == "DWT.CPICNT"
+
+    gpio = create_peripheral(
+        "gpio",
+        name="gpioa",
+        base=0x40020000,
+        size=0x400,
+        config={
+            "svd": {
+                "0x0": {"name": "ODR", "reset": 0xFFFF},
+                "0x20": {"name": "OSPEEDR", "reset": 3},
+            }
+        },
+    )
+    assert gpio.read(0, 4) == 0
+    assert gpio.read(0x20, 4) == 3
+    assert gpio.describe_access(0x20, None) == "GPIOA.OSPEEDR"
+
+    block = create_peripheral(
+        "register_block",
+        name="blk",
+        base=0x40000000,
+        size=0x100,
+        config={"registers": {"0x0": {"reset": 0x11}}, "svd": {"0x4": {"name": "SR", "reset": 0x42}}},
+    )
+    assert block.read(0, 4) == 0x11
+    assert block.read(4, 4) == 0x42
+    assert block.describe_access(4, None) == "BLK.SR"
+
+    create_peripheral(
+        "bitband",
+        name="alias",
+        base=0x42000000,
+        size=0x400,
+        config={"target": 0x40000000, "svd": {"0x0": {"name": "BIT", "reset": 1}}},
+    )
+    unimplemented = create_peripheral(
+        "unimplemented",
+        name="hole",
+        base=0x40000000,
+        size=0x100,
+        config={"svd": {"0x0": {"name": "CR", "reset": 0x9}}},
+    )
+    assert unimplemented.read(0, 4) == 0x9
+    assert unimplemented.describe_access(0, None) == "HOLE.CR"
+
+
+@pytest.mark.parametrize("chip", ["stm32f405", "stm32f407", "stm32f429"])
+def test_chip_profile_loads_an_svd_on_every_modelled_peripheral(chip: str):
+    """A vendor-shaped SVD must load on top of any chip profile.
+
+    The slice covers every USART/UART, SPI, and I2C the profile models,
+    plus SysTick, DWT, RCC, DAC, and a block the profile does not have.
+    Behavior-owned resets stay. The SVD fills the rest and names them.
+    """
+    config = parse_config(
+        {
+            "name": "svd-board",
+            "arch": "cortex-m",
+            "chip": chip,
+            "cpu": "cortex-m4f",
+            "chip_config": {"svd": str(_SLICE)},
+            "pins": [{"name": "led", "port": "C", "pin": 13, "level": 1}],
+            "devices": [
+                {"name": "spi1_idle", "kind": "spi", "peripheral": "spi1", "miso": 0x5A},
+                {"name": "eeprom", "kind": "i2c", "peripheral": "i2c1", "address": 0x50},
+            ],
+        }
+    )
+    machine = Machine(config)
+    assert machine.peripheral("gpioc").levels[13] == 1
+
+    for name in ("usart1", "usart2", "usart3", "uart4", "uart5", "usart6"):
+        uart = machine.peripheral(name)
+        uart.last_modeled = True
+        assert uart.read(0, 4) & 0x80, name
+        assert uart.last_modeled is True
+        assert uart.read(0x08, 4) == 0x1234, name
+        uart.last_modeled = True
+        assert uart.read(0x1C, 4) == 0x55, name
+        assert uart.last_modeled is False
+        assert uart.describe_access(0, 7) == f"{name.upper()}.SR bit TXE"
+        assert uart.describe_access(0x08, None) == f"{name.upper()}.BRR"
+
+    for name in ("spi1", "spi2", "spi3"):
+        spi = machine.peripheral(name)
+        assert spi.read(0x08, 4) & 0x2, name
+        assert spi.last_modeled is True
+        assert spi.describe_access(0x08, 1) == f"{name.upper()}.SR bit TXE"
+        assert spi.read(0x1C, 4) == 0xA5, name
+        assert spi.last_modeled is False
+        assert spi.describe_access(0x1C, 0) == f"{name.upper()}.I2SCFGR bit CHLEN"
+    assert machine.peripheral("spi1").miso == 0x5A
+
+    for name in ("i2c1", "i2c2", "i2c3"):
+        i2c = machine.peripheral(name)
+        assert i2c.read(0x08, 4) == 0x1, name
+        assert i2c.describe_access(0x08, None) == f"{name.upper()}.OAR1"
+    assert 0x50 in machine.peripheral("i2c1").ack
+
+    rcc = machine.peripheral("rcc")
+    assert rcc.read(0, 4) & 0x83 == 0x83
+    assert rcc.read(4, 4) == 0x24003010
+    assert rcc.read(0x50, 4) == 1
+    assert rcc.describe_access(0x50, None) == "RCC.AHB1LPENR"
+
+    dac = machine.peripheral("dac")
+    assert dac.read(0, 4) == 0
+    assert dac.last_modeled is False
+    assert dac.describe_access(0, 0) == "DAC.CR bit EN1"
+
+    spare = machine.peripheral("spare")
+    assert spare.read(0, 4) == 0x11
+    assert spare.describe_access(0, 0) == "SPARE.CR bit EN"
+
+    systick = machine.peripheral("systick")
+    assert systick.read(0, 4) == 0
+    assert systick.read(0x0C, 4) == 0x00FFFFFF
+    assert systick.describe_access(0, 0) == "SYSTICK.CTRL bit ENABLE"
+    assert systick.describe_access(0x0C, None) == "SYSTICK.CALIB"
+
+    dwt = machine.peripheral("dwt")
+    assert dwt.read(0, 4) == 0
+    assert dwt.read(0x08, 4) == 0xABC
+    assert dwt.describe_access(0, None) == "DWT.CTRL"
+    assert dwt.describe_access(0x08, None) == "DWT.CPICNT"
 
 
 def test_virtual_clock_advances_systick_and_dwt():

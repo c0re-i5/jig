@@ -746,7 +746,9 @@ A pending exception runs when it is enabled, not already active, and its group p
 
 `WFI` and `WFE` do not suspend the emulator. If an exception can be taken, the stacked return PC is the instruction after the hint. Otherwise the hint retires in one instruction, including when PRIMASK or BASEPRI is holding a pending interrupt off, so `timeout_ms` and `max_instructions` still stop a wait loop.
 
-Not modeled: tail-chaining and late arrival (a new exception after a return is unstacked and stacked again), lazy floating-point frames (`EXC_RETURN` bit 4 clear stops the run), v8-M stack limits and security extensions, and `SLEEPONEXIT` / `SLEEPDEEP` (the bits are stored and do not change control). `AIRCR.SYSRESETREQ` and `VECTRESET` are modeled: see the boot paragraph above. A bad VECTKEY does not request a reset.
+An FPU cpu (`cortex-m4`, `cortex-m4f`, `cortex-m7`, or `cortex-m33`) models lazy floating-point frames. `FPCCR` resets with `ASPEN` and `LSPEN` set. When `CONTROL.FPCA` and `FPCCR.ASPEN` are set, entry clears `EXC_RETURN` bit 4 and reserves the extended frame. With `LSPEN` set the slot stays empty until the next floating-point instruction writes `S0`-`S15` and `FPSCR` to `FPCAR`; with `LSPEN` clear those registers are stacked on entry. Without one of those CPUs, an `EXC_RETURN` with bit 4 clear still stops the run.
+
+Not modeled: tail-chaining and late arrival (a new exception after a return is unstacked and stacked again), v8-M stack limits and security extensions, and `SLEEPONEXIT` / `SLEEPDEEP` (the bits are stored and do not change control). `AIRCR.SYSRESETREQ` and `VECTRESET` are modeled: see the boot paragraph above. A bad VECTKEY does not request a reset.
 
 ## Stack pointer, ready bits, and bit-band
 

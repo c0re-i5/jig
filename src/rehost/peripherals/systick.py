@@ -24,7 +24,6 @@ from __future__ import annotations
 from typing import Any
 
 from rehost.config import parse_u32
-from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
 from rehost.peripherals.registry import register
 
@@ -57,8 +56,7 @@ class SysTick(Peripheral):
     def read(self, offset: int, size: int) -> int:
         word = self._word_for(offset)
         if word is None:
-            self.log_unhandled("read", offset, size, None)
-            return self.read_default & access_mask(size)
+            return self.unhandled_read(offset, size)
         if word == CTRL:
             value = self.ctrl
             if self.countflag:

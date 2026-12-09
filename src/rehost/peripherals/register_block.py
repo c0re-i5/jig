@@ -37,7 +37,6 @@ from typing import Any
 
 from rehost.config import parse_int, parse_u32
 from rehost.errors import ConfigError
-from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
 from rehost.peripherals.registry import register
 
@@ -133,8 +132,7 @@ class RegisterBlock(Peripheral):
         cell = self._cell_for(offset, size)
         if cell is None:
             self.last_modeled = False
-            self.log_unhandled("read", offset, size, None)
-            return self.read_default & access_mask(size)
+            return self.unhandled_read(offset, size)
         self.last_modeled = True
         return extract_field(self._shown(cell), offset, size, cell.offset)
 

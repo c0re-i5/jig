@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral
 from rehost.peripherals.registry import register
 
@@ -32,8 +31,7 @@ class Unimplemented(Peripheral):
 
             return extract_field(self._poll_words[word], offset, size, word)
         self.last_modeled = False
-        self.log_unhandled("read", offset, size, None)
-        return self.read_default & access_mask(size)
+        return self.unhandled_read(offset, size)
 
     def accept_poll(self, offset: int, size: int, value: int) -> None:
         from rehost.peripherals.base import insert_field

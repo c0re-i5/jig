@@ -29,6 +29,12 @@ class Dwt(Peripheral):
         self.ctrl = 0
         self.cyccnt = 0
         self.words: dict[int, int] = {}
+        # CTRL and CYCCNT are the behavior. Any other DWT word keeps the SVD reset.
+        for offset, value in self._svd_cells.items():
+            if offset in (CTRL, CYCCNT) or value == 0:
+                continue
+            if offset % 4 == 0 and 0 <= offset <= self.size - 4:
+                self.words[offset] = value
 
     def read(self, offset: int, size: int) -> int:
         self.last_modeled = True
