@@ -114,6 +114,11 @@ class Uart(Peripheral):
             data_offset=self.data_offset,
             status_offset=self.status_offset,
         )
+        # SR and DR are computed. The other USART registers are sticky storage
+        # and take the SVD reset, which is the value the behavior does not own.
+        for offset in self._controls:
+            if offset in self._svd_cells:
+                self._controls[offset] = self._svd_cells[offset]
         self.tx_irq = _parse_tx_irq(self.name, self.config, self.rx_irq, self.cr1_offset)
         # Shift timing is opt-in. Existing maps keep TXE set across a data write.
         self._tx_model = self.cr1_offset is not None or self.tx_complete_mask != 0
@@ -216,8 +221,7 @@ class Uart(Peripheral):
         word = self._control_word(offset, size)
         if word is not None:
             return extract_field(self._controls[word], offset, size, word)
-        self.log_unhandled("read", offset, size, None)
-        return self.read_default & access_mask(size)
+        return self.unhandled_read(offset, size)
 
     def write(self, offset: int, size: int, value: int) -> None:
         if offset == self.data_offset:

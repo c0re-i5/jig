@@ -15,7 +15,6 @@ from typing import Any
 
 from rehost.config import parse_u32
 from rehost.errors import ConfigError
-from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
 from rehost.peripherals.registry import register
 
@@ -58,8 +57,7 @@ class Gpio(Peripheral):
             return extract_field(source, offset, size, self.idr_offset)
         if self._in_bsrr(offset, size):
             return 0
-        self.log_unhandled("read", offset, size, None)
-        return self.read_default & access_mask(size)
+        return self.unhandled_read(offset, size)
 
     def write(self, offset: int, size: int, value: int) -> None:
         if self.odr_offset <= offset < self.odr_offset + 4 and offset + size <= self.odr_offset + 4:

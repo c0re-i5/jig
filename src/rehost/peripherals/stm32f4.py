@@ -78,21 +78,6 @@ def compute_clocks(
     }
 
 
-def _svd_map(config: dict[str, Any]) -> dict[int, dict[str, Any]]:
-    raw = config.get("svd") or {}
-    if not isinstance(raw, dict):
-        raise ConfigError("svd overlay must be a mapping of offset to register spec")
-    parsed: dict[int, dict[str, Any]] = {}
-    for key, spec in raw.items():
-        offset = parse_u32(key, what="svd register offset")
-        if isinstance(spec, int) and not isinstance(spec, bool):
-            spec = {"reset": spec}
-        if not isinstance(spec, dict):
-            raise ConfigError(f"svd register {offset:#x} spec must be a mapping")
-        parsed[offset] = spec
-    return parsed
-
-
 class RegFile(Peripheral):
     """Sparse 32-bit register file with optional SVD names and resets."""
 
@@ -109,18 +94,14 @@ class RegFile(Peripheral):
         self._fields: dict[int, dict[int, str]] = {
             offset: dict(bits) for offset, bits in self.register_fields.items()
         }
-        for offset, spec in _svd_map(self.config).items():
-            # The behavior's own reset wins. SVD fills registers it does not list.
-            if "reset" in spec and offset not in self.cells:
-                self.cells[offset] = parse_u32(spec["reset"], what=f"{self.name} svd reset")
-            if "name" in spec and isinstance(spec["name"], str):
-                self._names[offset] = spec["name"]
-            fields = spec.get("fields") or {}
-            if isinstance(fields, dict):
-                bucket = self._fields.setdefault(offset, {})
-                for bit, field_name in fields.items():
-                    if isinstance(field_name, str):
-                        bucket[int(bit)] = field_name
+        # The behavior's own reset wins. The overlay fills registers it does not list.
+        # A config ``names`` / ``resets`` entry still wins over the overlay.
+        for offset, reset in self._svd_cells.items():
+            if offset not in self.cells:
+                self.cells[offset] = reset
+        self._names.update(self._svd_names)
+        for offset, fields in self._svd_fields.items():
+            self._fields.setdefault(offset, {}).update(fields)
         extra_names = self.config.get("names") or {}
         if isinstance(extra_names, dict):
             for key, field_name in extra_names.items():

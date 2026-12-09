@@ -22,7 +22,6 @@ from typing import Any
 
 from rehost.config import parse_u32
 from rehost.errors import ConfigError
-from rehost.memory import access_mask
 from rehost.nvic import NUM_EXTERNAL
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
 from rehost.peripherals.registry import register
@@ -89,8 +88,7 @@ class Timer(Peripheral):
     def read(self, offset: int, size: int) -> int:
         word = self._word_base(offset, size)
         if word is None:
-            self.log_unhandled("read", offset, size, None)
-            return self.read_default & access_mask(size)
+            return self.unhandled_read(offset, size)
         return extract_field(self.words.get(word, 0), offset, size, word)
 
     def write(self, offset: int, size: int, value: int) -> None:
