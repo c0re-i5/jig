@@ -45,9 +45,11 @@ A `memory:` entry with the same name replaces the profile's region. A new name i
 
 ## SVD register maps
 
-`rehost.svd.load_svd` reads a CMSIS-SVD file into peripheral bases, register names, reset values, and field names. Pass it with `chip_config.svd`. Names and resets are layered under the behaviors above: a behavior's own reset (RCC `CR` comes out of reset with HSION and HSIRDY) is kept, and the SVD fills registers the behavior does not list.
+`rehost.svd.load_svd` reads a CMSIS-SVD file into peripheral bases, register names, reset values, and field names. Pass it with `chip_config.svd`. The profile stores that map on every plugin whose window has the same base, under the `svd` key. Every peripheral plugin accepts that key, whether or not the plugin lists it: UART, GPIO, timers, SysTick, DWT, `register_block`, `unimplemented`, bit-band, and the F4 register-file behaviors (RCC, SPI, I2C, and the rest).
 
-ST's STM32F407 SVD is published in the [cmsis-svd-data](https://github.com/cmsis-svd/cmsis-svd-data) collection at `data/STMicro/STM32F407.svd`, under the ST license in `data/STMicro/License.html`. That license is not an open-source grant to ship the file here, so the SVD is not vendored. Point `chip_config.svd` at a copy you have obtained. The loader is tested with `tests/data/tiny.svd`, which is written for the test and is not a vendor file.
+A register the plugin models keeps the plugin's value. RCC `CR` still comes out of reset with HSION and HSIRDY, a UART status read still reports TXE, and SysTick `CALIB` stays the model's value. The SVD fills only the registers that plugin does not drive. On the UART plugin those are the sticky control registers (BRR, CR1, and the other control offsets), which take the SVD reset as their initial value. On DWT they are every word other than CTRL and CYCCNT. A read the plugin does not answer returns the SVD reset and stays unmodeled, so a poll can still satisfy it. The poll line uses the SVD register and field names, for example `USART2.SR bit TXE` or `DAC.CR bit EN1`.
+
+A full vendor SVD loads on the chip profile. ST's STM32F407 SVD is one of those. It is published in the [cmsis-svd-data](https://github.com/cmsis-svd/cmsis-svd-data) collection at `data/STMicro/STM32F407.svd`, under the ST license in `data/STMicro/License.html`. That license is not an open-source grant to ship the file here, so the SVD is not vendored. Point `chip_config.svd` at a copy you have obtained. The loader is tested with `tests/data/tiny.svd`. `tests/data/chip_slice.svd` loads the overlay on the F405, F407, and F429 profiles and covers UART, SPI, I2C, RCC, DAC, SysTick, DWT, and a block the profile does not model. Both files are written for the tests and are not vendor files.
 
 ## Poll loops
 
