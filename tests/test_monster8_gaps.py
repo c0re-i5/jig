@@ -510,11 +510,6 @@ def test_gap17_w25qxx_answers_jedec_id_status_and_read(tmp_path: Path):
 
 
 @requires_arm_gcc
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MISSING,
-    reason="GAP: no TMC2209 UART model (fix order 2). Stepper drivers never answer, axes read LOW.",
-)
 def test_gap17_tmc2209_replies_to_a_uart_register_read_and_keeps_a_write(tmp_path: Path):
     _, words = _run_gap_fw(
         tmp_path,
@@ -540,6 +535,49 @@ def test_gap17_tmc2209_replies_to_a_uart_register_read_and_keeps_a_write(tmp_pat
     assert gconf[:3] == [0x05, 0xFF, 0x00]
     assert gconf[3:7] == [0x00, 0x00, 0x01, 0xC1], "GCONF returns what the firmware wrote"
     assert gconf[7] == crc8(gconf[:7])
+
+
+@requires_arm_gcc
+def test_gap17_tmc2209_on_a_bit_banged_gpio_pin_like_arduino_softwareserial(tmp_path: Path):
+    """Single wire on PE6: the firmware drives the pin, then listens, timing every bit from DWT CYCCNT.
+
+    This is how the Monster8 reaches its TMC2209s: Arduino SoftwareSerial, TX and RX on one pin.
+    """
+    _, words = _run_gap_fw(
+        tmp_path,
+        "TMC2209_SOFT",
+        devices=[
+            {
+                "name": "x_driver",
+                "kind": "uart_tmc2209",
+                "peripheral": "gpioe",
+                "tx": "PE6",
+                "baud": 80000,
+                "cpu_hz": 16_000_000,
+                "address": 0,
+            }
+        ],
+    )
+    assert words[1] == 0, "no wait ran out"
+
+    def crc8(data: list[int]) -> int:
+        crc = 0
+        for byte in data:
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x07) & 0xFF if (crc >> 7) ^ (byte & 1) else (crc << 1) & 0xFF
+                byte >>= 1
+        return crc
+
+    ioin = words[2:10]
+    assert ioin[:3] == [0x05, 0xFF, 0x06]
+    assert ioin[3] == 0x21, "IOIN.VERSION"
+    assert ioin[7] == crc8(ioin[:7])
+    gconf = words[10:18]
+    assert gconf[:3] == [0x05, 0xFF, 0x00]
+    assert gconf[3:7] == [0x00, 0x00, 0x01, 0xC1], "GCONF returns what the firmware wrote"
+    ifcnt = words[18:26]
+    assert ifcnt[:3] == [0x05, 0xFF, 0x02]
+    assert ifcnt[6] == 1, "IFCNT counted the one write"
 
 
 @requires_arm_gcc

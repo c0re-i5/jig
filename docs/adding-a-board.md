@@ -83,6 +83,51 @@ Contents are kept as a sparse overlay of 4 KiB pages over the base image, so a s
 
 Not modeled: 16-bit SPI frames and DMA to or from the SPI data register (only the low byte of `DR` reaches the part, and the DMA model does not copy data), quad and dual I/O, the status-register write (`0x01`), block-protect bits, and real program and erase durations. That last item is the reason for the short WIP window above. The flash model answers per byte, so a firmware that uses DMA for the font load will see the wrong data until DMA copies are modeled.
 
+## TMC2209 stepper drivers (UART)
+
+A `uart_tmc2209` entry in `devices:` attaches a Trinamic TMC2209 to a USART, or to a GPIO pin that firmware bit-bangs. The model speaks the real single-wire datagram protocol and keeps a register file, so a driver stops reading as absent (`DRV_STATUS` all zero, which Marlin reports as "All LOW").
+
+Which attachment a board needs is in its firmware's pin map. A `*_SERIAL_TX_PIN` and `*_SERIAL_RX_PIN` that name GPIO pins mean software serial, and equal pins mean one shared wire. A `*_HARDWARE_SERIAL` means a USART. Use one entry per driver.
+
+```yaml
+devices:
+  # Hardware USART. Two wires, so the firmware does not see its own bytes.
+  - name: x_driver
+    kind: uart_tmc2209
+    peripheral: usart3
+    address: 0              # node address 0..3, set by MS1 and MS2 on the board
+    reply_delay: 64         # instructions between the last request byte and the reply. Default 64.
+    single_wire: false      # true: the firmware also reads back every byte it sent
+
+  # Software serial, one pin shared for TX and RX (Marlin on the MKS Monster8: X on PE6, 19200 baud).
+  - name: x_driver
+    kind: uart_tmc2209
+    peripheral: gpioe       # the GPIO port that holds tx
+    tx: PE6
+    rx: PE6                 # optional, default is tx. May be on another port.
+    baud: 19200
+    address: 0
+```
+
+| Key | Meaning |
+| --- | --- |
+| `address` | Node address `0` to `3`. A datagram for another address is ignored. Default `0`. |
+| `peripheral` | A USART name, or for a GPIO attachment the port that holds `tx`. |
+| `tx`, `rx`, `baud` | GPIO attachment. `tx` is the pin the firmware drives. `rx` is the pin it reads and defaults to `tx`. `baud` is required with `tx`. |
+| `cpu_hz` | GPIO attachment. The clock that bit times are counted against. Default: the RCC model's SYSCLK. |
+| `reply_delay`, `single_wire` | USART attachment only (above). |
+
+What the model does, from the TMC2209 datasheet's UART chapter:
+
+- A read request is `05 node reg crc`. A write is `05 node reg|0x80 d31..d24 .. d7..d0 crc`. A read reply is `05 FF reg data(4, MSB first) crc`. The CRC is CRC-8, polynomial `0x07`, with each byte's bits taken least significant first. Only the low nibble of the sync byte is checked.
+- A datagram with a bad CRC or for another node address is ignored. IFCNT counts each valid write and wraps at 256. A read leaves it alone.
+- Reset values follow the datasheet: `GCONF` `0x00000001`, `GSTAT` `0x00000001` (the reset flag, clear it by writing 1), `CHOPCONF` `0x10000053`, `PWMCONF` `0xC10D0024`, `TPOWERDOWN` 20, `TSTEP` `0xFFFFF`. Where the datasheet says "OTP" the model uses an unprogrammed part (zero). `IOIN` has `VERSION` `0x21` in bits 31:24, `MS1` and `MS2` from the node address, and `PDN_UART` high. `DRV_STATUS` reports standstill and StealthChop (while `GCONF.en_spreadcycle` is 0), so it is neither all low nor all high. Write-only registers (`IHOLD_IRUN`, `TPWMTHRS`, `COOLCONF`, ...) keep what is written and read back 0.
+- The reply starts `SLAVECONF.SENDDELAY` units after the request: 8 bit times by default, 24 for `SENDDELAY` 2 or 3, and so on up to 120. On a GPIO attachment this is real bit time at `baud`. On a USART it is `reply_delay` instructions times the same factor.
+
+On a GPIO attachment the link watches the `tx` pin through the GPIO port, decodes 8N1 frames from the edge times in virtual cycles (sampling in the middle of each bit), and drives the reply onto the `rx` pin's input level, so firmware that reads `IDR` sees it. When `rx` is the same pin as `tx` the firmware has to switch the pin to an input to listen, as software serial does. While the pin is an output the firmware reads back its own bits, which is the echo of a shared wire. A pin that is neither driven by the firmware nor by the device idles high.
+
+Not modeled: stepping (TSTEP stays at its idle value, `MSCNT` and the current read-backs stay 0), StallGuard results, OTP programming, and the analog fault flags. 16-bit or parity frames, and more than one driver on one GPIO wire, are not modeled either. Software serial that waits for an EXTI edge before it starts sampling needs the board to raise that edge when the device starts its reply. The GPIO attachment only changes the input level.
+
 ## SVD register maps
 
 `rehost.svd.load_svd` reads a CMSIS-SVD file into peripheral bases, register names, reset values, and field names. Pass it with `chip_config.svd`. The profile stores that map on every plugin whose window has the same base, under the `svd` key. Every peripheral plugin accepts that key, whether or not the plugin lists it: UART, GPIO, timers, SysTick, DWT, `register_block`, `unimplemented`, bit-band, and the F4 register-file behaviors (RCC, SPI, I2C, and the rest).

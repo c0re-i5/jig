@@ -71,6 +71,7 @@ class Uart(Peripheral):
             "txeie_mask",
             "tcie_mask",
             "control_offsets",
+            "serial_devices",
         }
     )
     _TX_CAP = 1 << 20
@@ -134,6 +135,8 @@ class Uart(Peripheral):
         self._txe_line = False
         self._tc_line = False
         self._inject: Callable[[int], None] | None = None
+        # Byte devices on this USART (the ``uart_tmc2209`` board device kind).
+        self.serial_devices: list[_SerialDevice] = _build_serial_devices(self.name, self.config)
 
     def _require_offset(self, offset: int, *, what: str) -> None:
         if offset >= self.size:
@@ -223,12 +226,19 @@ class Uart(Peripheral):
             return extract_field(self._controls[word], offset, size, word)
         return self.unhandled_read(offset, size)
 
+    def tick_serial(self, steps: int) -> None:
+        """Count instructions toward a device reply. Called by the machine's instruction hook."""
+        for link in self.serial_devices:
+            link.tick(steps, self)
+
     def write(self, offset: int, size: int, value: int) -> None:
         if offset == self.data_offset:
             if len(self.tx) < self._TX_CAP:
                 self.tx.append(value & 0xFF)
             else:
                 self.tx_dropped += 1
+            for link in self.serial_devices:
+                link.on_tx(value & 0xFF, self)
             if self._tx_model:
                 self._txe = False
                 self._tc = False
@@ -248,6 +258,12 @@ class Uart(Peripheral):
         self.log_unhandled("write", offset, size, value)
 
     def snapshot_state(self) -> dict[str, Any]:
+        state = self._snapshot_core()
+        if self.serial_devices:
+            state["serial_devices"] = [link.snapshot_state() for link in self.serial_devices]
+        return state
+
+    def _snapshot_core(self) -> dict[str, Any]:
         return {
             "tx": bytes(self.tx),
             "rx": bytes(self.rx),
@@ -283,12 +299,18 @@ class Uart(Peripheral):
             if offset not in self._controls:
                 continue
             self._controls[offset] = int(value) & 0xFFFFFFFF
+        saved = state.get("serial_devices")
+        if isinstance(saved, list):
+            for link, link_state in zip(self.serial_devices, saved):
+                link.restore_state(link_state)
 
     def debug_lines(self) -> list[str]:
         preview = bytes(self.tx[:32])
         extra = "" if len(self.tx) <= 32 else f" (+{len(self.tx) - 32} more)"
         shown = preview.hex() or "(empty)"
         lines = [f"{self.name} tx: {shown}{extra}"]
+        for link in self.serial_devices:
+            lines.append(f"{self.name} device {link.device.name}: {link.device.stats}")
         if self.rx_irq is not None:
             lines.append(f"{self.name} rx_irq: {self.rx_irq}")
         if self.cr1_offset is not None:
@@ -472,3 +494,74 @@ def _as_bytes(value: object, *, what: str) -> bytes:
     if isinstance(value, list):
         return bytes(parse_u32(item, what=what) & 0xFF for item in value)
     raise ConfigError(f"{what} must be a string or a list of bytes")
+
+
+class _SerialDevice:
+    """A byte device (a TMC2209) wired to a USART.
+
+    The device sees every byte the firmware writes to the data register. A read
+    reply is queued into RX after ``reply_delay`` instructions, scaled by the
+    device's own reply delay (SLAVECONF.SENDDELAY for a TMC2209). With
+    ``single_wire`` the bytes the firmware sends also come back into RX, as
+    they do on a shared TX/RX wire.
+    """
+
+    def __init__(self, device: Any, *, single_wire: bool, reply_delay: int) -> None:
+        self.device = device
+        self.single_wire = single_wire
+        self.reply_delay = reply_delay
+        self.pending: list[list[Any]] = []  # [instructions left, bytes]
+
+    def on_tx(self, byte: int, uart: Uart) -> None:
+        if self.single_wire:
+            uart.queue_rx(bytes([byte]))
+        reply = self.device.feed(byte)
+        if reply:
+            scale = max(1, self.device.reply_delay_bits // 8)
+            self.pending.append([self.reply_delay * scale, bytes(reply)])
+
+    def tick(self, steps: int, uart: Uart) -> None:
+        if not self.pending:
+            return
+        ready: list[bytes] = []
+        waiting: list[list[Any]] = []
+        for item in self.pending:
+            item[0] -= steps
+            if item[0] <= 0:
+                ready.append(item[1])
+            else:
+                waiting.append(item)
+        self.pending = waiting
+        for blob in ready:
+            uart.queue_rx(blob)
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {
+            "device": self.device.snapshot_state(),
+            "pending": [[left, bytes(blob)] for left, blob in self.pending],
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.device.restore_state(state["device"])
+        self.pending = [[int(left), bytes(blob)] for left, blob in state["pending"]]
+
+
+def _build_serial_devices(name: str, config: dict[str, Any]) -> list[_SerialDevice]:
+    raw = config.get("serial_devices") or []
+    if not isinstance(raw, list):
+        raise ConfigError(f"{name} serial_devices must be a list")
+    from rehost.devices.tmc2209 import Tmc2209
+
+    links: list[_SerialDevice] = []
+    for spec in raw:
+        if not isinstance(spec, dict):
+            raise ConfigError(f"{name} serial_devices entries must be mappings")
+        device = Tmc2209(name=str(spec.get("name", "tmc2209")), address=int(spec.get("address", 0)))
+        links.append(
+            _SerialDevice(
+                device,
+                single_wire=bool(spec.get("single_wire", False)),
+                reply_delay=int(spec.get("reply_delay", 64)),
+            )
+        )
+    return links

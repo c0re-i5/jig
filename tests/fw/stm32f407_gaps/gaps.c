@@ -22,6 +22,11 @@ typedef unsigned char uint8_t;
 #define I2C1_SR2 REG32(0x40005418)
 #define USART3_SR REG32(0x40004800)
 #define USART3_DR REG32(0x40004804)
+#define GPIOE_MODER REG32(0x40021000)
+#define GPIOE_IDR REG32(0x40021010)
+#define GPIOE_BSRR REG32(0x40021018)
+#define DWT_CTRL REG32(0xE0001000)
+#define DWT_CYCCNT REG32(0xE0001004)
 
 #define SPIN 2000
 
@@ -270,6 +275,101 @@ void main_case(void) {
     wr[7] = crc8(wr, 7);
     for (i = 0; i < 8; i++) uart_put(wr[i]);
     read_register(0x00, &OUT[10]); /* GCONF reads back what was written */
+}
+#elif defined(CASE_TMC2209_SOFT)
+/* TMC2209 single-wire UART, bit-banged on PE6 the way Arduino SoftwareSerial does it:
+ * the pin is an output while sending and an input while listening, and every bit is
+ * timed from the DWT cycle counter. BIT is cycles per bit. */
+#define BIT 200u
+#define TX_PIN 6u
+
+static uint8_t crc8(const uint8_t *data, uint32_t len) {
+    uint8_t crc = 0;
+    uint32_t i, j;
+    for (i = 0; i < len; i++) {
+        uint8_t byte = data[i];
+        for (j = 0; j < 8; j++) {
+            if ((crc >> 7) ^ (byte & 1u)) crc = (uint8_t)((crc << 1) ^ 0x07);
+            else crc = (uint8_t)(crc << 1);
+            byte >>= 1;
+        }
+    }
+    return crc;
+}
+
+static void wait_until(uint32_t t0, uint32_t dt) {
+    uint32_t n;
+    for (n = 0; n < 400000u && (DWT_CYCCNT - t0) < dt; n++) {}
+}
+
+static void line(uint32_t level) { GPIOE_BSRR = level ? (1u << TX_PIN) : (1u << (TX_PIN + 16)); }
+static void pin_output(void) {
+    line(1);
+    GPIOE_MODER = (GPIOE_MODER & ~(3u << (2 * TX_PIN))) | (1u << (2 * TX_PIN));
+}
+static void pin_input(void) { GPIOE_MODER &= ~(3u << (2 * TX_PIN)); }
+
+static void soft_put(uint8_t byte) {
+    uint32_t t0 = DWT_CYCCNT, i;
+    line(0);
+    wait_until(t0, BIT);
+    for (i = 0; i < 8; i++) {
+        line((byte >> i) & 1u);
+        wait_until(t0, (i + 2) * BIT);
+    }
+    line(1);
+    wait_until(t0, 10 * BIT);
+}
+
+static uint32_t soft_get(void) {
+    uint32_t n, i, t0, value = 0;
+    for (n = 0; n < 400000u; n++) {
+        if (!(GPIOE_IDR & (1u << TX_PIN))) break;
+    }
+    if (n == 400000u) {
+        timed_out();
+        return 0x100;
+    }
+    t0 = DWT_CYCCNT;
+    for (i = 0; i < 8; i++) {
+        wait_until(t0, BIT + BIT / 2 + i * BIT);
+        value |= ((GPIOE_IDR >> TX_PIN) & 1u) << i;
+    }
+    wait_until(t0, 10 * BIT);
+    return value;
+}
+
+static void soft_read_register(uint8_t reg, volatile uint32_t *dst) {
+    uint8_t req[4];
+    uint32_t i;
+    req[0] = 0x05;
+    req[1] = 0x00;
+    req[2] = reg;
+    req[3] = crc8(req, 3);
+    pin_output();
+    for (i = 0; i < 4; i++) soft_put(req[i]);
+    pin_input();
+    for (i = 0; i < 8; i++) dst[i] = soft_get();
+    pin_output();
+}
+
+void main_case(void) {
+    uint8_t wr[8];
+    uint32_t i;
+    DWT_CTRL = 1; /* CYCCNTENA */
+    soft_read_register(0x06, &OUT[2]); /* IOIN */
+    wr[0] = 0x05;
+    wr[1] = 0x00;
+    wr[2] = 0x80;
+    wr[3] = 0x00;
+    wr[4] = 0x00;
+    wr[5] = 0x01;
+    wr[6] = 0xC1;
+    wr[7] = crc8(wr, 7);
+    pin_output();
+    for (i = 0; i < 8; i++) soft_put(wr[i]);
+    soft_read_register(0x00, &OUT[10]); /* GCONF reads back what was written */
+    soft_read_register(0x02, &OUT[18]); /* IFCNT counts the write */
 }
 #else
 void main_case(void) {}
