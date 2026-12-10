@@ -217,6 +217,19 @@ class Machine:
             known = ", ".join(sorted(self._by_name)) or "(none)"
             raise KeyError(f"no peripheral named {name!r}; have {known}") from exc
 
+    def device(self, name: str):
+        """A board-file device by its ``name`` (SPI NOR, SD card, LCD, TMC2209 on a GPIO pin pair)."""
+        found = []
+        for plugin in self._by_name.values():
+            found += list(getattr(plugin, "devices", None) or [])
+            found += [lcd.device for lcd in getattr(plugin, "lcds", None) or []]
+            found += [link.device for link in getattr(plugin, "links", None) or []]
+        for item in found:
+            if getattr(item, "name", None) == name:
+                return item
+        known = ", ".join(sorted(str(getattr(item, "name", "?")) for item in found)) or "(none)"
+        raise KeyError(f"no device named {name!r}; have {known}")
+
     def load_image(self, data: bytes, base: int | None = None) -> None:
         """Copy ``data`` into guest memory. The image is not fetched from anywhere.
 

@@ -127,6 +127,50 @@ As with `spi_nor`, set the chip-select pin to an output before the first command
 
 Not modeled: erase commands (CMD32, CMD33, CMD38, which answer illegal command), partial block reads, CMD16 lengths other than 512, locking, speed classes and bus timing, the 16-bit SPI frame and DMA to or from `DR`. A native SDIO card (a board that uses the SDIO peripheral instead of SPI) is a separate task. 
 
+## Graphic LCD (ST7567, ST7565, UC1701 class)
+
+A `spi_lcd_st7567` entry in `devices:` attaches a 128x64 monochrome LCD controller. It covers the ST7567, ST7565 and UC1701 command sets, which are the same for what firmware uses (the MKS MINI12864, the FYSETC and BTT mini 12864 panels, the RepRapDiscount Full Graphic Smart Controller's ST7565 variants). The panel is written only; there is no MISO. It is wired with a chip-select pin, an A0/RS (DC) pin and an optional reset pin, on a SPI peripheral, or on bit-banged GPIO pins.
+
+```yaml
+devices:
+  - name: lcd
+    kind: spi_lcd_st7567
+    peripheral: spi1        # hardware SPI. For bit-banging name the GPIO port of sck, such as gpioa.
+    cs: PE11
+    dc: PD10                # A0/RS: low is a command, high is display data
+    reset: PD9              # optional, active low
+    # sck: PA5              # bit-banged: sck and mosi together, mode 0, MSB first
+    # mosi: PA7             #   (any ports. Marlin's U8glib software SPI and Arduino bit-bang loops work)
+    width: 128              # 8 to 132
+    height: 64              # a multiple of 8, at most 64
+    variant: st7567         # st7567 (default), st7565 or uc1701. Labels only for now: the command set is shared.
+    column_offset: 0        # first visible segment, 0 to 132 - width
+    com0: top               # top (datasheet picture) or bottom (how DOGM128/MINI12864 glass is wired: 0xC8 is upright)
+    dump_dir: shots         # optional: write a PNG for each refresh that changed the picture
+    dump_max: 20            # at most this many dumps (default 20)
+```
+
+What the controller does:
+
+- A0 low: the byte is a command. A0 high: the byte is display data. Chip select high ignores bytes and drops a half-received two-byte command. While the reset pin is low the part ignores the bus; its falling edge puts every register back to its power-up value and keeps the RAM, like the real part.
+- Commands: display on and off (`0xAE`, `0xAF`), start line (`0x40` to `0x7F`), page address (`0xB0` to `0xB8`), column address high and low (`0x10` to `0x1F`, `0x00` to `0x0F`), ADC select (`0xA0`, `0xA1`), common output direction (`0xC0` to `0xCF`, bit 3), normal and reverse (`0xA6`, `0xA7`), all points on (`0xA4`, `0xA5`), bias (`0xA2`, `0xA3`), power control (`0x28` to `0x2F`), regulator ratio (`0x20` to `0x27`), electronic volume (`0x81` and a value), booster ratio (`0xF8` and a value), static indicator (`0xAC` and a value, `0xAD`), read-modify-write (`0xE0`, `0xEE`), reset (`0xE2`) and NOP (`0xE3`). Anything else is counted in `unknown_commands`.
+- Page mode: display RAM is 9 pages of 132 columns, one byte per column, bit 0 on top. Pages 0 to 7 are the 64 lines and page 8 is the icon line, which is kept and not drawn. The column address increments after each data byte and sticks at column 131 (it does not wrap to the next page).
+
+Looking at the screen (the object is `machine.device("lcd")`):
+
+| Call | Returns |
+| --- | --- |
+| `lcd.page(n)` | The raw bytes of RAM page `n`. |
+| `lcd.snapshot()` | The whole display RAM, 9 x 132 bytes. |
+| `lcd.pixels()` | What the glass shows: 64 rows of 128 values, with ADC, SHL, start line, reverse, all-on and display-off applied. |
+| `lcd.png(scale=4, on=, off=, border=2)`, `lcd.save_png(path)` | A PNG (truecolor, zlib only, no Pillow). |
+| `lcd.text()` | A terminal preview, two pixel rows per text row with Unicode half blocks. |
+| `lcd.frames`, `lcd.frames_dumped`, `lcd.dumped_files` | A frame is counted when CS rises after data reached the last page. With `dump_dir` set, each frame whose picture differs from the last dump is written as `frame_0001.png`, up to `dump_max`. |
+
+Contrast (the electronic volume), bias, the booster and the regulator are kept and readable (`lcd.volume`, `lcd.bias`, ...) but do not change the picture. A backlight, an RGB backlight and the buttons are not part of the controller.
+
+Not modeled: reading display data back, 4-wire timing and clock speed, the ST7567 serial interface with a 3-wire (9-bit) frame, and a bit-banged MOSI that changes in the same register write as SCK on one port (the old MOSI level is used).
+
 ## TMC2209 stepper drivers (UART)
 
 A `uart_tmc2209` entry in `devices:` attaches a Trinamic TMC2209 to a USART, or to a GPIO pin that firmware bit-bangs. The model speaks the real single-wire datagram protocol and keeps a register file, so a driver stops reading as absent (`DRV_STATUS` all zero, which Marlin reports as "All LOW").
