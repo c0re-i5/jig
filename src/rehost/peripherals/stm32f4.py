@@ -685,6 +685,10 @@ class Tim(RegFile):
             self._acc = 0
         return new
 
+    def clock_active(self) -> bool:
+        """True while CEN is set, so the machine knows when a store inside a block starts this counter."""
+        return bool(self.cells.get(0x00, 0) & 1)
+
     def on_instructions(self, steps: int, cycles: int):
         if steps <= 0 or not (self.cells.get(0x00, 0) & 1):
             return None

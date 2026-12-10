@@ -157,6 +157,7 @@ class Machine:
         # Remainder for virtual_us when instructions_per_us does not divide
         # the cycle rate. Reset at each run(); snapshotted with the CPU.
         self._cycle_acc = 0
+        self._fast_pcs = None
         self._execution = config.run.execution
         self._use_insn = config.run.execution != "block"
         self._block_cache: dict[tuple[int, bytes], list[tuple[int, int, int, int | None]]] = {}
@@ -682,6 +683,7 @@ class Machine:
         instruction cap switches the rest of the run to the per-instruction
         hook. That hook is exact; the block path is the fast one.
         """
+        self._fast_pcs = None
         if self._use_insn:
             return
         pcs = self._decode_block(address, size)
@@ -723,6 +725,9 @@ class Machine:
             return
         if self._consume_reset_request():
             return
+        # The block's time is credited here, before it runs. A clock that a store inside the block turns on is
+        # caught up by ``_on_write`` with the number of instructions left in this block.
+        self._fast_pcs = pcs
         self._clock_peripherals(1)
         effect = self.backend.service_interrupts(address, size)
         if effect == STOP or self.backend.cpu_fault:
@@ -958,29 +963,65 @@ class Machine:
             return
         cycles = self._cycle_count(steps)
         for plugin in self._peripherals:
-            if isinstance(plugin, SysTick):
-                if plugin.consume_cpu_tick(cycles):
-                    self.backend.pend_exception(EXC_SYSTICK)
-            elif isinstance(plugin, Timer):
-                irq = plugin.consume_cpu_tick(steps)
-                if irq is not None:
-                    self.inject_irq(irq)
-            elif isinstance(plugin, Uart):
-                irq = plugin.take_rx_irq_edge()
-                if irq is not None:
-                    self.inject_irq(irq)
-                # Two phases reach TC. A long block does not need more.
-                for _ in range(steps if steps < 4 else 4):
-                    plugin.consume_tx()
-                if plugin.serial_devices:
-                    plugin.tick_serial(steps)
-            else:
-                hook = getattr(plugin, "on_instructions", None)
-                if hook is None:
-                    continue
-                irq = hook(steps, cycles)
-                if isinstance(irq, int):
-                    self.inject_irq(irq)
+            self._clock_plugin(plugin, steps, cycles)
+
+    def _clock_plugin(self, plugin, steps: int, cycles: int) -> None:
+        """Advance one plugin by ``steps`` retired instructions (``cycles`` virtual cycles)."""
+        if isinstance(plugin, SysTick):
+            if plugin.consume_cpu_tick(cycles):
+                self.backend.pend_exception(EXC_SYSTICK)
+        elif isinstance(plugin, Timer):
+            irq = plugin.consume_cpu_tick(steps)
+            if irq is not None:
+                self.inject_irq(irq)
+        elif isinstance(plugin, Uart):
+            irq = plugin.take_rx_irq_edge()
+            if irq is not None:
+                self.inject_irq(irq)
+            # Two phases reach TC. A long block does not need more.
+            for _ in range(steps if steps < 4 else 4):
+                plugin.consume_tx()
+            if plugin.serial_devices:
+                plugin.tick_serial(steps)
+        else:
+            hook = getattr(plugin, "on_instructions", None)
+            if hook is None:
+                return
+            irq = hook(steps, cycles)
+            if isinstance(irq, int):
+                self.inject_irq(irq)
+
+    def _catch_up_started_clock(self, plugin, was_active: bool) -> None:
+        """A store inside a fast block just turned a clock on: count the rest of the block for it.
+
+        Block execution credits a block's time when the block starts, so a timer
+        or SysTick enabled by the 5th instruction would otherwise miss the
+        instructions after it, which per-instruction execution counts. The
+        program counter in the write hook is the storing instruction.
+        """
+        pcs = self._fast_pcs
+        if pcs is None or was_active:
+            return
+        active = getattr(plugin, "clock_active", None)
+        if active is None or not active() or self._hold_clocks():
+            return
+        try:
+            pc = self.backend.read_register("pc") & ~1
+        except BackendError:
+            return
+        index = next((i for i, item in enumerate(pcs) if item[0] == pc), None)
+        if index is None:
+            return
+        remaining = len(pcs) - index - 1
+        if remaining > 0:
+            self._clock_plugin(plugin, remaining, self._cycle_peek(remaining))
+
+    def _cycle_peek(self, steps: int) -> int:
+        """Cycles for ``steps`` instructions without moving the shared virtual-cycle remainder."""
+        clock = self.config.clock
+        if clock.virtual_us:
+            return (self._cycle_acc + steps * self._cpu_hz()) // (1_000_000 * clock.instructions_per_us)
+        return clock.cycles_per_instruction * steps
 
     def _hold_clocks(self) -> bool:
         """True when virtual time should not move inside a handler.
@@ -1103,7 +1144,13 @@ class Machine:
         if region is None:
             return
         masked = value & access_mask(size)
-        region.peripheral.write(address - region.base, size, masked)
+        plugin = region.peripheral
+        if self._fast_pcs is not None:
+            was_active = bool(getattr(plugin, "clock_active", lambda: True)())
+            plugin.write(address - region.base, size, masked)
+            self._catch_up_started_clock(plugin, was_active)
+        else:
+            plugin.write(address - region.base, size, masked)
         if self.poll.enabled:
             self.poll.observe_write(address, size)
         self._record("write", address, size, masked)

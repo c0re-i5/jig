@@ -438,7 +438,9 @@ def parse_config(data: Any) -> MachineConfig:
     cpu = _parse_cpu(root.get("cpu"), arch=arch)
     clock = _parse_clock(root.get("clock"))
     poll = _parse_poll(root.get("poll"))
-    chip_name, memory_value, seeds, flash_base = _expand_chip(root)
+    chip_name, memory_value, seeds, flash_base, chip_cpu = _expand_chip(root)
+    if cpu is None and chip_cpu is not None and arch.startswith("cortex-m"):
+        cpu = chip_cpu  # the part's core, so a board file that names a chip does not also have to name the cpu
     memory = _parse_memory(memory_value)
     boot_value = root.get("boot")
     if chip_name and boot_value is None:
@@ -649,8 +651,10 @@ def _parse_poll(value: Any) -> PollConfig:
     return PollConfig(enabled=enabled, threshold=threshold)
 
 
-def _expand_chip(root: dict[str, Any]) -> tuple[str | None, Any, tuple[tuple[int, bytes], ...], int]:
-    """Return ``(chip, memory, seeds, flash_base)``.
+def _expand_chip(root: dict[str, Any]) -> tuple[str | None, Any, tuple[tuple[int, bytes], ...], int, str | None]:
+    """Return ``(chip, memory, seeds, flash_base, cpu)``.
+
+    ``cpu`` is the core the part has (None when there is no chip). The board file's own ``cpu:`` wins over it.
 
     ``flash_base`` is 0 when the file names no chip. With a chip, the
     profile supplies the memory map and the caller's regions replace
@@ -659,7 +663,7 @@ def _expand_chip(root: dict[str, Any]) -> tuple[str | None, Any, tuple[tuple[int
     if "chip" not in root or root.get("chip") is None:
         if root.get("chip_config") is not None or root.get("pins") is not None or root.get("devices"):
             raise ConfigError("pins, devices, and chip_config require chip")
-        return None, root.get("memory"), (), 0
+        return None, root.get("memory"), (), 0, None
     chip_name = root.get("chip")
     if not isinstance(chip_name, str) or not chip_name:
         raise ConfigError("chip must be a non-empty string")
@@ -671,7 +675,7 @@ def _expand_chip(root: dict[str, Any]) -> tuple[str | None, Any, tuple[tuple[int
     profile = get_chip(chip_name)
     built, seeds = profile.build(options)
     merged = _merge_regions(built, root.get("memory") or [])
-    return chip_name, merged, tuple(seeds), int(profile.flash_base)
+    return chip_name, merged, tuple(seeds), int(profile.flash_base), getattr(profile, "cpu", None)
 
 
 def _merge_regions(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:

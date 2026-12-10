@@ -79,6 +79,7 @@ class Stm32F4:
     has_eth = True
     has_otg_hs = True
     flash_base = _FLASH
+    cpu = "cortex-m4f"  # every F4 part has a Cortex-M4 with the single-precision FPU; a board file's cpu: overrides it
 
     def build(self, options: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple[tuple[int, bytes], ...]]:
         flash_kb = int(options.get("flash_kb") or self.flash_kb)
