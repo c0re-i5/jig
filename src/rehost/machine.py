@@ -116,6 +116,16 @@ class Machine:
             region.peripheral for region in self.memory.regions if region.peripheral is not None
         ]
         self._by_name = {plugin.name: plugin for plugin in self._peripherals}
+        # Only these have anything to do per instruction. A chip profile maps 60 or so plugins, and walking all
+        # of them for every retired instruction was most of the cost of a run.
+        self._clocked = [
+            plugin
+            for plugin in self._peripherals
+            if isinstance(plugin, (SysTick, Timer, Uart)) or callable(getattr(plugin, "on_instructions", None))
+        ]
+        self._hz_readers = [
+            plugin for plugin in self._peripherals if callable(getattr(plugin, "cpu_hz", None))
+        ]
         self._peripheral_init = copy.deepcopy(
             {plugin.name: plugin.snapshot_state() for plugin in self._peripherals}
         )
@@ -685,7 +695,7 @@ class Machine:
         hook. That hook is exact; the block path is the fast one.
         """
         self._fast_pcs = None
-        if self._use_insn:
+        if self._use_insn and not self.config.run.block_rejoin:
             return
         pcs = self._decode_block(address, size)
         if self._needs_step(pcs):
@@ -693,6 +703,8 @@ class Machine:
             # before the instructions in this block retire.
             self._use_insn = True
             return
+        # ``run.block_rejoin``: a block that needed stepping does not pin the rest of the run to the slow hook.
+        self._use_insn = False
         self.backend.align_stack_pointers()
         self._fast_block(pcs)
 
@@ -963,7 +975,7 @@ class Machine:
         if steps <= 0 or self._hold_clocks():
             return
         cycles = self._cycle_count(steps)
-        for plugin in self._peripherals:
+        for plugin in self._clocked:
             self._clock_plugin(plugin, steps, cycles)
 
     def _clock_plugin(self, plugin, steps: int, cycles: int) -> None:
@@ -1053,11 +1065,8 @@ class Machine:
         return clock.cycles_per_instruction * steps
 
     def _cpu_hz(self) -> int:
-        for plugin in self._peripherals:
-            reader = getattr(plugin, "cpu_hz", None)
-            if not callable(reader):
-                continue
-            value = int(reader())
+        for plugin in self._hz_readers:
+            value = int(plugin.cpu_hz())
             if value > 0:
                 return value
         return self.config.clock.cpu_hz

@@ -62,6 +62,7 @@ _RUN_KEYS = {
     "trace_limit",
     "collect_coverage",
     "svc_nop",
+    "block_rejoin",
     "execution",
 }
 _CLOCK_KEYS = {
@@ -257,6 +258,12 @@ class RunConfig:
     # ``block`` retires whole basic blocks in one hook. ``instruction`` is
     # the per-instruction hook, kept for exact interrupt timing.
     execution: str = "instruction"
+    # With ``execution: block``, a block holding an instruction that needs stepping (a return that may be an
+    # exception return, SVC, WFI, IT) switches the rest of the run to the per-instruction hook. ``block_rejoin``
+    # steps only that block and goes back to block execution at the next one: much faster on real firmware,
+    # but a store or a CYCCNT read in a fast block sees the time of the block's start, so code that times
+    # bit-banged signals from straight-line code is less exact.
+    block_rejoin: bool = False
 
 
 @dataclass
@@ -600,6 +607,7 @@ def _parse_run(value: Any) -> RunConfig:
     execution = raw.get("execution", "instruction")
     if execution not in {"instruction", "block"}:
         raise ConfigError("run.execution must be 'instruction' or 'block'")
+    block_rejoin = _bool(raw.get("block_rejoin", False), "run.block_rejoin")
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -611,6 +619,7 @@ def _parse_run(value: Any) -> RunConfig:
         collect_coverage=collect_coverage,
         svc_nop=svc_nop,
         execution=execution,
+        block_rejoin=block_rejoin,
     )
 
 
