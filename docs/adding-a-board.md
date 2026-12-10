@@ -128,6 +128,30 @@ On a GPIO attachment the link watches the `tx` pin through the GPIO port, decode
 
 Not modeled: stepping (TSTEP stays at its idle value, `MSCNT` and the current read-backs stay 0), StallGuard results, OTP programming, and the analog fault flags. 16-bit or parity frames, and more than one driver on one GPIO wire, are not modeled either. Software serial that waits for an EXTI edge before it starts sampling needs the board to raise that edge when the device starts its reply. The GPIO attachment only changes the input level.
 
+## I2C EEPROM (24Cxx)
+
+A 24Cxx-style I2C EEPROM on an STM32 I2C peripheral:
+
+```yaml
+chip: stm32f407
+devices:
+  - name: eeprom
+    kind: i2c_eeprom
+    peripheral: i2c1
+    address: 0x50          # 7-bit device address (default 0x50)
+    size_bytes: 4096       # or size_kb; power of two (default 4096)
+    address_bytes: 2       # word-address width; default 1 up to 2 KiB, 2 above
+    page_size: 32          # optional; default follows the part size (8 to 128)
+    image: eeprom.bin      # optional initial contents (erased 0xFF otherwise), or data: <hex>
+    persist: false         # optional; write changes back to image
+    write_cycle_polls: 0   # optional; address attempts the part NACKs after a write (acknowledge polling)
+    write_cycle_instructions: 0   # optional; retired instructions the part stays busy after a write
+```
+
+Model: `rehost.devices.i2c_eeprom.I2cEeprom`, attached to the generic `stm32_i2c` peripheral. Supported: byte and page writes (committed at the STOP, wrapping inside the page when the master sends more than a page), random reads (dummy write of the word address, repeated START, read), current-address and sequential reads with auto-increment and wrap at the end of the array, a NACK for a device address that does not match, and the write-cycle busy state (the part NACKs its own address until the cycle ends). For the one-byte parts larger than 256 bytes (24C04, 24C08, 24C16) the top bits of the word address come from the low bits of the device address.
+
+Limits: the bus has no bit timing. A byte written to DR is delivered at once and a byte the slave sends is waiting in DR as soon as the read address is acknowledged. The STM32 status flags TXE, BTF and RXNE are reported for that. The write cycle lasts a number of polls or instructions, not a real tWR in microseconds. Only master mode is modeled, and only one slave per address.
+
 ## SVD register maps
 
 `rehost.svd.load_svd` reads a CMSIS-SVD file into peripheral bases, register names, reset values, and field names. Pass it with `chip_config.svd`. The profile stores that map on every plugin whose window has the same base, under the `svd` key. Every peripheral plugin accepts that key, whether or not the plugin lists it: UART, GPIO, timers, SysTick, DWT, `register_block`, `unimplemented`, bit-band, and the F4 register-file behaviors (RCC, SPI, I2C, and the rest).

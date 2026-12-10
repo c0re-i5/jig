@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from rehost.config import parse_int, parse_u32
+from rehost.devices.i2c_eeprom import I2cEeprom
 from rehost.devices.softserial import SoftSerialLink
 from rehost.devices.spi_nor import SpiNor
 from rehost.devices.tmc2209 import Tmc2209
@@ -1004,14 +1005,21 @@ def _build_spi_nor(bus: str, spec: Any) -> SpiNor:
 
 @register("stm32_i2c")
 class I2c(RegFile):
-    """I2C master handshake. A start sets SB. The address phase NACKs.
+    """I2C master. A start sets SB. The address phase NACKs unless a slave answers.
 
     ``ack_addresses`` lists 7-bit addresses that instead set ADDR, so a
-    board can say the EEPROM is present. The default is to NACK every
+    board can say a device is present. The default is to NACK every
     address and let the probe fall through.
+
+    ``i2c_devices`` (the ``i2c_eeprom`` kind in a board file's ``devices:``)
+    puts slaves with a data phase on the bus. The bus has no bit timing: a
+    byte written to DR is delivered at once, and a byte the slave sends is
+    waiting in DR as soon as the address phase is done. SR1 reports TXE and
+    BTF for a transmitter and RXNE and BTF for a receiver, and AF when the
+    addressed slave does not acknowledge.
     """
 
-    config_keys = RegFile.config_keys | {"ack_addresses"}
+    config_keys = RegFile.config_keys | {"ack_addresses", "i2c_devices"}
     modeled_offsets = frozenset({0x00, 0x04, 0x10, 0x14, 0x18})
     register_names = {
         0x00: "CR1",
@@ -1023,7 +1031,16 @@ class I2c(RegFile):
         0x1C: "CCR",
         0x20: "TRISE",
     }
-    register_fields = {0x14: {0: "SB", 1: "ADDR", 2: "BTF", 7: "TXE", 10: "AF"}}
+    register_fields = {0x14: {0: "SB", 1: "ADDR", 2: "BTF", 6: "RXNE", 7: "TXE", 10: "AF"}}
+
+    _SB = 1 << 0
+    _ADDR = 1 << 1
+    _BTF = 1 << 2
+    _RXNE = 1 << 6
+    _TXE = 1 << 7
+    _AF = 1 << 10
+    _START = 1 << 8
+    _STOP = 1 << 9
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1033,52 +1050,142 @@ class I2c(RegFile):
         self.ack = {parse_int(item, what=f"{self.name} address") & 0x7F for item in raw}
         self.sr1 = 0
         self._sr1_read = False
+        self.devices: list[Any] = []
+        raw_devices = self.config.get("i2c_devices") or []
+        if not isinstance(raw_devices, list):
+            raise ConfigError(f"{self.name} i2c_devices must be a list")
+        for spec in raw_devices:
+            self.devices.append(_build_i2c_eeprom(self.name, spec))
+        # Bus state: who is selected, which way the data goes, and whether the next DR write is an address byte.
+        self._slave: Any = None
+        self._reading = False
+        self._expect_address = False
+        self._rx_byte = 0xFF
+        self._rx_full = False
+        if not self.devices:
+            self.on_instructions = None  # type: ignore[assignment]
+
+    def on_instructions(self, steps: int, cycles: int) -> None:
+        for device in self.devices:
+            device.tick(steps)
+
+    # --- bus events ---------------------------------------------------------------
+
+    def _start(self) -> None:
+        # A repeated START leaves the slaves as they are: a dummy write keeps its address pointer.
+        self.sr1 = (self.sr1 & ~(self._ADDR | self._AF)) | self._SB
+        self._expect_address = True
+
+    def _stop(self) -> None:
+        for device in self.devices:
+            device.stop()
+        # A byte already waiting in DR stays readable, as on the STM32: firmware may set STOP before reading the last byte.
+        self._slave = None
+        self._expect_address = False
+        self.sr1 &= ~(self._SB | self._ADDR | self._BTF)
+
+    def _address(self, byte: int) -> None:
+        self.sr1 &= ~self._SB
+        self._expect_address = False
+        address7 = (byte >> 1) & 0x7F
+        read = bool(byte & 1)
+        slave = None
+        acked = False
+        for device in self.devices:
+            if device.matches(address7):
+                slave = device
+                acked = device.address(address7, read)
+                break
+        if slave is None and address7 in self.ack:
+            acked = True
+        self._slave = slave if acked else None
+        self._reading = read
+        self._rx_full = False
+        if acked:
+            self.sr1 = (self.sr1 | self._ADDR) & ~self._AF
+            if read and slave is not None:
+                self._rx_byte = slave.peek_byte()
+                self._rx_full = True
+        else:
+            self.sr1 = (self.sr1 | self._AF) & ~self._ADDR
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x14:
             self._sr1_read = True
-            value = self.sr1 | (1 << 7)  # TXE, so a transmit attempt is not stuck
+            value = self.sr1 | self._TXE  # TXE, so a transmit attempt is not stuck
+            if self._reading and self._rx_full:
+                value |= self._RXNE | self._BTF
+            elif self._slave is not None and not self._reading:
+                value |= self._BTF
             return value
         if offset == 0x18:
             if self._sr1_read:
-                self.sr1 &= ~0x2  # reading SR2 clears ADDR
+                self.sr1 &= ~self._ADDR  # reading SR2 clears ADDR
                 self._sr1_read = False
             return 0
         if offset == 0x10:
+            if self._reading and self._rx_full:
+                value = self._rx_byte
+                if self._slave is not None:
+                    self._slave.advance()  # the master took the byte: move the pointer on
+                    self._rx_byte = self._slave.peek_byte()
+                else:
+                    self._rx_full = False  # the STOP ended the transfer: nothing more arrives
+                return value
             return 0xFF
         return stored
 
     def transform_write(self, offset: int, old: int, new: int) -> int:
         if offset == 0x00:
-            if new & (1 << 8):  # START
-                self.sr1 = (self.sr1 & ~0x406) | 1  # SB, clear ADDR/AF
+            if new & self._START:
+                self._start()
+            if new & self._STOP:
+                self._stop()
             if (new & 1) == 0:
                 self.sr1 = 0
-            return new
+                self._slave = None
+            # START and STOP are cleared by hardware once the condition is on the bus.
+            return new & ~(self._START | self._STOP)
         if offset == 0x10:
-            address = (new >> 1) & 0x7F
-            self.sr1 &= ~1  # SB clears when DR is written
-            if address in self.ack:
-                self.sr1 = (self.sr1 | 0x2) & ~(1 << 10)
-            else:
-                self.sr1 = (self.sr1 | (1 << 10)) & ~0x2
-            return new & 0xFF
+            byte = new & 0xFF
+            if self._expect_address or (self.sr1 & self._SB):
+                self._address(byte)
+            elif self._slave is not None and not self._reading:
+                self._slave.write_byte(byte)
+            return byte
         if offset == 0x14:
             # Writing 0 to AF clears it. Other flags are not set by software.
-            if (new & (1 << 10)) == 0:
-                self.sr1 &= ~(1 << 10)
+            if (new & self._AF) == 0:
+                self.sr1 &= ~self._AF
             return old
         return new
 
     def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
         state["sr1"] = self.sr1
+        if self.devices:
+            state["devices"] = [device.snapshot_state() for device in self.devices]
+            state["slave"] = next((i for i, d in enumerate(self.devices) if d is self._slave), None)
+            state["reading"] = self._reading
+            state["expect_address"] = self._expect_address
+            state["rx_byte"] = self._rx_byte
+            state["rx_full"] = self._rx_full
         return state
 
     def restore_state(self, state: dict[str, Any]) -> None:
         super().restore_state(state)
         self.sr1 = int(state.get("sr1", 0)) & 0xFFFFFFFF
         self._sr1_read = False
+        saved = state.get("devices")
+        if isinstance(saved, list):
+            for device, device_state in zip(self.devices, saved):
+                device.restore_state(device_state)
+        index = state.get("slave")
+        self._slave = self.devices[index] if isinstance(index, int) and index < len(self.devices) else None
+        self._reading = bool(state.get("reading", False))
+        self._expect_address = bool(state.get("expect_address", False))
+        self._rx_byte = int(state.get("rx_byte", 0xFF)) & 0xFF
+        self._rx_full = bool(state.get("rx_full", False))
 
 
 @register("stm32_adc")
@@ -1194,3 +1301,30 @@ class Mmio(RegFile):
     """
 
     modeled_offsets = frozenset()
+
+
+def _build_i2c_eeprom(bus: str, spec: Any) -> I2cEeprom:
+    if not isinstance(spec, dict):
+        raise ConfigError(f"{bus} i2c_devices entries must be mappings")
+    image = None
+    if spec.get("image"):
+        path = Path(str(spec["image"]))
+        if not path.is_file():
+            raise ConfigError(f"{bus} i2c_eeprom image not found: {path}")
+        image = path.read_bytes()
+    elif spec.get("data"):
+        try:
+            image = bytes.fromhex(str(spec["data"]))
+        except ValueError as exc:
+            raise ConfigError(f"{bus} i2c_eeprom data is not hex") from exc
+    return I2cEeprom(
+        name=str(spec.get("name", "i2c_eeprom")),
+        size=int(spec.get("size", 4096)),
+        page_size=spec.get("page_size"),
+        address=int(spec.get("address", 0x50)),
+        address_bytes=spec.get("address_bytes"),
+        image=image,
+        persist_path=spec.get("persist_path"),
+        write_cycle_polls=int(spec.get("write_cycle_polls", 0)),
+        write_cycle_instructions=int(spec.get("write_cycle_instructions", 0)),
+    )
