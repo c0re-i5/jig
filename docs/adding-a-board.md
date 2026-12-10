@@ -254,6 +254,18 @@ Model: `rehost.devices.i2c_eeprom.I2cEeprom`, attached to the generic `stm32_i2c
 
 Limits: the bus has no bit timing. A byte written to DR is delivered at once and a byte the slave sends is waiting in DR as soon as the read address is acknowledged. The STM32 status flags TXE, BTF and RXNE are reported for that. The write cycle lasts a number of polls or instructions, not a real tWR in microseconds. Only master mode is modeled, and only one slave per address.
 
+## RS485 and Modbus RTU
+
+A `uart_rs485` entry in `devices:` puts a DE/RE transceiver on a USART of the chip, and `stm32f103` (or `stm32f103c8`, `gd32f103`) is the Cortex-M3 profile for F1-class boards:
+
+```yaml
+chip: stm32f103
+devices:
+  - {name: rs485, kind: uart_rs485, peripheral: usart3, de: PA14, re: tied, baud: 9600, format: 8E1}
+```
+
+TX is paced by the baud rate (TXE and TC are real), a byte reaches the bus only while DE is asserted, and the receiver is gated by RE. `rehost.modbus_master.ModbusMaster` then sends function codes 01, 02, 03, 04, 05, 06, 0F and 10 on that bus in virtual time, and `PtyBridge` exposes the bus to `mbpoll` or pymodbus. See [rs485-modbus.md](rs485-modbus.md).
+
 ## SVD register maps
 
 `rehost.svd.load_svd` reads a CMSIS-SVD file into peripheral bases, register names, reset values, and field names. Pass it with `chip_config.svd`. The profile stores that map on every plugin whose window has the same base, under the `svd` key. Every peripheral plugin accepts that key, whether or not the plugin lists it: UART, GPIO, timers, SysTick, DWT, `register_block`, `unimplemented`, bit-band, and the F4 register-file behaviors (RCC, SPI, I2C, and the rest).

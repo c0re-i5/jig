@@ -72,6 +72,7 @@ class Uart(Peripheral):
             "tcie_mask",
             "control_offsets",
             "serial_devices",
+            "rs485",
         }
     )
     _TX_CAP = 1 << 20
@@ -137,6 +138,15 @@ class Uart(Peripheral):
         self._inject: Callable[[int], None] | None = None
         # Byte devices on this USART (the ``uart_tmc2209`` board device kind).
         self.serial_devices: list[_SerialDevice] = _build_serial_devices(self.name, self.config)
+        # Virtual cycles, advanced by the machine's instruction hook while a bus link needs a clock.
+        self.cycles = 0
+        # An RS485 transceiver (the ``uart_rs485`` board device) paces TXE/TC by baud and gates TX on DE.
+        self.rs485 = _build_rs485(self, self.config)
+        if self.rs485 is not None:
+            self.serial_devices.append(self.rs485)  # type: ignore[arg-type]
+        self._paced = any(getattr(link, "paces_tx", False) for link in self.serial_devices)
+        if self._paced:
+            self._tx_model = True
 
     def _require_offset(self, offset: int, *, what: str) -> None:
         if offset >= self.size:
@@ -226,8 +236,23 @@ class Uart(Peripheral):
             return extract_field(self._controls[word], offset, size, word)
         return self.unhandled_read(offset, size)
 
-    def tick_serial(self, steps: int) -> None:
+    def bind_clock(self, cpu_hz: Callable[[], int]) -> None:
+        """Give bus links the machine's CPU clock (cycles per virtual second)."""
+        for link in self.serial_devices:
+            bind = getattr(link, "bind_clock", None)
+            if bind is not None:
+                bind(cpu_hz)
+
+    def bind_peripherals(self, by_name: dict[str, Any]) -> None:
+        """Let bus links find GPIO ports (DE/RE pins) and RCC. Called by the machine."""
+        for link in self.serial_devices:
+            bind = getattr(link, "bind_peripherals", None)
+            if bind is not None:
+                bind(by_name)
+
+    def tick_serial(self, steps: int, cycles: int = 0) -> None:
         """Count instructions toward a device reply. Called by the machine's instruction hook."""
+        self.cycles += cycles
         for link in self.serial_devices:
             link.tick(steps, self)
 
@@ -239,7 +264,7 @@ class Uart(Peripheral):
                 self.tx_dropped += 1
             for link in self.serial_devices:
                 link.on_tx(value & 0xFF, self)
-            if self._tx_model:
+            if self._tx_model and not self._paced:
                 self._txe = False
                 self._tc = False
                 self._phase = _TX_STAGED
@@ -259,6 +284,7 @@ class Uart(Peripheral):
 
     def snapshot_state(self) -> dict[str, Any]:
         state = self._snapshot_core()
+        state["cycles"] = self.cycles
         if self.serial_devices:
             state["serial_devices"] = [link.snapshot_state() for link in self.serial_devices]
         return state
@@ -281,6 +307,7 @@ class Uart(Peripheral):
         self.tx = bytearray(state["tx"])
         self.rx = bytearray(state["rx"])
         self.tx_dropped = int(state["tx_dropped"])
+        self.cycles = int(state.get("cycles", 0))
         self.rx_irq_armed = bool(state.get("rx_irq_armed", False))
         phase = state.get("tx_phase", _TX_IDLE)
         if phase not in _TX_PHASES:
@@ -565,3 +592,36 @@ def _build_serial_devices(name: str, config: dict[str, Any]) -> list[_SerialDevi
             )
         )
     return links
+
+
+def _build_rs485(uart: Uart, config: dict[str, Any]):
+    """The RS485 transceiver named by the ``rs485`` config key, or None."""
+    spec = config.get("rs485")
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ConfigError(f"{uart.name} rs485 must be a mapping")
+    from rehost.devices.rs485 import Rs485Bus, Rs485Transceiver, parse_pin
+
+    if uart.cr1_offset is None:
+        raise ConfigError(f"{uart.name} rs485 needs cr1_offset: TXE and TC are paced by baud")
+    follow = bool(spec.get("follow_usart", True))
+    bus_baud = int(spec.get("baud", 9600))
+    bus_bits = int(spec.get("bits", 11))
+    re = spec.get("re")
+    link = Rs485Transceiver(
+        name=str(spec.get("name", "rs485")),
+        de=parse_pin(spec["de"], f"{uart.name} rs485 de") if spec.get("de") is not None else None,
+        de_active_high=bool(spec.get("de_active_high", True)),
+        re=re if re == "tied" else (parse_pin(re, f"{uart.name} rs485 re") if re is not None else None),
+        re_active_low=bool(spec.get("re_active_low", True)),
+        baud="auto" if follow else bus_baud,
+        bits="auto" if follow else bus_bits,
+        pclk=str(spec.get("pclk", "pclk2" if str(uart.name) == "usart1" else "pclk1")),
+        cpu_hz=int(spec["cpu_hz"]) if spec.get("cpu_hz") else None,
+    )
+    link.bus.baud = bus_baud
+    link.bus.bits_per_char = bus_bits
+    link.bus.silence_floor = float(spec.get("min_silence_us", 1750)) / 1_000_000
+    link.bind_uart(uart)
+    return link

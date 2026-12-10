@@ -1,0 +1,31 @@
+# A Modbus RTU device on an STM32F103 (or GD32F103) with an RS485 transceiver.
+#
+# This is the shape of an FX3U-style PLC clone board: one USART wired to a
+# MAX485-class transceiver whose driver-enable (DE, usually tied to /RE) is a
+# GPIO. The pin names below are placeholders: take the USART and the DE pin
+# from your own board's dump and schematic (see docs/rs485-modbus.md).
+#
+#   jig-emu run -c examples/stm32f103_rs485_modbus.yaml -f your_dump.bin
+#   python -m rehost.modbus_master -c examples/stm32f103_rs485_modbus.yaml \
+#       -f your_dump.bin --read-holding 1:0:4
+name: stm32f103-rs485-modbus
+arch: cortex-m
+chip: stm32f103          # 256 KiB flash / 48 KiB SRAM; use chip_config for other sizes
+chip_config:
+  hse_hz: 8000000
+
+devices:
+  - name: rs485
+    kind: uart_rs485
+    peripheral: usart3   # which USART drives the transceiver
+    de: PA14             # driver enable; with `re: tied` the receiver is off while DE is high
+    re: tied
+    baud: 9600           # the bus; the transceiver follows the firmware's USART setup
+    format: 8E1          # the bus framing (11-bit characters), e.g. 8N1, 8E1, 8N2
+    # min_silence_us: 0  # Modbus fixes >= 1750 us of silence above 19200 baud; 0 speeds up a test
+
+run:
+  execution: block
+  timeout_ms: 600000
+  max_instructions: 0
+  halt_on_bkpt: true

@@ -281,6 +281,18 @@ class Stm32F4:
                     raise ConfigError(f"device {device['name']!r}: {target!r} is not an I2C peripheral")
                 spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
                 config.setdefault("i2c_devices", []).append(spec)
+            elif kind == "uart_rs485":
+                if region.get("peripheral") != "uart":
+                    raise ConfigError(f"device {device['name']!r}: {target!r} is not a USART")
+                if "rs485" in config:
+                    raise ConfigError(f"device {device['name']!r}: {target!r} already has an RS485 transceiver")
+                for key in ("de", "re"):
+                    pin = device.get(key)
+                    if isinstance(pin, dict) and _find(regions, f"gpio{pin['port']}") is None:
+                        raise ConfigError(
+                            f"device {device['name']!r}: this chip has no GPIO port {pin['port'].upper()} for {key}"
+                        )
+                config["rs485"] = {key: value for key, value in device.items() if key not in ("kind", "on")}
             elif kind == "uart_tmc2209":
                 spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
                 if "tx" in device:

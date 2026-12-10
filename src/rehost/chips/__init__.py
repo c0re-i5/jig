@@ -6,15 +6,17 @@ chip: the memory sizes, the peripheral windows, and the behaviors. A
 board file names the profile with ``chip:`` and then only adds pins and
 external devices. ``stm32f407`` is the part this tree models in full;
 ``stm32f405`` and ``stm32f429`` reuse the same F4 behaviors with different
-windows and identity registers.
+windows and identity registers. ``stm32f103`` (and ``stm32f103c8``, ``gd32f103``) are Cortex-M3
+F1 parts with their own RCC and GPIO behaviors.
 """
 
 from __future__ import annotations
 
+from rehost.chips.stm32f1 import STM32F1_CHIPS
 from rehost.chips.stm32f4 import STM32_CHIPS, Stm32F4
 from rehost.errors import ConfigError
 
-_CHIPS: dict[str, type[Stm32F4]] = {name: cls for name, cls in STM32_CHIPS.items()}
+_CHIPS: dict[str, type[Stm32F4]] = {name: cls for name, cls in {**STM32_CHIPS, **STM32F1_CHIPS}.items()}
 
 
 def known_chips() -> list[str]:

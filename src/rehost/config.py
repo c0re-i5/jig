@@ -154,6 +154,21 @@ _UART_TMC2209_KEYS = {
     "baud",
     "cpu_hz",
 }
+_UART_RS485_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "de",
+    "de_active_high",
+    "re",
+    "re_active_low",
+    "baud",
+    "format",
+    "follow_usart",
+    "pclk",
+    "cpu_hz",
+    "min_silence_us",
+}
 _CPUS = frozenset(
     {"cortex-m0", "cortex-m3", "cortex-m4", "cortex-m4f", "cortex-m7", "cortex-m33"}
 )
@@ -783,6 +798,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             allowed = _UART_TMC2209_KEYS
         elif kind == "i2c_eeprom":
             allowed = _I2C_EEPROM_KEYS
+        elif kind == "uart_rs485":
+            allowed = _UART_RS485_KEYS
         else:
             allowed = _DEVICE_KEYS
         _check_keys(raw, allowed, f"devices[{index}]")
@@ -790,10 +807,10 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "spi_lcd_st7567", "uart_tmc2209", "i2c_eeprom"}:
+        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "spi_lcd_st7567", "uart_tmc2209", "i2c_eeprom", "uart_rs485"}:
             raise ConfigError(
                 f"devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, "
-                "uart_tmc2209, or i2c_eeprom"
+                "uart_tmc2209, i2c_eeprom, or uart_rs485"
             )
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
@@ -808,6 +825,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device.update(_parse_uart_tmc2209(raw, f"devices[{index}]"))
         elif kind == "i2c_eeprom":
             device.update(_parse_i2c_eeprom(raw, f"devices[{index}]"))
+        elif kind == "uart_rs485":
+            device.update(_parse_uart_rs485(raw, f"devices[{index}]"))
         elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
@@ -838,6 +857,39 @@ def _parse_cs(value: Any, what: str) -> dict[str, Any]:
     if not 0 <= pin <= 15:
         raise ConfigError(f"{what} pin must be 0..15")
     return {"port": port.lower(), "pin": pin}
+
+
+def _parse_uart_rs485(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    """An RS485 transceiver on a USART: the DE (and optional /RE) pin, and the bus rate and framing."""
+    out: dict[str, Any] = {}
+    if raw.get("de") is not None:
+        out["de"] = _parse_cs(raw["de"], f"{what}.de")
+    re = raw.get("re")
+    if re is not None:
+        out["re"] = "tied" if re == "tied" else _parse_cs(re, f"{what}.re")
+    for key in ("de_active_high", "re_active_low", "follow_usart"):
+        if key in raw:
+            out[key] = _bool(raw[key], f"{what}.{key}")
+    out["baud"] = parse_int(raw.get("baud", 9600), what=f"{what}.baud")
+    if out["baud"] < 1:
+        raise ConfigError(f"{what}.baud must be positive")
+    fmt = str(raw.get("format", "8N1")).upper()
+    if len(fmt) != 3 or fmt[0] not in "78" or fmt[1] not in "NEO" or fmt[2] not in "12":
+        raise ConfigError(f"{what}.format must look like 8N1, 8E1 or 8N2, got {raw.get('format')!r}")
+    out["bits"] = 1 + int(fmt[0]) + (0 if fmt[1] == "N" else 1) + int(fmt[2])
+    if raw.get("min_silence_us") is not None:
+        out["min_silence_us"] = parse_int(raw["min_silence_us"], what=f"{what}.min_silence_us")
+        if out["min_silence_us"] < 0:
+            raise ConfigError(f"{what}.min_silence_us must not be negative")
+    if raw.get("pclk") is not None:
+        if raw["pclk"] not in ("pclk1", "pclk2"):
+            raise ConfigError(f"{what}.pclk must be pclk1 or pclk2")
+        out["pclk"] = raw["pclk"]
+    if raw.get("cpu_hz") is not None:
+        out["cpu_hz"] = parse_int(raw["cpu_hz"], what=f"{what}.cpu_hz")
+        if out["cpu_hz"] < 1:
+            raise ConfigError(f"{what}.cpu_hz must be positive")
+    return out
 
 
 def _parse_uart_tmc2209(raw: dict[str, Any], what: str) -> dict[str, Any]:

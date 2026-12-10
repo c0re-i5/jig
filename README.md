@@ -840,7 +840,7 @@ No firmware-side helper should pend the USART IRQ while those enables are set. T
 
 ## Modbus RTU
 
-`rehost.modbus` frames RTU requests and checks the CRC on TX. It queues bytes with `Uart.queue_rx`. It does not replace the UART plugin, speak Modbus TCP, or implement EtherNet/IP, DNP3, or OPC-UA. Builders cover Read Holding Registers (`0x03`), Write Single Register (`0x06`), and an exception response (`function | 0x80`). The CRC is the Modbus CRC-16 (polynomial `0xA001`, init `0xFFFF`), low byte first. There is no 3.5-character gap and no multi-drop schedule.
+`rehost.modbus` frames RTU requests and checks the CRC on TX. It queues bytes with `Uart.queue_rx`. It does not replace the UART plugin, speak Modbus TCP, or implement EtherNet/IP, DNP3, or OPC-UA. Builders cover Read Holding Registers (`0x03`), Write Single Register (`0x06`), and an exception response (`function | 0x80`). The CRC is the Modbus CRC-16 (polynomial `0xA001`, init `0xFFFF`), low byte first. There is no 3.5-character gap and no multi-drop schedule in this helper; for those, see [RS485 and a Modbus master](#rs485-and-a-modbus-master) below.
 
 ```bash
 jig-emu run --fixture modbus-rtu --modbus-read 1:0:1
@@ -883,6 +883,18 @@ assert read_holding_values(frame) == [0x1234]
 ```
 
 `run_exchange` calls `reset_to_checkpoint` before `deliver`, so RX from the previous case is gone before the new frame is queued. The fixture has no `fuzz:` section, and `jig-emu run` therefore does not read stdin as a testcase. A harness in your own script can set `machine.config.fuzz` if you also want `exec_one`.
+
+## RS485 and a Modbus master
+
+For a board that speaks Modbus RTU over RS485, Jig has an `stm32f103` chip profile (Cortex-M3, F1 RCC and GPIO), a `uart_rs485` board device, and a Modbus master that runs in virtual time:
+
+```yaml
+chip: stm32f103
+devices:
+  - {name: rs485, kind: uart_rs485, peripheral: usart3, de: PA14, re: tied, baud: 9600, format: 8E1}
+```
+
+The transceiver paces TX by the baud rate (TXE and TC are real), lets a byte onto the bus only while DE is asserted, and gates the receiver with RE. `rehost.modbus_master.ModbusMaster` sends function codes 01, 02, 03, 04, 05, 06, 0F and 10 after the 3.5-character silence, parses replies and exceptions, and logs each exchange. `python -m rehost.modbus_master -c board.yaml -f dump.bin --pty-link /tmp/jig-rs485` puts the bus on a PTY so `mbpoll` or pymodbus can talk to the emulated firmware. `tests/fw/stm32f103_modbus` is a small slave written for Jig; the tests build it with `arm-none-eabi-gcc`. See [docs/rs485-modbus.md](docs/rs485-modbus.md) and [examples/stm32f103_rs485_modbus.yaml](examples/stm32f103_rs485_modbus.yaml).
 
 ## Serial text
 
