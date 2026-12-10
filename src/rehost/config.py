@@ -122,6 +122,8 @@ _SPI_LCD_KEYS = {
     "com0",
     "dump_dir",
     "dump_max",
+    "live",
+    "live_log",
 }
 _SPI_SD_KEYS = {
     "name",
@@ -958,6 +960,13 @@ def _parse_spi_lcd(raw: dict[str, Any], what: str) -> dict[str, Any]:
     out["dump_max"] = parse_int(raw.get("dump_max", 20), what=f"{what}.dump_max")
     if out["dump_max"] < 0:
         raise ConfigError(f"{what}.dump_max must not be negative")
+    for key in ("live", "live_log"):
+        if raw.get(key) is not None:
+            if not isinstance(raw[key], str) or not raw[key]:
+                raise ConfigError(f"{what}.{key} must be a non-empty file path")
+            out[key] = raw[key]
+    if "live_log" in out and "live" in out:
+        raise ConfigError(f"{what} takes live or live_log, not both")
     return out
 
 

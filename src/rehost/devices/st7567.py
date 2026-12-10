@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import os
 import struct
+import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,55 @@ RAM_PAGES = 9  # 8 pages of lines plus the icon line
 
 _VARIANTS = {"st7567", "st7565", "uc1701"}
 _POWER_UP_VOLUME = 0x20
+
+
+LIVE_HEADER = "@@LCD frame "
+LIVE_END = "@@END"
+
+
+def write_live_frame(path: str | os.PathLike[str], text: str, number: int, stamp: str, *, log: bool = False) -> None:
+    """Write one screen to ``path`` for a viewer.
+
+    With ``log`` false the file holds only the newest frame and is replaced atomically (write a temp file, rename),
+    so a reader never sees half a frame. With ``log`` true frames are appended, which keeps the whole history.
+    Each frame is a header line ``@@LCD frame N HH:MM:SS``, the picture, and ``@@END``.
+    """
+    block = f"{LIVE_HEADER}{number} {stamp}\n{text}\n{LIVE_END}\n"
+    path = Path(path)
+    if path.parent != Path("."):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if log:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(block)
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(block, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def parse_live_frames(data: str) -> list[tuple[int, str, str]]:
+    """The complete frames in a live file or log: ``(number, stamp, picture)``. A frame that is still being written is left out."""
+    frames: list[tuple[int, str, str]] = []
+    pos = 0
+    while True:
+        start = data.find(LIVE_HEADER, pos)
+        if start < 0 or (start > 0 and data[start - 1] != "\n"):
+            if start < 0:
+                break
+            pos = start + 1
+            continue
+        end = data.find("\n" + LIVE_END, start)
+        if end < 0:
+            break
+        head, _, body = data[start:end].partition("\n")
+        parts = head[len(LIVE_HEADER):].split(" ", 1)
+        try:
+            number = int(parts[0])
+        except ValueError:
+            number = 0
+        frames.append((number, parts[1] if len(parts) > 1 else "", body))
+        pos = end + 1
+    return frames
 
 
 def _png_chunk(kind: bytes, payload: bytes) -> bytes:
@@ -105,6 +155,9 @@ class St7567:
         com0: str = "top",
         dump_dir: str | os.PathLike[str] | None = None,
         dump_max: int = 20,
+        live_path: str | os.PathLike[str] | None = None,
+        live_log: bool = False,
+        on_frame: Any = None,
     ) -> None:
         if variant not in _VARIANTS:
             raise ValueError(f"variant must be one of {sorted(_VARIANTS)}")
@@ -124,6 +177,10 @@ class St7567:
         self.com0 = com0
         self.dump_dir = Path(dump_dir) if dump_dir is not None else None
         self.dump_max = dump_max
+        self.live_path = Path(live_path) if live_path is not None else None
+        self.live_log = live_log
+        self.on_frame = on_frame
+        self.live_frames = 0
         self.ram = [bytearray(RAM_COLUMNS) for _ in range(RAM_PAGES)]
         self.selected = False
         self.a0 = 0
@@ -324,12 +381,17 @@ class St7567:
 
     def _frame_done(self) -> None:
         self.frames += 1
-        if self.dump_dir is None or self.frames_dumped >= self.dump_max:
-            return
         picture = repr(self.pixels()).encode()
         if picture == self._last_dump:
             return
         self._last_dump = picture
+        self.live_frames += 1
+        if self.live_path is not None:
+            write_live_frame(self.live_path, self.text(), self.live_frames, time.strftime("%H:%M:%S"), log=self.live_log)
+        if self.on_frame is not None:
+            self.on_frame(self, self.live_frames)
+        if self.dump_dir is None or self.frames_dumped >= self.dump_max:
+            return
         self.frames_dumped += 1
         path = self.dump_dir / f"frame_{self.frames_dumped:04d}.png"
         self.save_png(path)

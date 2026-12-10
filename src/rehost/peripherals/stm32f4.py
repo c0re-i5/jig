@@ -1043,6 +1043,8 @@ def _build_spi_lcd(spec: dict[str, Any]) -> St7567:
             com0=str(spec.get("com0", "top")),
             dump_dir=spec.get("dump_dir"),
             dump_max=int(spec.get("dump_max", 20)),
+            live_path=spec.get("live_log") or spec.get("live"),
+            live_log=spec.get("live_log") is not None,
         )
     except ValueError as exc:
         raise ConfigError(f"spi_lcd_st7567 {spec.get('name', 'lcd')!r}: {exc}") from exc

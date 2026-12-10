@@ -148,6 +148,8 @@ devices:
     com0: top               # top (datasheet picture) or bottom (how DOGM128/MINI12864 glass is wired: 0xC8 is upright)
     dump_dir: shots         # optional: write a PNG for each refresh that changed the picture
     dump_max: 20            # at most this many dumps (default 20)
+    live: lcd.live          # optional: the newest frame, as text, replaced after every changed refresh
+    # live_log: lcd.log     #   or keep every changed frame, appended (use one of the two)
 ```
 
 What the controller does:
@@ -165,6 +167,18 @@ Looking at the screen (the object is `machine.device("lcd")`):
 | `lcd.pixels()` | What the glass shows: 64 rows of 128 values, with ADC, SHL, start line, reverse, all-on and display-off applied. |
 | `lcd.png(scale=4, on=, off=, border=2)`, `lcd.save_png(path)` | A PNG (truecolor, zlib only, no Pillow). |
 | `lcd.text()` | A terminal preview, two pixel rows per text row with Unicode half blocks. |
+| `lcd.live_frames` | How many changed pictures were seen. With `live` or `live_log` in the board file, each one is also written to that file. |
+
+**Live view in a terminal.** Set `live: FILE` (only the newest frame, replaced atomically) or `live_log: FILE` (every changed frame, appended) in the `spi_lcd_st7567` entry. A frame is written when CS rises after the last page was written and the picture differs from the one before. Each frame is a header line `@@LCD frame N HH:MM:SS`, the half-block picture, and `@@END`. In another terminal (over SSH is fine) run:
+
+```bash
+python -m rehost.lcd_view lcd.live             # redraws in place (ANSI home and clear) as frames change; Ctrl-C stops
+python -m rehost.lcd_view lcd.log --replay     # play every frame of a log in order, then keep following
+python -m rehost.lcd_view lcd.live --once      # print the newest frame and exit
+```
+
+The viewer only needs the standard library. Nothing is shown until the first changed refresh.
+
 | `lcd.frames`, `lcd.frames_dumped`, `lcd.dumped_files` | A frame is counted when CS rises after data reached the last page. With `dump_dir` set, each frame whose picture differs from the last dump is written as `frame_0001.png`, up to `dump_max`. |
 
 Contrast (the electronic volume), bias, the booster and the regulator are kept and readable (`lcd.volume`, `lcd.bias`, ...) but do not change the picture. A backlight, an RGB backlight and the buttons are not part of the controller.
