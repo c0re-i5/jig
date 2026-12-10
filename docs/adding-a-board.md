@@ -35,7 +35,7 @@ The proof that this is enough is `tests/fw/stm32f407`. pytest compiles it with `
 - TIM1 through TIM14 as running counters. The prescaler and the RCC timer clock scale the advance. The update interrupt is the one that is pended.
 - USART1 through USART6 and UART4/UART5 on the existing UART plugin (TXE, TC, RXNE, captured TX).
 - DMA streams (EN completes and sets TCIF), IWDG (PVU/RVU read clear), WWDG, RTC (INITF and RSF), CRC, and the USB OTG core-reset handshake (`CSRST` clears, `AHBIDL` reads set). Enumeration is not modeled.
-- SPI (TXE set, BSY clear, RXNE after a write, MISO from `devices`, SPI NOR flash from `spi_nor` devices), I2C (start sets SB, addresses not listed NACK), and ADC (SWSTART raises EOC, the sample defaults to mid-scale).
+- SPI (TXE set, BSY clear, RXNE after a write, MISO from `devices`, SPI NOR flash from `spi_nor` devices, an SD card from `spi_sd` devices), I2C (start sets SB, addresses not listed NACK), and ADC (SWSTART raises EOC, the sample defaults to mid-scale).
 - The SRAM bit-band at `0x22000000` and the peripheral bit-band at `0x42000000`.
 - SysTick and DWT `CYCCNT`.
 
@@ -82,6 +82,50 @@ Two things the board must do the way the firmware would. Set the chip-select pin
 Contents are kept as a sparse overlay of 4 KiB pages over the base image, so a snapshot of a large part is small. The overlay is part of the machine snapshot.
 
 Not modeled: 16-bit SPI frames and DMA to or from the SPI data register (only the low byte of `DR` reaches the part, and the DMA model does not copy data), quad and dual I/O, the status-register write (`0x01`), block-protect bits, and real program and erase durations. That last item is the reason for the short WIP window above. The flash model answers per byte, so a firmware that uses DMA for the font load will see the wrong data until DMA copies are modeled.
+
+## SD card in SPI mode
+
+A `spi_sd` entry in `devices:` attaches an SD, SDHC or v1 card to a SPI peripheral, selected by a GPIO pin you name in `cs`, the same way as `spi_nor`. The card speaks the SPI-mode protocol of the Physical Layer spec. Until it has seen CMD0 with chip select low it does not answer, and with chip select high the bus reads the idle byte (`0xFF`).
+
+```yaml
+devices:
+  - name: sd
+    kind: spi_sd
+    peripheral: spi1
+    cs: PA4
+    card_type: sdhc         # sdhc (default), sdsc (v2, byte addressed), sdsc_v1 (no CMD8)
+    image: disk.img         # optional raw disk image. Blocks past its end read as zeros.
+    size_mb: 64             # or size_bytes. Default: the image size, or 64 MiB with no image.
+    persist: false          # true writes accepted blocks back to image. Needs image.
+```
+
+| Key | Meaning |
+| --- | --- |
+| `cs` | Required. The GPIO pin that selects the card. |
+| `card_type` | `sdhc` is block addressed once the host sets HCS in ACMD41 (CCS in the OCR). `sdsc` and `sdsc_v1` are byte addressed and need 512-byte aligned addresses. `sdsc_v1` answers CMD8 with illegal command. |
+| `size_mb`, `size_bytes` | Capacity. It is rounded up to what the CSD can describe: a multiple of 512 KiB for `sdhc`, and for `sdsc` a power-of-two number of 4-block steps with C_SIZE up to 4096 (at most 1 GiB). |
+| `image`, `data` | The starting contents, as a file or as hex text. |
+| `persist` | Opt-in. `true` writes every accepted block into `image`, and extends the file to the card size. A snapshot restore does not undo what reached the file. |
+| `crc` | `true` starts with CRC checking on. Default `false`, and CMD59 switches it at run time. |
+| `read_only` | `true` answers every data block with the write-error token `0x0D`. |
+| `acmd41_polls` | How many ACMD41 answers stay idle before the card is ready. Default 1. |
+| `response_delay` | `0xFF` bytes between the command and its R1 (Ncr). Default 1. |
+| `write_busy_bytes` | Bytes of busy (`0x00`) after a data block is accepted. Default 2. |
+
+What the card does:
+
+- Init: CMD0 (R1 idle), CMD8 (R7 echoes the voltage and check pattern), CMD55 + ACMD41 until R1 is 0, CMD58 (OCR with the power-up bit, and CCS for SDHC). Other commands answer illegal command while the card is idle, except CMD9, CMD10, CMD12, CMD13 and CMD59.
+- CMD9 and CMD10 return the CSD (v2 for SDHC, v1 for SDSC) and the CID with a valid CRC7 and CRC16, R1, then the `0xFE` token and 16 bytes.
+- CMD16 accepts 512 (SDHC ignores it). CMD17 reads one block (R1, `0xFE`, 512 bytes, CRC16). CMD18 streams blocks until CMD12 (a stuff byte, R1, busy). Past the end, CMD17 answers a parameter error and a CMD18 stream ends with the `0x08` data-error token.
+- CMD24 and CMD25 take token `0xFE` or `0xFC`, 512 bytes and CRC16, answer `0x05` (accepted), `0x0B` (CRC error) or `0x0D` (write error) in the next byte, then hold the line low for `write_busy_bytes` reads. CMD25 ends with `0xFD`. A block is committed when it is accepted, and a half-received block is dropped on a deselect.
+- CMD13 returns R2. ACMD13, ACMD23 and ACMD51 answer.
+- Deselecting aborts a read, a command in flight and an unfinished write. A write that is still busy stays busy when the card is selected again.
+
+CRC checking is off by default (CMD0 and CMD8 are not checked either, unlike a real card). With it on, a bad command CRC7 answers R1 with the CRC-error bit and the command does not run, and a bad data CRC16 answers `0x0B`.
+
+As with `spi_nor`, set the chip-select pin to an output before the first command. Busy is counted in bytes the host reads, not in time.
+
+Not modeled: erase commands (CMD32, CMD33, CMD38, which answer illegal command), partial block reads, CMD16 lengths other than 512, locking, speed classes and bus timing, the 16-bit SPI frame and DMA to or from `DR`. A native SDIO card (a board that uses the SDIO peripheral instead of SPI) is a separate task. 
 
 ## TMC2209 stepper drivers (UART)
 

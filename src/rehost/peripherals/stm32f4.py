@@ -20,6 +20,7 @@ from typing import Any
 
 from rehost.config import parse_int, parse_u32
 from rehost.devices.i2c_eeprom import I2cEeprom
+from rehost.devices.sd_spi import SdSpi
 from rehost.devices.softserial import SoftSerialLink
 from rehost.devices.spi_nor import SpiNor
 from rehost.devices.tmc2209 import Tmc2209
@@ -897,13 +898,16 @@ class Spi(RegFile):
         self._rx_byte = self.miso
         self._rx_pending = False
         self._transfer = None
-        self.devices: list[SpiNor] = []
+        self.devices: list[SpiNor | SdSpi] = []
         self._device_cs: list[tuple[str, int]] = []
         raw_devices = self.config.get("spi_devices") or []
         if not isinstance(raw_devices, list):
             raise ConfigError(f"{self.name} spi_devices must be a list")
         for spec in raw_devices:
-            self.devices.append(_build_spi_nor(self.name, spec))
+            if isinstance(spec, dict) and spec.get("kind") == "spi_sd":
+                self.devices.append(_build_spi_sd(self.name, spec))
+            else:
+                self.devices.append(_build_spi_nor(self.name, spec))
             self._device_cs.append((str(spec["cs"]["port"]).lower(), int(spec["cs"]["pin"])))
         if not self.devices:
             # No device to tick, so the machine skips this plugin in its per-block clock loop.
@@ -1000,6 +1004,32 @@ def _build_spi_nor(bus: str, spec: Any) -> SpiNor:
         address_bytes=int(spec.get("address_bytes", 3)),
         busy_polls=int(spec.get("busy_polls", 1)),
         busy_instructions=int(spec.get("busy_instructions", 2000)),
+    )
+
+
+def _build_spi_sd(bus: str, spec: dict[str, Any]) -> SdSpi:
+    image = None
+    if spec.get("image"):
+        path = Path(str(spec["image"]))
+        if not path.is_file():
+            raise ConfigError(f"{bus} spi_sd image not found: {path}")
+        image = path.read_bytes()
+    elif spec.get("data"):
+        try:
+            image = bytes.fromhex(str(spec["data"]))
+        except ValueError as exc:
+            raise ConfigError(f"{bus} spi_sd data is not hex") from exc
+    return SdSpi(
+        name=str(spec.get("name", "sd")),
+        size=spec.get("size"),
+        card_type=str(spec.get("card_type", "sdhc")),
+        image=image,
+        persist_path=spec.get("persist_path"),
+        crc=bool(spec.get("crc", False)),
+        read_only=bool(spec.get("read_only", False)),
+        acmd41_polls=int(spec.get("acmd41_polls", 1)),
+        response_delay=int(spec.get("response_delay", 1)),
+        write_busy_bytes=int(spec.get("write_busy_bytes", 2)),
     )
 
 

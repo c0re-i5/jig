@@ -601,11 +601,6 @@ def test_gap18_i2c_eeprom_keeps_bytes_it_was_given(tmp_path: Path):
 
 
 @requires_arm_gcc
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MISSING,
-    reason="GAP: no SD card in SPI mode (fix order 4). Boards cannot load or save files.",
-)
 def test_gap19_sd_card_in_spi_mode_initializes_and_reads_block_zero(tmp_path: Path):
     image = _hex_image(0x2000, {0: b"JIG!", 510: bytes([0x55, 0xAA])})
     _, words = _run_gap_fw(
