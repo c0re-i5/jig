@@ -1019,7 +1019,7 @@ class I2c(RegFile):
     addressed slave does not acknowledge.
     """
 
-    config_keys = RegFile.config_keys | {"ack_addresses", "i2c_devices"}
+    config_keys = RegFile.config_keys | {"ack_addresses", "i2c_devices", "ev_irq", "er_irq"}
     modeled_offsets = frozenset({0x00, 0x04, 0x10, 0x14, 0x18})
     register_names = {
         0x00: "CR1",
@@ -1041,6 +1041,15 @@ class I2c(RegFile):
     _AF = 1 << 10
     _START = 1 << 8
     _STOP = 1 << 9
+    _ACK = 1 << 10
+    # CR2 interrupt enables.
+    _ITERREN = 1 << 8
+    _ITEVTEN = 1 << 9
+    _ITBUFEN = 1 << 10
+    # SR2 master-mode bits.
+    _MSL = 1 << 0
+    _BUSY = 1 << 1
+    _TRA = 1 << 2
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1062,12 +1071,70 @@ class I2c(RegFile):
         self._expect_address = False
         self._rx_byte = 0xFF
         self._rx_full = False
-        if not self.devices:
+        # Master-mode state for SR2 (MSL, BUSY, TRA) and the interrupt lines.
+        self._master = False
+        self._tra = False
+        self.ev_irq = self._irq_config("ev_irq")
+        self.er_irq = self._irq_config("er_irq")
+        self._pend_irq: Any = None
+        if not self.devices and self.ev_irq is None and self.er_irq is None:
             self.on_instructions = None  # type: ignore[assignment]
+
+    def _irq_config(self, key: str) -> int | None:
+        raw = self.config.get(key)
+        if raw is None:
+            return None
+        irq = parse_int(raw, what=f"{self.name} {key}")
+        if irq < 0:
+            raise ConfigError(f"{self.name} {key} must be an NVIC external IRQ number")
+        return irq
+
+    def bind_rx_irq(self, pend: Any) -> None:
+        """The machine hands over ``inject_irq`` so the two I2C interrupt lines can be pended directly."""
+        self._pend_irq = pend
 
     def on_instructions(self, steps: int, cycles: int) -> None:
         for device in self.devices:
             device.tick(steps)
+        self._update_irqs()
+
+    # --- interrupts ---------------------------------------------------------------
+
+    def _sr1_view(self) -> int:
+        value = self.sr1 | self._TXE
+        if self._reading and self._rx_full:
+            value |= self._RXNE
+        elif self._slave is not None and not self._reading and self._master:
+            value |= self._BTF  # DR and the shift register are both empty: the byte went out at once
+        return value
+
+    def interrupt_lines(self) -> tuple[bool, bool]:
+        """(event, error) line levels, as the NVIC sees them."""
+        cr2 = self.cells.get(0x04, 0)
+        sr1 = self._sr1_view()
+        event = False
+        if cr2 & self._ITEVTEN:
+            event = bool(sr1 & (self._SB | self._ADDR | self._BTF))
+            if cr2 & self._ITBUFEN:
+                # TXE is reported in every SR1 read, but it only raises the event line while the master transmits
+                # (otherwise an enabled ITBUFEN would interrupt forever with the bus idle).
+                if sr1 & self._RXNE or (sr1 & self._TXE and self._tx_phase()):
+                    event = True
+        error = bool(cr2 & self._ITERREN and sr1 & self._AF)
+        return event, error
+
+    def _tx_phase(self) -> bool:
+        return self._master and self._tra and self._slave is not None and not self.sr1 & self._SB
+
+    def _update_irqs(self) -> None:
+        """The lines are level-triggered: while a line is high its IRQ stays pending."""
+        if self._pend_irq is None:
+            return
+        event, error = self.interrupt_lines()
+        if event and self.ev_irq is not None:
+            self._pend_irq(self.ev_irq)
+        if error and self.er_irq is not None:
+            self._pend_irq(self.er_irq)
 
     # --- bus events ---------------------------------------------------------------
 
@@ -1075,6 +1142,7 @@ class I2c(RegFile):
         # A repeated START leaves the slaves as they are: a dummy write keeps its address pointer.
         self.sr1 = (self.sr1 & ~(self._ADDR | self._AF)) | self._SB
         self._expect_address = True
+        self._master = True
 
     def _stop(self) -> None:
         for device in self.devices:
@@ -1083,6 +1151,8 @@ class I2c(RegFile):
         self._slave = None
         self._expect_address = False
         self.sr1 &= ~(self._SB | self._ADDR | self._BTF)
+        self._master = False
+        self._tra = False
 
     def _address(self, byte: int) -> None:
         self.sr1 &= ~self._SB
@@ -1100,6 +1170,7 @@ class I2c(RegFile):
             acked = True
         self._slave = slave if acked else None
         self._reading = read
+        self._tra = not read
         self._rx_full = False
         if acked:
             self.sr1 = (self.sr1 | self._ADDR) & ~self._AF
@@ -1112,17 +1183,17 @@ class I2c(RegFile):
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x14:
             self._sr1_read = True
-            value = self.sr1 | self._TXE  # TXE, so a transmit attempt is not stuck
-            if self._reading and self._rx_full:
-                value |= self._RXNE | self._BTF
-            elif self._slave is not None and not self._reading:
-                value |= self._BTF
-            return value
+            return self._sr1_view()
         if offset == 0x18:
             if self._sr1_read:
                 self.sr1 &= ~self._ADDR  # reading SR2 clears ADDR
                 self._sr1_read = False
-            return 0
+            value = 0
+            if self._master:
+                value |= self._MSL | self._BUSY
+                if self._tra:
+                    value |= self._TRA
+            return value
         if offset == 0x10:
             if self._reading and self._rx_full:
                 value = self._rx_byte
@@ -1144,6 +1215,8 @@ class I2c(RegFile):
             if (new & 1) == 0:
                 self.sr1 = 0
                 self._slave = None
+                self._master = False
+                self._tra = False
             # START and STOP are cleared by hardware once the condition is on the bus.
             return new & ~(self._START | self._STOP)
         if offset == 0x10:
@@ -1163,6 +1236,8 @@ class I2c(RegFile):
     def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
         state["sr1"] = self.sr1
+        state["master"] = self._master
+        state["tra"] = self._tra
         if self.devices:
             state["devices"] = [device.snapshot_state() for device in self.devices]
             state["slave"] = next((i for i, d in enumerate(self.devices) if d is self._slave), None)
@@ -1175,6 +1250,8 @@ class I2c(RegFile):
     def restore_state(self, state: dict[str, Any]) -> None:
         super().restore_state(state)
         self.sr1 = int(state.get("sr1", 0)) & 0xFFFFFFFF
+        self._master = bool(state.get("master", False))
+        self._tra = bool(state.get("tra", False))
         self._sr1_read = False
         saved = state.get("devices")
         if isinstance(saved, list):

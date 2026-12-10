@@ -129,6 +129,8 @@ class Machine:
                 # After the init snapshot, so boot(reset) restores a clear latch
                 # and raises again below.
                 plugin.bind_rx_irq(self.inject_irq)
+            elif callable(getattr(plugin, "bind_rx_irq", None)):
+                plugin.bind_rx_irq(self.inject_irq)
             elif isinstance(plugin, Bitband):
                 plugin.bind(self._bitband_load_byte, self._bitband_store_byte)
         rcc = next((plugin for plugin in self._peripherals if isinstance(plugin, Rcc)), None)
