@@ -247,7 +247,7 @@ class Stm32F4:
                 addresses = list(config.get("ack_addresses") or [])
                 addresses.append(device["address"])
                 config["ack_addresses"] = addresses
-            elif kind == "spi_nor":
+            elif kind in ("spi_nor", "spi_sd"):
                 if not region.get("peripheral", "").endswith("spi"):
                     raise ConfigError(f"device {device['name']!r}: {target!r} is not a SPI peripheral")
                 port = device["cs"]["port"]
@@ -255,7 +255,7 @@ class Stm32F4:
                     raise ConfigError(
                         f"device {device['name']!r}: this chip has no GPIO port {port.upper()} for chip select"
                     )
-                spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
+                spec = {key: value for key, value in device.items() if key != "on"}
                 config.setdefault("spi_devices", []).append(spec)
             elif kind == "i2c_eeprom":
                 if region.get("peripheral") != "stm32_i2c":

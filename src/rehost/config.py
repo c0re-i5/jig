@@ -106,6 +106,23 @@ _SPI_NOR_KEYS = {
     "busy_polls",
     "busy_instructions",
 }
+_SPI_SD_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "cs",
+    "card_type",
+    "size_mb",
+    "size_bytes",
+    "image",
+    "data",
+    "persist",
+    "crc",
+    "read_only",
+    "acmd41_polls",
+    "response_delay",
+    "write_busy_bytes",
+}
 _UART_TMC2209_KEYS = {
     "name",
     "kind",
@@ -735,6 +752,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         kind = raw.get("kind")
         if kind == "spi_nor":
             allowed = _SPI_NOR_KEYS
+        elif kind == "spi_sd":
+            allowed = _SPI_SD_KEYS
         elif kind == "uart_tmc2209":
             allowed = _UART_TMC2209_KEYS
         elif kind == "i2c_eeprom":
@@ -746,15 +765,17 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor", "uart_tmc2209", "i2c_eeprom"}:
+        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "uart_tmc2209", "i2c_eeprom"}:
             raise ConfigError(
-                f"devices[{index}].kind must be spi, i2c, adc, spi_nor, uart_tmc2209, or i2c_eeprom"
+                f"devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, uart_tmc2209, or i2c_eeprom"
             )
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
         device: dict[str, Any] = {"name": name, "kind": kind, "on": target}
         if kind == "spi_nor":
             device.update(_parse_spi_nor(raw, f"devices[{index}]"))
+        elif kind == "spi_sd":
+            device.update(_parse_spi_sd(raw, f"devices[{index}]"))
         elif kind == "uart_tmc2209":
             device.update(_parse_uart_tmc2209(raw, f"devices[{index}]"))
         elif kind == "i2c_eeprom":
@@ -868,6 +889,54 @@ def _parse_spi_nor(raw: dict[str, Any], what: str) -> dict[str, Any]:
         if out["address_bytes"] not in (3, 4):
             raise ConfigError(f"{what}.address_bytes must be 3 or 4")
     for key in ("busy_polls", "busy_instructions"):
+        if key in raw:
+            out[key] = parse_int(raw[key], what=f"{what}.{key}")
+            if out[key] < 0:
+                raise ConfigError(f"{what}.{key} must not be negative")
+    return out
+
+
+def _parse_spi_sd(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    """An SD card in SPI mode: chip select, card type, size, image and the few timing knobs."""
+    if "cs" not in raw:
+        raise ConfigError(f"{what}.cs is required: the GPIO pin that selects the card, such as PA4")
+    out: dict[str, Any] = {"cs": _parse_cs(raw["cs"], f"{what}.cs")}
+    card_type = raw.get("card_type", "sdhc")
+    if card_type not in ("sdhc", "sdsc", "sdsc_v1"):
+        raise ConfigError(f"{what}.card_type must be sdhc, sdsc, or sdsc_v1")
+    out["card_type"] = card_type
+    if "size_mb" in raw and "size_bytes" in raw:
+        raise ConfigError(f"{what} takes size_mb or size_bytes, not both")
+    if "size_bytes" in raw:
+        out["size"] = parse_int(raw["size_bytes"], what=f"{what}.size_bytes")
+    elif "size_mb" in raw:
+        out["size"] = parse_int(raw["size_mb"], what=f"{what}.size_mb") * 1024 * 1024
+    if "size" in out and out["size"] < 512:
+        raise ConfigError(f"{what} size must be at least 512 bytes")
+    if raw.get("image") is not None and raw.get("data") is not None:
+        raise ConfigError(f"{what} takes image or data, not both")
+    for key in ("image", "data"):
+        if raw.get(key) is not None:
+            if not isinstance(raw[key], str) or not raw[key]:
+                raise ConfigError(f"{what}.{key} must be a non-empty string")
+            out[key] = raw[key]
+    if "data" in out:
+        try:
+            blob = bytes.fromhex(out["data"])
+        except ValueError as exc:
+            raise ConfigError(f"{what}.data must be hex") from exc
+        if "size" in out and len(blob) > out["size"]:
+            raise ConfigError(f"{what}.data is larger than the card")
+    for key in ("persist", "crc", "read_only"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ConfigError(f"{what}.{key} must be true or false")
+            out[key] = raw[key]
+    if out.get("persist"):
+        if "image" not in out:
+            raise ConfigError(f"{what}.persist needs image: the file to write back to")
+        out["persist_path"] = out["image"]
+    for key in ("acmd41_polls", "response_delay", "write_busy_bytes"):
         if key in raw:
             out[key] = parse_int(raw[key], what=f"{what}.{key}")
             if out[key] < 0:
