@@ -417,7 +417,15 @@ class PtyBridge:
 
     name = "pty-bridge"
 
-    def __init__(self, bus: Rs485Bus, *, link: str | None = None, frame_wait: float = 0.003, poll_cycles: int | None = None):
+    def __init__(
+        self,
+        bus: Rs485Bus,
+        *,
+        link: str | None = None,
+        frame_wait: float = 0.003,
+        poll_cycles: int | None = None,
+        start_delay: float = 0.0,
+    ):
         import pty
         import termios
         import tty
@@ -425,6 +433,7 @@ class PtyBridge:
         self.bus = bus
         self.frame_wait = frame_wait
         self._poll_cycles = poll_cycles
+        self._not_before = bus.cycles(start_delay)  # virtual time before which the tool's bytes are held
         self._master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd, termios.TCSANOW)
         self.path = os.ttyname(slave_fd)
@@ -473,7 +482,7 @@ class PtyBridge:
             os.write(self._master_fd, bytes(self._rx))
             self._rx.clear()
             self.frames_out += 1
-        if self._out and time.monotonic() - self._out_wall >= self.frame_wait and bus.is_quiet():
+        if self._out and now >= self._not_before and time.monotonic() - self._out_wall >= self.frame_wait and bus.is_quiet():
             bus.transmit(self, bytes(self._out), start=now)
             self._out.clear()
             self.frames_in += 1
@@ -540,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             unit, address, value = _triple(spec)
             master.write_single_coil(unit, address, bool(value))
     else:
-        bridge = PtyBridge(bus, link=args.pty_link)
+        bridge = PtyBridge(bus, link=args.pty_link, start_delay=args.start_delay_ms / 1000)
         print(f"RS485 bus on {bridge.path}" + (f" (also {args.pty_link})" if args.pty_link else ""), flush=True)
     try:
         result = machine.run()

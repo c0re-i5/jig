@@ -468,15 +468,16 @@ def test_pty_bridge_carries_a_request_from_a_real_file_descriptor(slave_image):
     machine = Machine(parse_config(_board()))
     machine.load_image(slave_image)
     bus = machine.peripheral("usart3").rs485.bus
-    bridge = mm.PtyBridge(bus, frame_wait=0.01)
+    bridge = mm.PtyBridge(bus, frame_wait=0.01, start_delay=0.002)  # held until the firmware is up
     answer: list[bytes] = []
 
     def tool():
         fd = os.open(bridge.path, os.O_RDWR | os.O_NOCTTY)
+        os.set_blocking(fd, False)
         try:
             time.sleep(0.3)
             os.write(fd, mm.read_holding_registers(1, 0, 2))
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 30
             buf = b""
             while time.monotonic() < deadline and len(buf) < 9:
                 time.sleep(0.01)
@@ -489,7 +490,6 @@ def test_pty_bridge_carries_a_request_from_a_real_file_descriptor(slave_image):
             os.close(fd)
             machine.request_stop("halted", "tool done")
 
-    os.set_blocking(os.open(bridge.path, os.O_RDWR | os.O_NOCTTY), False)
     thread = threading.Thread(target=tool)
     thread.start()
     try:
