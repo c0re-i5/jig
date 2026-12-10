@@ -306,7 +306,11 @@ def _inspect(args: argparse.Namespace) -> int:
 
 
 def _map_init(args: argparse.Namespace) -> int:
-    from rehost.mapinit import inspect_image, machine_name_from_stem, render_machine_yaml
+    from rehost.mapinit import (
+        inspect_image,
+        machine_name_from_stem,
+        render_machine_yaml,
+    )
 
     blob = _read_user_image(args.firmware)
     info = inspect_image(blob, aggressive=args.aggressive)

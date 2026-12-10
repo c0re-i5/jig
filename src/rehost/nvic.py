@@ -1192,11 +1192,7 @@ class Nvic:
             number = irq + bit
             if number >= NUM_EXTERNAL:
                 break
-            if owner in {"iser", "icer"} and self.external_enabled[number]:
-                value |= 1 << bit
-            elif owner in {"ispr", "icpr"} and self.external_pending[number]:
-                value |= 1 << bit
-            elif owner == "iabr" and (EXC_EXTERNAL + number) in self.active:
+            if owner in {"iser", "icer"} and self.external_enabled[number] or owner in {"ispr", "icpr"} and self.external_pending[number] or owner == "iabr" and (EXC_EXTERNAL + number) in self.active:
                 value |= 1 << bit
         return value
 

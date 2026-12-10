@@ -9,7 +9,13 @@ from rehost.backends import UNTIL_NEVER, available_backends, create_backend
 from rehost.backends.unicorn_riscv import EBREAK_WORD, UnicornRiscv
 from rehost.cli import main
 from rehost.config import parse_config
-from rehost.errors import AssembleError, BackendError, ConfigError, MachineError, RehostError
+from rehost.errors import (
+    AssembleError,
+    BackendError,
+    ConfigError,
+    MachineError,
+    RehostError,
+)
 from rehost.fixtures import build_fixture
 from rehost.fixtures.assemble_riscv import assemble
 from rehost.machine import Machine

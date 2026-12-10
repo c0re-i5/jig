@@ -8,7 +8,11 @@ Cortex-M Unicorn stays the default.
 
 from rehost.backends.base import UNTIL_NEVER, CpuBackend, MemAccess
 from rehost.backends.qemu_cortexm import QemuCortexM
-from rehost.backends.registry import available_backends, create_backend, register_backend
+from rehost.backends.registry import (
+    available_backends,
+    create_backend,
+    register_backend,
+)
 from rehost.backends.renode_cortexm import RenodeCortexM
 from rehost.backends.unicorn_cortexm import BKPT_VECTOR, SVC_VECTOR, UnicornCortexM
 from rehost.backends.unicorn_riscv import UnicornRiscv

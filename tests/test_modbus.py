@@ -97,7 +97,7 @@ def test_modbus_fixture_answers_read_holding_and_rejects_a_write():
 def test_modbus_uart_and_tick_state_does_not_leak_across_exec_one():
     machine = Machine.from_fixture("modbus-rtu")
     harness = _harness(machine)
-    result, frame = run_exchange(machine, read_holding_registers(1, 0, 1), harness=harness)
+    _result, frame = run_exchange(machine, read_holding_registers(1, 0, 1), harness=harness)
     assert read_holding_values(frame) == [_HOLDING]
     uart = machine.peripheral("uart0")
     tick = machine.peripheral("systick")

@@ -21,8 +21,8 @@ from rehost.backends import (
     MemAccess,
     create_backend,
 )
-from rehost.coverage import MAP_SIZE, edge_location
 from rehost.config import MachineConfig, load_config
+from rehost.coverage import MAP_SIZE, edge_location
 from rehost.errors import BackendError, ConfigError, MachineError
 from rehost.image import LoadSegment, parse_firmware
 from rehost.memory import PERM_READ, PERM_WRITE, MemoryMap, access_mask, pages_touched
@@ -70,9 +70,7 @@ def _sensitive_insn(first: int, second: int | None) -> bool:
         return True
     if (first & 0xFF87) == 0x4687:
         return True
-    if second is not None and (first & 0xFFD0) == 0xE890 and (second & (1 << 15)):
-        return True
-    return False
+    return second is not None and (first & 0xFFD0) == 0xE890 and bool(second & (1 << 15))
 
 
 def _contiguous_spans(pages: dict[int, int], page_size: int) -> list[tuple[int, int, int]]:
@@ -1004,7 +1002,7 @@ class Machine:
             if irq is not None:
                 self.inject_irq(irq)
             # Two phases reach TC. A long block does not need more.
-            for _ in range(steps if steps < 4 else 4):
+            for _ in range(min(4, steps)):
                 plugin.consume_tx()
             if plugin.serial_devices:
                 plugin.tick_serial(steps, cycles)

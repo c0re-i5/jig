@@ -231,8 +231,7 @@ def parse_ihex(data: bytes) -> list[LoadSegment]:
         text = data.decode("ascii")
     except UnicodeDecodeError as exc:
         raise MachineError("Intel HEX image is not ASCII") from exc
-    if text.startswith("\ufeff"):
-        text = text[1:]
+    text = text.removeprefix("\ufeff")
 
     bias = 0
     saw_eof = False

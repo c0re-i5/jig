@@ -551,8 +551,7 @@ def _windows_from_spans(
 ) -> list[SuggestedRegion]:
     start = min(span[0] for span in spans)
     end = max(span[1] for span in spans)
-    if end < start:
-        end = start
+    end = max(end, start)
     anchor = _anchor(kind, start)
     if anchor <= start and end - anchor <= _MAX_WINDOW:
         base = anchor
@@ -702,9 +701,11 @@ def _add_bitbands(
                 "sram_bitband",
                 0x22000000,
                 0x20000000,
-                "Cortex-M SRAM bit-band alias onto 0x20000000. A word store sets or "
-                "clears one bit of that target. Only the mapped part of the target "
-                "holds data. Delete this window on Cortex-M0 or M0+.",
+                (
+                    "Cortex-M SRAM bit-band alias onto 0x20000000. A word store sets or "
+                    "clears one bit of that target. Only the mapped part of the target "
+                    "holds data. Delete this window on Cortex-M0 or M0+."
+                ),
             )
         )
     if counts:
@@ -713,9 +714,11 @@ def _add_bitbands(
                 "peripheral_bitband",
                 0x42000000,
                 0x40000000,
-                "Cortex-M peripheral bit-band alias onto 0x40000000. A store that "
-                "sets a clock bit through 0x42xxxxxx lands here. Delete this window "
-                "on Cortex-M0 or M0+.",
+                (
+                    "Cortex-M peripheral bit-band alias onto 0x40000000. A store that "
+                    "sets a clock bit through 0x42xxxxxx lands here. Delete this window "
+                    "on Cortex-M0 or M0+."
+                ),
             )
         )
     taken = [(region.base, region.base + region.size) for region in regions]

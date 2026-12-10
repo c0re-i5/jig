@@ -17,7 +17,12 @@ from rehost.errors import (
     RehostError,
     SerialError,
 )
-from rehost.fuzz import FuzzHarness, PersistentHarness, encode_mmio_script, parse_mmio_script
+from rehost.fuzz import (
+    FuzzHarness,
+    PersistentHarness,
+    encode_mmio_script,
+    parse_mmio_script,
+)
 from rehost.machine import Machine
 from rehost.peripherals import Peripheral, available_plugins, register
 

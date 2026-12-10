@@ -37,7 +37,8 @@ set on every read.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from rehost.config import parse_u32
 from rehost.errors import ConfigError
@@ -601,7 +602,7 @@ def _build_rs485(uart: Uart, config: dict[str, Any]):
         return None
     if not isinstance(spec, dict):
         raise ConfigError(f"{uart.name} rs485 must be a mapping")
-    from rehost.devices.rs485 import Rs485Bus, Rs485Transceiver, parse_pin
+    from rehost.devices.rs485 import Rs485Transceiver, parse_pin
 
     if uart.cr1_offset is None:
         raise ConfigError(f"{uart.name} rs485 needs cr1_offset: TXE and TC are paced by baud")

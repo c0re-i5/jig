@@ -659,7 +659,7 @@ def _parse(detail: str, result: RunResult) -> _Parsed:
         return _Parsed("usage_fault", "invstate")
     if "floating-point" in detail and "EXC_RETURN" in detail:
         return _Parsed("other", "fp-frame")
-    if detail.startswith("exception return") or "EXC_RETURN" in detail or detail.startswith("invalid EXC_RETURN"):
+    if detail.startswith(("exception return", "invalid EXC_RETURN")) or "EXC_RETURN" in detail:
         return _Parsed("hardfault", "exc-return")
     match = _LOCKUP.fullmatch(detail)
     if match:

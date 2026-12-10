@@ -16,7 +16,7 @@ fork the register behavior.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from rehost.config import parse_int, parse_u32
 from rehost.devices.i2c_eeprom import I2cEeprom
@@ -90,9 +90,9 @@ class RegFile(Peripheral):
 
     config_keys = frozenset({"read_default", "svd", "names", "resets"})
     modeled_offsets: frozenset[int] = frozenset()
-    reset_values: dict[int, int] = {}
-    register_names: dict[int, str] = {}
-    register_fields: dict[int, dict[int, str]] = {}
+    reset_values: ClassVar[dict[int, int]] = {}
+    register_names: ClassVar[dict[int, str]] = {}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -200,8 +200,8 @@ class Rcc(RegFile):
 
     config_keys = RegFile.config_keys | {"hse_hz", "hsi_hz"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x70, 0x74})
-    reset_values = {0x00: 0x00000083, 0x04: 0x24003010}
-    register_names = {
+    reset_values: ClassVar[dict[int, int]] = {0x00: 0x00000083, 0x04: 0x24003010}
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "CR",
         0x04: "PLLCFGR",
         0x08: "CFGR",
@@ -219,7 +219,7 @@ class Rcc(RegFile):
         0x70: "BDCR",
         0x74: "CSR",
     }
-    register_fields = {
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
         0x00: {
             0: "HSION",
             1: "HSIRDY",
@@ -274,8 +274,10 @@ class Rcc(RegFile):
     def debug_lines(self) -> list[str]:
         clocks = self.clocks
         return [
-            f"{self.name} sysclk: {clocks['sysclk']} hclk: {clocks['hclk']} "
-            f"pclk1: {clocks['pclk1']} pclk2: {clocks['pclk2']}"
+            (
+                f"{self.name} sysclk: {clocks['sysclk']} hclk: {clocks['hclk']} "
+                f"pclk1: {clocks['pclk1']} pclk2: {clocks['pclk2']}"
+            )
         ]
 
     def _recompute(self) -> dict[str, int]:
@@ -293,8 +295,8 @@ class Pwr(RegFile):
     """PWR. ``VOSRDY`` reads set once ``VOS`` is not zero, which is SystemInit's wait."""
 
     modeled_offsets = frozenset({0x00, 0x04})
-    register_names = {0x00: "CR", 0x04: "CSR"}
-    register_fields = {0x00: {8: "DBP", 14: "VOS"}, 0x04: {14: "VOSRDY"}}
+    register_names: ClassVar[dict[int, str]] = {0x00: "CR", 0x04: "CSR"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {8: "DBP", 14: "VOS"}, 0x04: {14: "VOSRDY"}}
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x04:
@@ -310,8 +312,8 @@ class Flash(RegFile):
     """FLASH interface. ACR reads back. KEYR unlocks. SR.BSY stays clear."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10})
-    register_names = {0x00: "ACR", 0x04: "KEYR", 0x08: "OPTKEYR", 0x0C: "SR", 0x10: "CR"}
-    register_fields = {0x0C: {16: "BSY"}, 0x10: {31: "LOCK"}}
+    register_names: ClassVar[dict[int, str]] = {0x00: "ACR", 0x04: "KEYR", 0x08: "OPTKEYR", 0x0C: "SR", 0x10: "CR"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x0C: {16: "BSY"}, 0x10: {31: "LOCK"}}
     _KEY1 = 0x45670123
     _KEY2 = 0xCDEF89AB
 
@@ -357,7 +359,7 @@ class SysCfg(RegFile):
     """SYSCFG. The compensation cell's READY bit follows CMP_PD."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x20})
-    register_names = {
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "MEMRMP",
         0x04: "PMC",
         0x08: "EXTICR1",
@@ -366,7 +368,7 @@ class SysCfg(RegFile):
         0x14: "EXTICR4",
         0x20: "CMPCR",
     }
-    register_fields = {0x20: {0: "CMP_PD", 8: "READY"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x20: {0: "CMP_PD", 8: "READY"}}
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x20:
@@ -379,7 +381,7 @@ class Exti(RegFile):
     """EXTI mask, edge, and pending bits. Pending clears on a write of 1."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14})
-    register_names = {
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "IMR",
         0x04: "EMR",
         0x08: "RTSR",
@@ -404,7 +406,7 @@ class Gpio(RegFile):
 
     config_keys = RegFile.config_keys | {"pins", "serial_links", "lcd_links"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24})
-    register_names = {
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "MODER",
         0x04: "OTYPER",
         0x08: "OSPEEDR",
@@ -639,7 +641,7 @@ class Tim(RegFile):
 
     config_keys = RegFile.config_keys | {"irq", "bits", "apb2"}
     modeled_offsets = frozenset({0x00, 0x0C, 0x10, 0x24, 0x28, 0x2C})
-    register_names = {
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "CR1",
         0x04: "CR2",
         0x08: "SMCR",
@@ -651,7 +653,7 @@ class Tim(RegFile):
         0x2C: "ARR",
         0x34: "CCR1",
     }
-    register_fields = {0x00: {0: "CEN"}, 0x0C: {0: "UIE"}, 0x10: {0: "UIF"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {0: "CEN"}, 0x0C: {0: "UIE"}, 0x10: {0: "UIF"}}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -744,7 +746,7 @@ class Dma(RegFile):
     """
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
-    register_names = {0x00: "LISR", 0x04: "HISR", 0x08: "LIFCR", 0x0C: "HIFCR"}
+    register_names: ClassVar[dict[int, str]] = {0x00: "LISR", 0x04: "HISR", 0x08: "LIFCR", 0x0C: "HIFCR"}
     _TCIF = (5, 11, 21, 27)
 
     def __init__(self, **kwargs: Any) -> None:
@@ -788,8 +790,8 @@ class Iwdg(RegFile):
     """Independent watchdog. PVU and RVU read as 0 so the init loop exits."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
-    register_names = {0x00: "KR", 0x04: "PR", 0x08: "RLR", 0x0C: "SR"}
-    register_fields = {0x0C: {0: "PVU", 1: "RVU"}}
+    register_names: ClassVar[dict[int, str]] = {0x00: "KR", 0x04: "PR", 0x08: "RLR", 0x0C: "SR"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x0C: {0: "PVU", 1: "RVU"}}
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x00 or offset == 0x0C:
@@ -805,7 +807,7 @@ class Iwdg(RegFile):
 @register("stm32_wwdg")
 class Wwdg(RegFile):
     modeled_offsets = frozenset({0x00, 0x04, 0x08})
-    register_names = {0x00: "CR", 0x04: "CFR", 0x08: "SR"}
+    register_names: ClassVar[dict[int, str]] = {0x00: "CR", 0x04: "CFR", 0x08: "SR"}
 
     def transform_write(self, offset: int, old: int, new: int) -> int:
         if offset == 0x08:
@@ -818,9 +820,9 @@ class Rtc(RegFile):
     """RTC. INIT sets INITF. RSF and the write-flag bits read as ready."""
 
     modeled_offsets = frozenset({0x0C})
-    reset_values = {0x0C: 0x00000027}
-    register_names = {0x00: "TR", 0x04: "DR", 0x08: "CR", 0x0C: "ISR", 0x10: "PRER"}
-    register_fields = {0x0C: {5: "RSF", 6: "INITF", 7: "INIT"}}
+    reset_values: ClassVar[dict[int, int]] = {0x0C: 0x00000027}
+    register_names: ClassVar[dict[int, str]] = {0x00: "TR", 0x04: "DR", 0x08: "CR", 0x0C: "ISR", 0x10: "PRER"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x0C: {5: "RSF", 6: "INITF", 7: "INIT"}}
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset != 0x0C:
@@ -838,8 +840,8 @@ class Crc(RegFile):
     """CRC unit. Word writes fold the STM32 polynomial. The RESET bit reloads."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08})
-    reset_values = {0x00: 0xFFFFFFFF}
-    register_names = {0x00: "DR", 0x04: "IDR", 0x08: "CR"}
+    reset_values: ClassVar[dict[int, int]] = {0x00: 0xFFFFFFFF}
+    register_names: ClassVar[dict[int, str]] = {0x00: "DR", 0x04: "IDR", 0x08: "CR"}
     _POLY = 0x04C11DB7
 
     def transform_read(self, offset: int, stored: int) -> int:
@@ -880,9 +882,9 @@ class Otg(RegFile):
     """
 
     modeled_offsets = frozenset({0x10, 0x14})
-    reset_values = {0x10: 0x80000000}
-    register_names = {0x10: "GRSTCTL", 0x14: "GINTSTS", 0x18: "GINTMSK"}
-    register_fields = {0x10: {0: "CSRST", 31: "AHBIDL"}}
+    reset_values: ClassVar[dict[int, int]] = {0x10: 0x80000000}
+    register_names: ClassVar[dict[int, str]] = {0x10: "GRSTCTL", 0x14: "GINTSTS", 0x18: "GINTMSK"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x10: {0: "CSRST", 31: "AHBIDL"}}
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x10:
@@ -910,9 +912,9 @@ class Spi(RegFile):
 
     config_keys = RegFile.config_keys | {"miso", "spi_devices"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
-    reset_values = {0x08: 0x00000002}  # TXE
-    register_names = {0x00: "CR1", 0x04: "CR2", 0x08: "SR", 0x0C: "DR"}
-    register_fields = {0x08: {0: "RXNE", 1: "TXE", 7: "BSY"}}
+    reset_values: ClassVar[dict[int, int]] = {0x08: 0x00000002}  # TXE
+    register_names: ClassVar[dict[int, str]] = {0x00: "CR1", 0x04: "CR2", 0x08: "SR", 0x0C: "DR"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x08: {0: "RXNE", 1: "TXE", 7: "BSY"}}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1160,7 +1162,7 @@ class I2c(RegFile):
 
     config_keys = RegFile.config_keys | {"ack_addresses", "i2c_devices", "ev_irq", "er_irq"}
     modeled_offsets = frozenset({0x00, 0x04, 0x10, 0x14, 0x18})
-    register_names = {
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "CR1",
         0x04: "CR2",
         0x08: "OAR1",
@@ -1170,7 +1172,7 @@ class I2c(RegFile):
         0x1C: "CCR",
         0x20: "TRISE",
     }
-    register_fields = {0x14: {0: "SB", 1: "ADDR", 2: "BTF", 6: "RXNE", 7: "TXE", 10: "AF"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x14: {0: "SB", 1: "ADDR", 2: "BTF", 6: "RXNE", 7: "TXE", 10: "AF"}}
 
     _SB = 1 << 0
     _ADDR = 1 << 1
@@ -1254,11 +1256,10 @@ class I2c(RegFile):
         event = False
         if cr2 & self._ITEVTEN:
             event = bool(sr1 & (self._SB | self._ADDR | self._BTF))
-            if cr2 & self._ITBUFEN:
-                # TXE is reported in every SR1 read, but it only raises the event line while the master transmits
-                # (otherwise an enabled ITBUFEN would interrupt forever with the bus idle).
-                if sr1 & self._RXNE or (sr1 & self._TXE and self._tx_phase()):
-                    event = True
+            # TXE is reported in every SR1 read, but it only raises the event line while the master transmits
+            # (otherwise an enabled ITBUFEN would interrupt forever with the bus idle).
+            if cr2 & self._ITBUFEN and (sr1 & self._RXNE or (sr1 & self._TXE and self._tx_phase())):
+                event = True
         error = bool(cr2 & self._ITERREN and sr1 & self._AF)
         return event, error
 
@@ -1413,8 +1414,8 @@ class Adc(RegFile):
     """
 
     config_keys = RegFile.config_keys | {"channels", "default_sample"}
-    register_names = {0x00: "SR", 0x04: "CR1", 0x08: "CR2", 0x4C: "DR"}
-    register_fields = {0x00: {1: "EOC", 4: "STRT"}, 0x08: {0: "ADON", 30: "SWSTART"}}
+    register_names: ClassVar[dict[int, str]] = {0x00: "SR", 0x04: "CR1", 0x08: "CR2", 0x4C: "DR"}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {1: "EOC", 4: "STRT"}, 0x08: {0: "ADON", 30: "SWSTART"}}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1490,7 +1491,7 @@ class Dbgmcu(RegFile):
 
     config_keys = RegFile.config_keys | {"idcode"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
-    register_names = {0x00: "IDCODE", 0x04: "CR", 0x08: "APB1_FZ", 0x0C: "APB2_FZ"}
+    register_names: ClassVar[dict[int, str]] = {0x00: "IDCODE", 0x04: "CR", 0x08: "APB1_FZ", 0x0C: "APB2_FZ"}
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)

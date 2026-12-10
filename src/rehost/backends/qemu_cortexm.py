@@ -353,7 +353,7 @@ class _Gdb:
                 if _is_console_output(body):
                     continue
                 return body
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             raise BackendError(
                 "qemu-system-arm gdbstub timed out. "
                 "WFI and WFE are retired without stepping; another blocking "
@@ -495,7 +495,7 @@ class _Qmp:
                 if "return" in obj:
                     result = obj["return"]
                     return result if isinstance(result, dict) else {"result": result}
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             raise BackendError(f"QMP {execute} timed out") from exc
         except OSError as exc:
             raise BackendError(f"QMP connection closed during {execute}: {exc}") from exc
@@ -593,7 +593,7 @@ class QemuCortexM(CpuBackend):
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except Exception:  # noqa: BLE001  (destructor or log read may fail in any way; ignore it)
             return
 
     def map_memory(self, address: int, size: int, perms: int) -> None:
@@ -731,12 +731,12 @@ class QemuCortexM(CpuBackend):
         is dispatched through the memory hooks. This backend does not install
         the Unicorn NVIC model on ``0xE000E000``.
         """
-        return None
+        return
 
     def _launch(self) -> None:
         _LIVE.add(self)
         gdb_port, qmp_port = _free_ports(2)
-        self._log = tempfile.TemporaryFile()
+        self._log = tempfile.TemporaryFile()  # noqa: SIM115  (closed in close(); lives as long as the process)
         argv = [
             self.binary,
             "-machine",
@@ -885,10 +885,9 @@ class QemuCortexM(CpuBackend):
             if perms is None:
                 self._stop = True
                 return False
-        if not perms & PERM_EXEC:
-            if not self._ask(MemAccess("fetch_prot", address, 2, 0), self._prot_hooks):
-                self._stop = True
-                return False
+        if not perms & PERM_EXEC and not self._ask(MemAccess("fetch_prot", address, 2, 0), self._prot_hooks):
+            self._stop = True
+            return False
         if page not in self._ram_pages:
             raise BackendError(
                 f"pc {address:#x} is not in {QEMU_MACHINE} RAM; "
@@ -1091,7 +1090,7 @@ class QemuCortexM(CpuBackend):
             log.flush()
             log.seek(0)
             text = log.read().decode("utf-8", errors="replace").strip()
-        except Exception:
+        except Exception:  # noqa: BLE001  (destructor or log read may fail in any way; ignore it)
             return ""
         if len(text) > 500:
             return text[-500:]
