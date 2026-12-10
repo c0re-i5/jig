@@ -106,6 +106,25 @@ _SPI_NOR_KEYS = {
     "busy_polls",
     "busy_instructions",
 }
+_SPI_LCD_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "cs",
+    "dc",
+    "reset",
+    "sck",
+    "mosi",
+    "width",
+    "height",
+    "variant",
+    "column_offset",
+    "com0",
+    "dump_dir",
+    "dump_max",
+    "live",
+    "live_log",
+}
 _SPI_SD_KEYS = {
     "name",
     "kind",
@@ -754,6 +773,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             allowed = _SPI_NOR_KEYS
         elif kind == "spi_sd":
             allowed = _SPI_SD_KEYS
+        elif kind == "spi_lcd_st7567":
+            allowed = _SPI_LCD_KEYS
         elif kind == "uart_tmc2209":
             allowed = _UART_TMC2209_KEYS
         elif kind == "i2c_eeprom":
@@ -765,9 +786,10 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "uart_tmc2209", "i2c_eeprom"}:
+        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "spi_lcd_st7567", "uart_tmc2209", "i2c_eeprom"}:
             raise ConfigError(
-                f"devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, uart_tmc2209, or i2c_eeprom"
+                f"devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, "
+                "uart_tmc2209, or i2c_eeprom"
             )
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
@@ -776,6 +798,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device.update(_parse_spi_nor(raw, f"devices[{index}]"))
         elif kind == "spi_sd":
             device.update(_parse_spi_sd(raw, f"devices[{index}]"))
+        elif kind == "spi_lcd_st7567":
+            device.update(_parse_spi_lcd(raw, f"devices[{index}]"))
         elif kind == "uart_tmc2209":
             device.update(_parse_uart_tmc2209(raw, f"devices[{index}]"))
         elif kind == "i2c_eeprom":
@@ -893,6 +917,56 @@ def _parse_spi_nor(raw: dict[str, Any], what: str) -> dict[str, Any]:
             out[key] = parse_int(raw[key], what=f"{what}.{key}")
             if out[key] < 0:
                 raise ConfigError(f"{what}.{key} must not be negative")
+    return out
+
+
+def _parse_spi_lcd(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    """An ST7567/ST7565/UC1701-style 128x64 LCD: cs, dc (A0/RS), optional reset, optional bit-banged sck and mosi."""
+    out: dict[str, Any] = {}
+    for key in ("cs", "dc"):
+        if raw.get(key) is None:
+            raise ConfigError(f"{what}.{key} is required: a GPIO pin such as PA4")
+        out[key] = _parse_cs(raw[key], f"{what}.{key}")
+    if raw.get("reset") is not None:
+        out["reset"] = _parse_cs(raw["reset"], f"{what}.reset")
+    if (raw.get("sck") is None) != (raw.get("mosi") is None):
+        raise ConfigError(f"{what} needs sck and mosi together for a bit-banged bus")
+    if raw.get("sck") is not None:
+        out["sck"] = _parse_cs(raw["sck"], f"{what}.sck")
+        out["mosi"] = _parse_cs(raw["mosi"], f"{what}.mosi")
+    width = parse_int(raw.get("width", 128), what=f"{what}.width")
+    height = parse_int(raw.get("height", 64), what=f"{what}.height")
+    if not 8 <= width <= 132:
+        raise ConfigError(f"{what}.width must be 8 to 132")
+    if height % 8 or not 8 <= height <= 64:
+        raise ConfigError(f"{what}.height must be a multiple of 8, at most 64")
+    out["width"], out["height"] = width, height
+    variant = raw.get("variant", "st7567")
+    if variant not in ("st7567", "st7565", "uc1701"):
+        raise ConfigError(f"{what}.variant must be st7567, st7565, or uc1701")
+    out["variant"] = variant
+    offset = parse_int(raw.get("column_offset", 0), what=f"{what}.column_offset")
+    if not 0 <= offset <= 132 - width:
+        raise ConfigError(f"{what}.column_offset must be 0 to {132 - width}")
+    out["column_offset"] = offset
+    com0 = raw.get("com0", "top")
+    if com0 not in ("top", "bottom"):
+        raise ConfigError(f"{what}.com0 must be top or bottom")
+    out["com0"] = com0
+    if raw.get("dump_dir") is not None:
+        if not isinstance(raw["dump_dir"], str) or not raw["dump_dir"]:
+            raise ConfigError(f"{what}.dump_dir must be a non-empty string")
+        out["dump_dir"] = raw["dump_dir"]
+    out["dump_max"] = parse_int(raw.get("dump_max", 20), what=f"{what}.dump_max")
+    if out["dump_max"] < 0:
+        raise ConfigError(f"{what}.dump_max must not be negative")
+    for key in ("live", "live_log"):
+        if raw.get(key) is not None:
+            if not isinstance(raw[key], str) or not raw[key]:
+                raise ConfigError(f"{what}.{key} must be a non-empty file path")
+            out[key] = raw[key]
+    if "live_log" in out and "live" in out:
+        raise ConfigError(f"{what} takes live or live_log, not both")
     return out
 
 

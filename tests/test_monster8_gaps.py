@@ -625,11 +625,6 @@ def test_gap19_sd_card_in_spi_mode_initializes_and_reads_block_zero(tmp_path: Pa
 
 
 @requires_arm_gcc
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MISSING + (AttributeError, KeyError),
-    reason="GAP: no SPI LCD panel model (fix order 5). Display writes go nowhere and nothing can be shown.",
-)
 def test_gap17_spi_lcd_keeps_the_pixels_firmware_draws(tmp_path: Path):
     machine, _words = _run_gap_fw(
         tmp_path,

@@ -23,6 +23,7 @@ from rehost.devices.i2c_eeprom import I2cEeprom
 from rehost.devices.sd_spi import SdSpi
 from rehost.devices.softserial import SoftSerialLink
 from rehost.devices.spi_nor import SpiNor
+from rehost.devices.st7567 import St7567
 from rehost.devices.tmc2209 import Tmc2209
 from rehost.errors import ConfigError
 from rehost.memory import access_mask
@@ -401,7 +402,7 @@ class Exti(RegFile):
 class Gpio(RegFile):
     """F4 GPIO. IDR follows ODR for outputs and the board level or pull for inputs."""
 
-    config_keys = RegFile.config_keys | {"pins", "serial_links"}
+    config_keys = RegFile.config_keys | {"pins", "serial_links", "lcd_links"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24})
     register_names = {
         0x00: "MODER",
@@ -428,6 +429,12 @@ class Gpio(RegFile):
             raise ConfigError(f"{self.name} serial_links must be a list")
         for spec in raw_links:
             self.links.append(_GpioSerial(self, spec))
+        self.lcds: list[_GpioLcd] = []
+        raw_lcds = self.config.get("lcd_links") or []
+        if not isinstance(raw_lcds, list):
+            raise ConfigError(f"{self.name} lcd_links must be a list")
+        for spec in raw_lcds:
+            self.lcds.append(_GpioLcd(self, spec))
         if not self.links:
             # Nothing to clock, so the machine skips this plugin in its per-block loop.
             self.on_instructions = None  # type: ignore[assignment]
@@ -478,6 +485,12 @@ class Gpio(RegFile):
         """Wire each software-serial link to its pins and the clock. Called by the machine."""
         for link in self.links:
             link.bind(by_name)
+        for lcd in self.lcds:
+            lcd.bind(by_name)
+
+    def output_level(self, pin: int) -> int:
+        """The level this port drives on ``pin`` (1 when the pin is not an output, like a pulled-up line)."""
+        return self._driven_level(pin, self.cells.get(0x00, 0), self.cells.get(0x14, 0))
 
     def on_instructions(self, steps: int, cycles: int) -> None:
         self.cycles += max(cycles, 0)
@@ -545,6 +558,8 @@ class Gpio(RegFile):
         if self.links:
             state["cycles"] = self.cycles
             state["serial_links"] = [link.snapshot_state() for link in self.links]
+        if self.lcds:
+            state["lcd_links"] = [lcd.snapshot_state() for lcd in self.lcds]
         return state
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -559,6 +574,10 @@ class Gpio(RegFile):
         if isinstance(saved, list):
             for link, link_state in zip(self.links, saved):
                 link.restore_state(link_state)
+        saved_lcds = state.get("lcd_links")
+        if isinstance(saved_lcds, list):
+            for lcd, lcd_state in zip(self.lcds, saved_lcds):
+                lcd.restore_state(lcd_state)
 
 
 class _GpioSerial:
@@ -898,30 +917,36 @@ class Spi(RegFile):
         self._rx_byte = self.miso
         self._rx_pending = False
         self._transfer = None
-        self.devices: list[SpiNor | SdSpi] = []
+        self.devices: list[SpiNor | SdSpi | St7567] = []
         self._device_cs: list[tuple[str, int]] = []
+        self._device_specs: list[dict[str, Any]] = []
         raw_devices = self.config.get("spi_devices") or []
         if not isinstance(raw_devices, list):
             raise ConfigError(f"{self.name} spi_devices must be a list")
         for spec in raw_devices:
             if isinstance(spec, dict) and spec.get("kind") == "spi_sd":
                 self.devices.append(_build_spi_sd(self.name, spec))
+            elif isinstance(spec, dict) and spec.get("kind") == "spi_lcd_st7567":
+                self.devices.append(_build_spi_lcd(spec))
             else:
                 self.devices.append(_build_spi_nor(self.name, spec))
             self._device_cs.append((str(spec["cs"]["port"]).lower(), int(spec["cs"]["pin"])))
+            self._device_specs.append(spec)
         if not self.devices:
             # No device to tick, so the machine skips this plugin in its per-block clock loop.
             self.on_instructions = None  # type: ignore[assignment]
 
     def bind_peripherals(self, by_name: dict[str, Any]) -> None:
         """Wire each device's chip select to its GPIO port. Called by the machine."""
-        for device, (port, pin) in zip(self.devices, self._device_cs):
+        for device, (port, pin), spec in zip(self.devices, self._device_cs, self._device_specs):
             gpio = by_name.get(f"gpio{port}")
             if gpio is None or not hasattr(gpio, "watch"):
                 raise ConfigError(
                     f"{self.name} device {device.name!r}: no GPIO port {port.upper()} to carry chip select"
                 )
             device.select(gpio.watch(pin, device.select))
+            if isinstance(device, St7567):
+                _bind_lcd_pins(self.name, device, spec, by_name)
 
     def on_instructions(self, steps: int, cycles: int) -> None:
         for device in self.devices:
@@ -1005,6 +1030,86 @@ def _build_spi_nor(bus: str, spec: Any) -> SpiNor:
         busy_polls=int(spec.get("busy_polls", 1)),
         busy_instructions=int(spec.get("busy_instructions", 2000)),
     )
+
+
+def _build_spi_lcd(spec: dict[str, Any]) -> St7567:
+    try:
+        return St7567(
+            name=str(spec.get("name", "lcd")),
+            width=int(spec.get("width", 128)),
+            height=int(spec.get("height", 64)),
+            variant=str(spec.get("variant", "st7567")),
+            column_offset=int(spec.get("column_offset", 0)),
+            com0=str(spec.get("com0", "top")),
+            dump_dir=spec.get("dump_dir"),
+            dump_max=int(spec.get("dump_max", 20)),
+            live_path=spec.get("live_log") or spec.get("live"),
+            live_log=spec.get("live_log") is not None,
+        )
+    except ValueError as exc:
+        raise ConfigError(f"spi_lcd_st7567 {spec.get('name', 'lcd')!r}: {exc}") from exc
+
+
+def _bind_lcd_pins(owner: str, device: St7567, spec: dict[str, Any], by_name: dict[str, Any]) -> None:
+    """Watch the LCD's A0/RS (DC) pin and its optional reset pin."""
+    for key, callback in (("dc", device.set_a0), ("reset", device.set_reset)):
+        if key not in spec:
+            continue
+        port, pin = str(spec[key]["port"]).lower(), int(spec[key]["pin"])
+        gpio = by_name.get(f"gpio{port}")
+        if gpio is None or not hasattr(gpio, "watch"):
+            raise ConfigError(f"{owner} device {device.name!r}: no GPIO port {port.upper()} for {key}")
+        callback(gpio.watch(pin, callback))
+
+
+class _GpioLcd:
+    """An LCD on bit-banged SPI: bytes are shifted in on the rising edge of SCK, MSB first, while CS is low."""
+
+    def __init__(self, gpio: Any, spec: Any) -> None:
+        if not isinstance(spec, dict):
+            raise ConfigError(f"{gpio.name} lcd_links entries must be mappings")
+        self.gpio = gpio
+        self.spec = spec
+        self.device = _build_spi_lcd(spec)
+        self.bits = 0
+        self.shift = 0
+        self._mosi: tuple[Any, int] | None = None
+
+    def bind(self, by_name: dict[str, Any]) -> None:
+        spec = self.spec
+        mosi = by_name.get(f"gpio{spec['mosi']['port']}")
+        if mosi is None or not hasattr(mosi, "output_level"):
+            raise ConfigError(f"{self.gpio.name} device {self.device.name!r}: no GPIO port for mosi")
+        self._mosi = (mosi, int(spec["mosi"]["pin"]))
+        cs = by_name.get(f"gpio{spec['cs']['port']}")
+        if cs is None or not hasattr(cs, "watch"):
+            raise ConfigError(f"{self.gpio.name} device {self.device.name!r}: no GPIO port for cs")
+        self.device.select(cs.watch(int(spec["cs"]["pin"]), self._cs))
+        _bind_lcd_pins(self.gpio.name, self.device, spec, by_name)
+        self.gpio.watch(int(spec["sck"]["pin"]), self._sck)
+
+    def _cs(self, level: int) -> None:
+        self.bits = 0
+        self.shift = 0
+        self.device.select(level)
+
+    def _sck(self, level: int) -> None:
+        if not level or not self.device.selected or self._mosi is None:
+            return
+        gpio, pin = self._mosi
+        self.shift = ((self.shift << 1) | gpio.output_level(pin)) & 0xFF
+        self.bits += 1
+        if self.bits == 8:
+            self.bits = 0
+            self.device.transfer(self.shift)
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {"device": self.device.snapshot_state(), "bits": self.bits, "shift": self.shift}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.device.restore_state(state["device"])
+        self.bits = int(state.get("bits", 0))
+        self.shift = int(state.get("shift", 0))
 
 
 def _build_spi_sd(bus: str, spec: dict[str, Any]) -> SdSpi:

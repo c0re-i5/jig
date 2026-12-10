@@ -247,14 +247,32 @@ class Stm32F4:
                 addresses = list(config.get("ack_addresses") or [])
                 addresses.append(device["address"])
                 config["ack_addresses"] = addresses
-            elif kind in ("spi_nor", "spi_sd"):
+            elif kind == "spi_lcd_st7567" and "sck" in device:
+                if region.get("peripheral") != "stm32_gpio":
+                    raise ConfigError(
+                        f"device {device['name']!r}: a bit-banged LCD goes on the GPIO port of its sck pin, not {target!r}"
+                    )
+                if f"gpio{device['sck']['port']}" != target:
+                    raise ConfigError(
+                        f"device {device['name']!r}: sck pin is on GPIO port {device['sck']['port'].upper()}, "
+                        f"so peripheral must be gpio{device['sck']['port']}, not {target!r}"
+                    )
+                for key in ("cs", "dc", "reset", "sck", "mosi"):
+                    if key in device and _find(regions, f"gpio{device[key]['port']}") is None:
+                        raise ConfigError(
+                            f"device {device['name']!r}: this chip has no GPIO port {device[key]['port'].upper()}"
+                        )
+                spec = {key: value for key, value in device.items() if key != "on"}
+                config.setdefault("lcd_links", []).append(spec)
+            elif kind in ("spi_nor", "spi_sd", "spi_lcd_st7567"):
                 if not region.get("peripheral", "").endswith("spi"):
                     raise ConfigError(f"device {device['name']!r}: {target!r} is not a SPI peripheral")
-                port = device["cs"]["port"]
-                if _find(regions, f"gpio{port}") is None:
-                    raise ConfigError(
-                        f"device {device['name']!r}: this chip has no GPIO port {port.upper()} for chip select"
-                    )
+                for key in ("cs", "dc", "reset"):
+                    if key in device and _find(regions, f"gpio{device[key]['port']}") is None:
+                        raise ConfigError(
+                            f"device {device['name']!r}: this chip has no GPIO port {device[key]['port'].upper()} "
+                            f"for {key}"
+                        )
                 spec = {key: value for key, value in device.items() if key != "on"}
                 config.setdefault("spi_devices", []).append(spec)
             elif kind == "i2c_eeprom":
