@@ -32,7 +32,8 @@ Most generic gaps have since closed in the chip profile (see [adding-a-board.md]
 | 16. ADC | `SWSTART` raises `EOC`. `DR` returns the board's sample. | passes | `test_gap16_adc_swstart_raises_eoc_and_dr_returns_the_board_sample` |
 | 17. SPI NOR (W25Qxx) | JEDEC ID `0x9F`, status `0x05`, `READ 0x03`. | passes (model: `rehost.devices.spi_nor`, `tests/test_spi_nor.py`) | `test_gap17_w25qxx_answers_jedec_id_status_and_read` |
 | 17. SPI LCD panel (MINI12864, ST7567 class) | Keeps the pixels the firmware draws. | **xfail** | `test_gap17_spi_lcd_keeps_the_pixels_firmware_draws` |
-| 17. TMC2209 over UART | Replies to a register read datagram with a valid CRC, keeps a write. | **xfail** | `test_gap17_tmc2209_replies_to_a_uart_register_read_and_keeps_a_write` |
+| 17. TMC2209 over UART (USART) | Replies to a register read datagram with a valid CRC, keeps a write, counts it in IFCNT. | passes (model: `rehost.devices.tmc2209`, `tests/test_tmc2209.py`) | `test_gap17_tmc2209_replies_to_a_uart_register_read_and_keeps_a_write` |
+| 17. TMC2209 over a bit-banged GPIO pin | The same datagrams on one pin the firmware drives and releases, timed by virtual time (Arduino SoftwareSerial). | passes (`rehost.devices.softserial`) | `test_gap17_tmc2209_on_a_bit_banged_gpio_pin_like_arduino_softwareserial` |
 | 18. I2C EEPROM | Keeps the bytes written to it and returns them on a random read. | **xfail** | `test_gap18_i2c_eeprom_keeps_bytes_it_was_given` |
 | 19. SD card | In SPI mode: CMD0, CMD8, ACMD41, CMD17 of block 0. | **xfail** | `test_gap19_sd_card_in_spi_mode_initializes_and_reads_block_zero` |
 | 19. SDIO | A board gap. The window exists as a sticky register file and no card is behind it. | passes (pins today) | `test_gap19_sdio_window_exists_but_has_no_card_behind_it` |
@@ -50,7 +51,7 @@ The **board** items (pin names, thermistor values, which chip sits behind SPI1, 
 Each fix is a generic device model that a board file attaches with `devices:`, so a board's own config keeps shrinking to pins and parts.
 
 1. **W25Qxx SPI NOR. Done.** It appears on many boards, and without it a UI that loads fonts from external flash reads `0xFF` and stops (the "font not initialized" error). It is a `spi_nor` entry in `devices:` with a chip-select GPIO pin, see [adding-a-board.md](adding-a-board.md#spi-nor-flash). Still open on it: DMA to and from the SPI data register is not modeled, so a firmware that loads fonts by DMA gets the wrong bytes.
-2. **TMC2209 over UART.** Stepper drivers answer a register read, so the axes stop reading as absent.
+2. **TMC2209 over UART. Done.** Stepper drivers answer a register read, so the axes stop reading as absent. A `uart_tmc2209` entry in `devices:` attaches one driver to a USART or to a bit-banged GPIO pin, see [adding-a-board.md](adding-a-board.md#tmc2209-stepper-drivers-uart). Marlin on boards such as the MKS Monster8 reaches each driver through Arduino SoftwareSerial with TX and RX on one pin (`X_SERIAL_TX_PIN` equal to `X_SERIAL_RX_PIN` in the board's pins file), so the GPIO attachment is the one those boards need. Still open on it: stepping (TSTEP, MSCNT, StallGuard) is not modeled, and a firmware that waits for an EXTI edge to start receiving needs the board to supply that edge.
 3. **I2C EEPROM.** Small. Needs the I2C data phase (`TXE`, `BTF`, `RXNE`) that the handshake model does not have yet.
 4. **SD card over SPI.** Builds on the chip-select wiring from step 1 (`Spi.bind_peripherals` and `Gpio.watch`). A native SDIO card is a separate board-level task.
 5. **SPI LCD panel (MINI12864).** Largest. Ties into a virtual display that shows what the firmware drew.

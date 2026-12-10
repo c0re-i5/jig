@@ -957,6 +957,8 @@ class Machine:
                 # Two phases reach TC. A long block does not need more.
                 for _ in range(steps if steps < 4 else 4):
                     plugin.consume_tx()
+                if plugin.serial_devices:
+                    plugin.tick_serial(steps)
             else:
                 hook = getattr(plugin, "on_instructions", None)
                 if hook is None:

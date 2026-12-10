@@ -91,6 +91,18 @@ _SPI_NOR_KEYS = {
     "busy_polls",
     "busy_instructions",
 }
+_UART_TMC2209_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "address",
+    "single_wire",
+    "reply_delay",
+    "tx",
+    "rx",
+    "baud",
+    "cpu_hz",
+}
 _CPUS = frozenset(
     {"cortex-m0", "cortex-m3", "cortex-m4", "cortex-m4f", "cortex-m7", "cortex-m33"}
 )
@@ -706,18 +718,26 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
     for index, item in enumerate(value):
         raw = _mapping(item, f"devices[{index}]")
         kind = raw.get("kind")
-        _check_keys(raw, _SPI_NOR_KEYS if kind == "spi_nor" else _DEVICE_KEYS, f"devices[{index}]")
+        if kind == "spi_nor":
+            allowed = _SPI_NOR_KEYS
+        elif kind == "uart_tmc2209":
+            allowed = _UART_TMC2209_KEYS
+        else:
+            allowed = _DEVICE_KEYS
+        _check_keys(raw, allowed, f"devices[{index}]")
         name = raw.get("name")
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor"}:
-            raise ConfigError(f"devices[{index}].kind must be spi, i2c, adc, or spi_nor")
+        if kind not in {"spi", "i2c", "adc", "spi_nor", "uart_tmc2209"}:
+            raise ConfigError(f"devices[{index}].kind must be spi, i2c, adc, spi_nor, or uart_tmc2209")
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
         device: dict[str, Any] = {"name": name, "kind": kind, "on": target}
         if kind == "spi_nor":
             device.update(_parse_spi_nor(raw, f"devices[{index}]"))
+        elif kind == "uart_tmc2209":
+            device.update(_parse_uart_tmc2209(raw, f"devices[{index}]"))
         elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
@@ -748,6 +768,39 @@ def _parse_cs(value: Any, what: str) -> dict[str, Any]:
     if not 0 <= pin <= 15:
         raise ConfigError(f"{what} pin must be 0..15")
     return {"port": port.lower(), "pin": pin}
+
+
+def _parse_uart_tmc2209(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    """A TMC2209 on a USART (no ``tx``), or on a bit-banged GPIO pin pair (``tx`` and ``baud``)."""
+    address = raw.get("address", 0)
+    if isinstance(address, bool) or not isinstance(address, int) or not 0 <= address <= 3:
+        raise ConfigError(f"{what}.address must be 0 to 3 (the node address set by MS1 and MS2)")
+    out: dict[str, Any] = {"address": address}
+    wire = raw.get("single_wire", False)
+    if not isinstance(wire, bool):
+        raise ConfigError(f"{what}.single_wire must be true or false")
+    out["single_wire"] = wire
+    delay = parse_int(raw.get("reply_delay", 64), what=f"{what}.reply_delay")
+    if delay < 0:
+        raise ConfigError(f"{what}.reply_delay must not be negative (instructions)")
+    out["reply_delay"] = delay
+    if raw.get("tx") is None:
+        for key in ("rx", "baud", "cpu_hz"):
+            if raw.get(key) is not None:
+                raise ConfigError(f"{what}.{key} only applies to a GPIO attachment, which needs tx")
+        return out
+    out["tx"] = _parse_cs(raw["tx"], f"{what}.tx")
+    out["rx"] = _parse_cs(raw["rx"], f"{what}.rx") if raw.get("rx") is not None else dict(out["tx"])
+    if raw.get("baud") is None:
+        raise ConfigError(f"{what}.baud is required with tx")
+    out["baud"] = parse_int(raw["baud"], what=f"{what}.baud")
+    if out["baud"] < 1:
+        raise ConfigError(f"{what}.baud must be positive")
+    if raw.get("cpu_hz") is not None:
+        out["cpu_hz"] = parse_int(raw["cpu_hz"], what=f"{what}.cpu_hz")
+        if out["cpu_hz"] < 1:
+            raise ConfigError(f"{what}.cpu_hz must be positive")
+    return out
 
 
 def _parse_spi_nor(raw: dict[str, Any], what: str) -> dict[str, Any]:

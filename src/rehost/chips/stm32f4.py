@@ -257,6 +257,28 @@ class Stm32F4:
                     )
                 spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
                 config.setdefault("spi_devices", []).append(spec)
+            elif kind == "uart_tmc2209":
+                spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
+                if "tx" in device:
+                    if region.get("peripheral") != "stm32_gpio":
+                        raise ConfigError(
+                            f"device {device['name']!r}: a GPIO attachment goes on a GPIO port such as gpioe, not {target!r}"
+                        )
+                    if f"gpio{device['tx']['port']}" != target:
+                        raise ConfigError(
+                            f"device {device['name']!r}: tx pin is on GPIO port {device['tx']['port'].upper()}, "
+                            f"so peripheral must be gpio{device['tx']['port']}, not {target!r}"
+                        )
+                    for pin in (device["tx"], device["rx"]):
+                        if _find(regions, f"gpio{pin['port']}") is None:
+                            raise ConfigError(
+                                f"device {device['name']!r}: this chip has no GPIO port {pin['port'].upper()}"
+                            )
+                    config.setdefault("serial_links", []).append(spec)
+                else:
+                    if region.get("peripheral") != "uart":
+                        raise ConfigError(f"device {device['name']!r}: {target!r} is not a USART")
+                    config.setdefault("serial_devices", []).append(spec)
             elif kind == "adc":
                 channels = dict(config.get("channels") or {})
                 channels[device["channel"]] = device["value"]

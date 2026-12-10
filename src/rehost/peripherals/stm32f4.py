@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from rehost.config import parse_int, parse_u32
+from rehost.devices.softserial import SoftSerialLink
 from rehost.devices.spi_nor import SpiNor
+from rehost.devices.tmc2209 import Tmc2209
 from rehost.errors import ConfigError
 from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
@@ -397,7 +399,7 @@ class Exti(RegFile):
 class Gpio(RegFile):
     """F4 GPIO. IDR follows ODR for outputs and the board level or pull for inputs."""
 
-    config_keys = RegFile.config_keys | {"pins"}
+    config_keys = RegFile.config_keys | {"pins", "serial_links"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x24})
     register_names = {
         0x00: "MODER",
@@ -417,6 +419,16 @@ class Gpio(RegFile):
         self.levels: dict[int, int] = {}
         self._watch: dict[int, list[Any]] = {}
         self._watch_last: dict[int, int] = {}
+        self.cycles = 0  # virtual cycles, counted only while a serial link needs a clock
+        self.links: list[_GpioSerial] = []
+        raw_links = self.config.get("serial_links") or []
+        if not isinstance(raw_links, list):
+            raise ConfigError(f"{self.name} serial_links must be a list")
+        for spec in raw_links:
+            self.links.append(_GpioSerial(self, spec))
+        if not self.links:
+            # Nothing to clock, so the machine skips this plugin in its per-block loop.
+            self.on_instructions = None  # type: ignore[assignment]
         pins = self.config.get("pins") or []
         if not isinstance(pins, list):
             raise ConfigError(f"{self.name} pins must be a list")
@@ -459,6 +471,22 @@ class Gpio(RegFile):
         if offset == 0x00:
             self._notify(moder=new)
         return new
+
+    def bind_peripherals(self, by_name: dict[str, Any]) -> None:
+        """Wire each software-serial link to its pins and the clock. Called by the machine."""
+        for link in self.links:
+            link.bind(by_name)
+
+    def on_instructions(self, steps: int, cycles: int) -> None:
+        self.cycles += max(cycles, 0)
+        for link in self.links:
+            link.link.tick(self.cycles)
+
+    def set_input_level(self, pin: int, level: int) -> None:
+        """Set the level an outside device drives onto an input pin (what IDR reads)."""
+        if not 0 <= pin <= 15:
+            raise ConfigError(f"{self.name} pin {pin} is outside 0..15")
+        self.levels[pin] = 1 if level else 0
 
     def watch(self, pin: int, callback: Any) -> int:
         """Call ``callback(level)`` when an output pin changes level.
@@ -512,6 +540,9 @@ class Gpio(RegFile):
     def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
         state["levels"] = {str(pin): level for pin, level in self.levels.items()}
+        if self.links:
+            state["cycles"] = self.cycles
+            state["serial_links"] = [link.snapshot_state() for link in self.links]
         return state
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -521,6 +552,59 @@ class Gpio(RegFile):
             self.levels[int(key)] = 1 if int(level) else 0
         for pin in self._watch:
             self._watch_last[pin] = self._driven_level(pin, self.cells.get(0x00, 0), self.cells.get(0x14, 0))
+        self.cycles = int(state.get("cycles", 0))
+        saved = state.get("serial_links")
+        if isinstance(saved, list):
+            for link, link_state in zip(self.links, saved):
+                link.restore_state(link_state)
+
+
+class _GpioSerial:
+    """A TMC2209 on two GPIO pins, bit-banged by firmware software serial."""
+
+    def __init__(self, gpio: Gpio, spec: Any) -> None:
+        if not isinstance(spec, dict):
+            raise ConfigError(f"{gpio.name} serial_links entries must be mappings")
+        self.gpio = gpio
+        self.spec = spec
+        self.tx = (str(spec["tx"]["port"]).lower(), int(spec["tx"]["pin"]))
+        self.rx = (str(spec["rx"]["port"]).lower(), int(spec["rx"]["pin"]))
+        self.baud = int(spec["baud"])
+        self.device = Tmc2209(name=str(spec.get("name", "tmc2209")), address=int(spec.get("address", 0)))
+        self._rx_gpio: Gpio | None = None
+        self._rcc: Any = None
+        self.link = SoftSerialLink(
+            self.device,
+            bit_cycles=self._bit_cycles,
+            drive=self._drive,
+            name=str(spec.get("name", "tmc2209")),
+        )
+
+    def _bit_cycles(self) -> float:
+        hz = self.spec.get("cpu_hz")
+        if hz is None and self._rcc is not None:
+            hz = self._rcc.cpu_hz()
+        return (hz or 16_000_000) / self.baud
+
+    def _drive(self, level: int) -> None:
+        if self._rx_gpio is not None:
+            self._rx_gpio.set_input_level(self.rx[1], level)
+
+    def bind(self, by_name: dict[str, Any]) -> None:
+        rx = by_name.get(f"gpio{self.rx[0]}")
+        if rx is None or not hasattr(rx, "set_input_level"):
+            raise ConfigError(f"{self.gpio.name} device {self.device.name!r}: no GPIO port {self.rx[0].upper()} for rx")
+        self._rx_gpio = rx
+        self._rcc = by_name.get("rcc")
+        self._drive(self.link.level)
+        self.gpio.watch(self.tx[1], lambda level: self.link.edge(level, self.gpio.cycles))
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {"device": self.device.snapshot_state(), "link": self.link.snapshot_state()}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.device.restore_state(state["device"])
+        self.link.restore_state(state["link"])
 
 
 @register("stm32_tim")
