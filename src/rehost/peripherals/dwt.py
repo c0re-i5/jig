@@ -69,9 +69,9 @@ class Dwt(Peripheral):
     def on_instructions(self, steps: int, cycles: int) -> None:
         """Add ``cycles`` to ``CYCCNT`` when the enable bit is set."""
         if steps <= 0 or not (self.ctrl & CYCCNTENA):
-            return None
+            return
         self.cyccnt = (self.cyccnt + (cycles & 0xFFFFFFFF)) & 0xFFFFFFFF
-        return None
+        return
 
     def snapshot_state(self) -> dict[str, Any]:
         return {

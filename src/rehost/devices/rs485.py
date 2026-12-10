@@ -314,9 +314,8 @@ class Rs485Transceiver:
 
     def bind_uart(self, uart: Any) -> None:
         self._uart = uart
-        if self.baud_cfg == "auto" or self.bits_cfg == "auto":
-            if uart.cr1_offset is None:
-                raise ConfigError(f"{self.name}: baud/bits auto need a USART with cr1_offset, or set baud and bits")
+        if (self.baud_cfg == "auto" or self.bits_cfg == "auto") and uart.cr1_offset is None:
+            raise ConfigError(f"{self.name}: baud/bits auto need a USART with cr1_offset, or set baud and bits")
 
     def bind_clock(self, cpu_hz: Callable[[], int]) -> None:
         self._cpu_hz_fn = cpu_hz
@@ -352,11 +351,16 @@ class Rs485Transceiver:
     def _on_de(self, level: int) -> None:
         was = self.de_asserted
         self._de_level = level
-        if was and not self.de_asserted:
+        if (
+            was
+            and not self.de_asserted
+            and self._shifting is not None
+            and self.now < self._shift_end
+            and self._shifting.valid
+        ):
             # Driver off mid-character: the byte on the wire is cut short and lost.
-            if self._shifting is not None and self.now < self._shift_end and self._shifting.valid:
-                self._shifting.valid = False
-                self.stats.tx_truncated += 1
+            self._shifting.valid = False
+            self.stats.tx_truncated += 1
 
     def _on_re(self, level: int) -> None:
         self._re_level = level

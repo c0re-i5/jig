@@ -300,7 +300,7 @@ class _Monitor:
                 return text
             try:
                 chunk = self._sock.recv(65536)
-            except socket.timeout:
+            except TimeoutError:
                 break
             if not chunk:
                 raise BackendError("renode monitor closed the connection")
@@ -387,7 +387,7 @@ class RenodeCortexM(CpuBackend):
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except Exception:  # noqa: BLE001  (destructor or log read may fail in any way; ignore it)
             return
 
     def map_memory(self, address: int, size: int, perms: int) -> None:
@@ -527,12 +527,12 @@ class RenodeCortexM(CpuBackend):
         dispatched through the memory hooks. This backend does not install
         the Unicorn NVIC model on ``0xE000E000``.
         """
-        return None
+        return
 
     def _launch(self) -> None:
         _LIVE.add(self)
         port = _free_port()
-        self._log = tempfile.TemporaryFile()
+        self._log = tempfile.TemporaryFile()  # noqa: SIM115  (closed in close(); lives as long as the process)
         argv = [
             self.binary,
             "--disable-gui",
@@ -685,10 +685,9 @@ class RenodeCortexM(CpuBackend):
             if perms is None:
                 self._stop = True
                 return False
-        if not perms & PERM_EXEC:
-            if not self._ask(MemAccess("fetch_prot", address, 2, 0), self._prot_hooks):
-                self._stop = True
-                return False
+        if not perms & PERM_EXEC and not self._ask(MemAccess("fetch_prot", address, 2, 0), self._prot_hooks):
+            self._stop = True
+            return False
         if page not in self._ram_pages:
             raise BackendError(
                 f"pc {address:#x} is not in {RENODE_PLATFORM} RAM and Renode "
@@ -1018,7 +1017,7 @@ class RenodeCortexM(CpuBackend):
             log.flush()
             log.seek(0)
             text = log.read().decode("utf-8", errors="replace").strip()
-        except Exception:
+        except Exception:  # noqa: BLE001  (destructor or log read may fail in any way; ignore it)
             return ""
         if len(text) > 500:
             return text[-500:]

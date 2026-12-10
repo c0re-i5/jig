@@ -69,7 +69,7 @@ def test_elf_and_hex_match_a_raw_run(tmp_path, capsys):
     config.write_text(_YAML, encoding="utf-8")
     for name in ("image.elf", "image.hex", "image.ihex", "firmware.bin"):
         path = tmp_path / name
-        path.write_bytes(elf if name.endswith(".elf") or name.endswith(".bin") else hex_image)
+        path.write_bytes(elf if name.endswith((".elf", ".bin")) else hex_image)
         code = main(["run", "-v", "--config", str(config), "--firmware", str(path)])
         out = capsys.readouterr().out
         assert code == 0

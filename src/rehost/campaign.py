@@ -31,7 +31,12 @@ from pathlib import Path
 from rehost.cmplog import CmpLog, input_to_state
 from rehost.coverage import MAP_SIZE, CoverageMap
 from rehost.errors import FuzzInputError
-from rehost.fuzz import PersistentHarness, ensure_fuzz_backend, is_fuzz_crash, is_fuzz_hang
+from rehost.fuzz import (
+    PersistentHarness,
+    ensure_fuzz_backend,
+    is_fuzz_crash,
+    is_fuzz_hang,
+)
 from rehost.triage import ReplayTarget, TriageStore, note_crash
 
 # Byte-walk inputs longer than this only in havoc. The planted fixture's

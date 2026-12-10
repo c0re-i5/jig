@@ -18,8 +18,8 @@ replay it. The log line names the register when the peripheral knows it:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from rehost.thumb import thumb_length
 
@@ -49,7 +49,7 @@ class PollTracker:
 
     def __init__(self, *, enabled: bool = True, threshold: int = 8) -> None:
         self.enabled = enabled
-        self.threshold = threshold if threshold >= 2 else 2
+        self.threshold = max(threshold, 2)
         self.sticky: dict[int, int] = {}
         self._runs: dict[tuple[int, int], _Run] = {}
         self.events: list[str] = []
@@ -141,14 +141,14 @@ def decode_poll(pc: int, read_half: ReadHalf, read_reg: ReadReg) -> _Condition |
     """
     try:
         first = read_half(pc) & 0xFFFF
-    except Exception:
+    except Exception:  # noqa: BLE001  (the caller's read or close may fail in any way; the caller treats it as no answer)
         return None
     length = thumb_length(first)
     second = 0
     if length == 4:
         try:
             second = read_half(pc + 2) & 0xFFFF
-        except Exception:
+        except Exception:  # noqa: BLE001  (the caller's read or close may fail in any way; the caller treats it as no answer)
             return None
     rt = _load_destination(first, second if length == 4 else None)
     if rt is None:
@@ -161,14 +161,14 @@ def decode_poll(pc: int, read_half: ReadHalf, read_reg: ReadReg) -> _Condition |
     for _ in range(6):
         try:
             half = read_half(cursor) & 0xFFFF
-        except Exception:
+        except Exception:  # noqa: BLE001  (the caller's read or close may fail in any way; the caller treats it as no answer)
             return None
         step = thumb_length(half)
         other = 0
         if step == 4:
             try:
                 other = read_half(cursor + 2) & 0xFFFF
-            except Exception:
+            except Exception:  # noqa: BLE001  (the caller's read or close may fail in any way; the caller treats it as no answer)
                 return None
         if step == 2 and (half & 0xF000) == 0xD000 and (half & 0x0E00) != 0x0E00:
             target = cursor + 4 + _sign8(half & 0xFF) * 2

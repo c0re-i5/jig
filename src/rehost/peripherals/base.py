@@ -167,11 +167,11 @@ class Peripheral:
         """Store a value the poll loop decided this register should read as."""
         word = offset & ~3
         if word not in self._svd_cells or size not in (1, 2, 4):
-            return None
+            return
         if offset < 0 or offset + size > word + 4:
-            return None
+            return
         self._svd_cells[word] = insert_field(self._svd_cells[word], offset, size, word, value) & 0xFFFFFFFF
-        return None
+        return
 
     def read(self, offset: int, size: int) -> int:
         return self.unhandled_read(offset, size)

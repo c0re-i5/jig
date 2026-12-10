@@ -39,7 +39,6 @@ from unicorn.arm_const import (
     UC_ARM_REG_PRIMASK,
     UC_ARM_REG_PSP,
     UC_ARM_REG_R0,
-    UC_ARM_REG_S0,
     UC_ARM_REG_R1,
     UC_ARM_REG_R2,
     UC_ARM_REG_R3,
@@ -52,13 +51,14 @@ from unicorn.arm_const import (
     UC_ARM_REG_R10,
     UC_ARM_REG_R11,
     UC_ARM_REG_R12,
+    UC_ARM_REG_S0,
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
     UC_CPU_ARM_CORTEX_M0,
     UC_CPU_ARM_CORTEX_M3,
-    UC_CPU_ARM_CORTEX_M33,
     UC_CPU_ARM_CORTEX_M4,
     UC_CPU_ARM_CORTEX_M7,
+    UC_CPU_ARM_CORTEX_M33,
 )
 from unicorn.unicorn_const import (
     UC_MEM_FETCH_PROT,

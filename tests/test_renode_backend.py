@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from rehost.backends.registry import available_backends, create_backend
 from rehost.backends.renode_cortexm import (
     RENODE_PLATFORM,
     RenodeCortexM,
@@ -21,7 +22,6 @@ from rehost.backends.renode_cortexm import (
     parse_registration_points,
     resolve_renode,
 )
-from rehost.backends.registry import available_backends, create_backend
 from rehost.cli import main
 from rehost.config import parse_config
 from rehost.errors import BackendError

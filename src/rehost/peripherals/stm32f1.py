@@ -17,7 +17,7 @@ so a UART/RS485 device or a software-serial link wires up the same way.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from rehost.config import parse_int
 from rehost.errors import ConfigError
@@ -61,8 +61,8 @@ class RccF1(Rcc):
     """F1 RCC: ready bits follow the enables, SWS follows SW, clock tree from CFGR."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x20, 0x24})
-    reset_values = {0x00: 0x00000083, 0x04: 0x00000000}
-    register_names = {
+    reset_values: ClassVar[dict[int, int]] = {0x00: 0x00000083, 0x04: 0x00000000}
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "CR",
         0x04: "CFGR",
         0x08: "CIR",
@@ -74,7 +74,7 @@ class RccF1(Rcc):
         0x20: "BDCR",
         0x24: "CSR",
     }
-    register_fields = {
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
         0x00: {0: "HSION", 1: "HSIRDY", 16: "HSEON", 17: "HSERDY", 24: "PLLON", 25: "PLLRDY"},
         0x04: {0: "SW", 2: "SWS", 16: "PLLSRC", 18: "PLLMUL"},
         0x20: {0: "LSEON", 1: "LSERDY"},
@@ -110,8 +110,8 @@ class GpioF1(Gpio):
     """F1 GPIO. A pin is an output when its CRx MODE bits are not 00."""
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18})
-    reset_values = {0x00: 0x44444444, 0x04: 0x44444444}
-    register_names = {
+    reset_values: ClassVar[dict[int, int]] = {0x00: 0x44444444, 0x04: 0x44444444}
+    register_names: ClassVar[dict[int, str]] = {
         0x00: "CRL",
         0x04: "CRH",
         0x08: "IDR",

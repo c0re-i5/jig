@@ -101,7 +101,7 @@ class CpuBackend(ABC):
         ``size`` is the block length in bytes. The default backend has no
         block hook; ``supports_block`` says whether ``hook_block`` works.
         """
-        return None
+        return
 
     @abstractmethod
     def hook_code(self, callback) -> None:
@@ -133,7 +133,7 @@ class CpuBackend(ABC):
         True asks the engine to retry. The default installs nothing, and
         ``start`` then reports the engine's own error.
         """
-        return None
+        return
 
     def inject_irq(self, irq: int) -> None:
         """Pend an external interrupt.
@@ -147,7 +147,7 @@ class CpuBackend(ABC):
 
     def pend_exception(self, number: int) -> None:
         """Pend an architectural exception. The default records nothing."""
-        return None
+        return
 
     def service_interrupts(self, address: int, size: int) -> str:
         """Give the backend a chance to take an interrupt before ``address``.
@@ -158,7 +158,7 @@ class CpuBackend(ABC):
 
     def take_svc(self) -> None:
         """Enter SVCall after the engine reports a supervisor call."""
-        return None
+        return
 
     def prepare_run(self) -> None:
         """Clear sticky fault state from a previous run."""
@@ -180,11 +180,11 @@ class CpuBackend(ABC):
 
     def set_vector_table(self, address: int) -> None:
         """Set VTOR. Backends without an NVIC ignore this."""
-        return None
+        return
 
     def ensure_system_control(self) -> None:
         """Map the system control space when this CPU has one."""
-        return None
+        return
 
     def snapshot_cpu_state(self) -> dict:
         """Extra CPU state that is not part of ``read_registers``."""
@@ -192,7 +192,7 @@ class CpuBackend(ABC):
 
     def restore_cpu_state(self, state: dict) -> None:
         """Restore the object returned by ``snapshot_cpu_state``."""
-        return None
+        return
 
     def _check_irq(self, irq: int) -> int:
         if not isinstance(irq, int) or isinstance(irq, bool) or not 0 <= irq <= 255:

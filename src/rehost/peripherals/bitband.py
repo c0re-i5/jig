@@ -20,7 +20,8 @@ peripheral alias at ``0x42000000``, ``0x20000000`` for the SRAM alias at
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from rehost.config import parse_u32
 from rehost.errors import ConfigError

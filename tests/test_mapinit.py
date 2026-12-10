@@ -10,8 +10,8 @@ import pytest
 from rehost.cli import main
 from rehost.config import load_config
 from rehost.errors import MachineError
-from rehost.mapinit import format_inspection, inspect_image, render_machine_yaml
 from rehost.machine import Machine
+from rehost.mapinit import format_inspection, inspect_image, render_machine_yaml
 
 
 def _record(offset: int, record_type: int, data: bytes) -> str:
@@ -145,8 +145,8 @@ def test_rendered_yaml_loads_the_elf_it_came_from():
     info = inspect_image(elf)
     text = render_machine_yaml(info, name="load-me")
     # parse already happened inside render. Build a machine and boot.
-    from pathlib import Path
     import tempfile
+    from pathlib import Path
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "board.yaml"
@@ -218,8 +218,8 @@ def test_aggressive_promotes_stm32_rcc_and_uart_but_not_f4_gpioe():
     assert "peripheral: register_block" in text
     assert "peripheral: uart" in text
     assert "HSIRDY follows HSION" in text
-    from pathlib import Path
     import tempfile
+    from pathlib import Path
 
     from rehost.machine import Machine
 
@@ -273,8 +273,8 @@ def test_aggressive_f1_rcc_uses_cfgr_at_offset_four():
     elf = _image_with_constants([0x40021000, 0x40013800])
     info = inspect_image(elf, aggressive=True)
     text = render_machine_yaml(info, name="f1-guess")
-    from pathlib import Path
     import tempfile
+    from pathlib import Path
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "board.yaml"
@@ -299,8 +299,8 @@ def test_aggressive_kinetis_mcg_and_uart_offsets():
     info = inspect_image(elf, aggressive=True)
     text = render_machine_yaml(info, name="k64-guess")
     assert "IREFST follows IREFS" in text
-    from pathlib import Path
     import tempfile
+    from pathlib import Path
 
     from rehost.machine import Machine
 

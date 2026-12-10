@@ -21,7 +21,6 @@ next one. The campaign keeps a separate classified maximum.
 from __future__ import annotations
 
 import ctypes
-from typing import ByteString
 
 # AFL++ MAP_SIZE_POW2 is 16. The forkserver reports this size and never
 # writes past it, so a trailing child-sync word stays untouched.
@@ -60,9 +59,9 @@ def edge_location(address: int, mask: int) -> int:
 class CoverageMap:
     """One execution's hit counts, backed by a private buffer or AFL shared memory."""
 
-    def __init__(self, buffer: ByteString | None = None, *, size: int = MAP_SIZE) -> None:
+    def __init__(self, buffer: bytes | bytearray | memoryview | None = None, *, size: int = MAP_SIZE) -> None:
         if buffer is None:
-            storage: ByteString = bytearray(size)
+            storage: bytes | bytearray | memoryview = bytearray(size)
         else:
             storage = buffer
         view = memoryview(storage)

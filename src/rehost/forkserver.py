@@ -46,7 +46,12 @@ from pathlib import Path
 
 from rehost.coverage import MAP_SIZE, CoverageMap
 from rehost.errors import FuzzInputError, RehostError
-from rehost.fuzz import PersistentHarness, ensure_fuzz_backend, is_fuzz_crash, read_afl_shmem
+from rehost.fuzz import (
+    PersistentHarness,
+    ensure_fuzz_backend,
+    is_fuzz_crash,
+    read_afl_shmem,
+)
 from rehost.triage import ReplayTarget, TriageStore, note_crash
 
 # include/config.h
@@ -213,7 +218,7 @@ def _child_main(
         os._exit(1)
     except SystemExit:
         raise
-    except BaseException:
+    except BaseException:  # noqa: BLE001  (the child must report and exit, never die silently)
         traceback.print_exc()
         _disable_cores()
         signal.signal(signal.SIGABRT, signal.SIG_DFL)
@@ -254,7 +259,7 @@ def _persistent_loop(
             if triage is not None:
                 try:
                     note_crash(triage, machine, data, result, crash_path=path)
-                except Exception:
+                except Exception:  # noqa: BLE001  (crash bookkeeping must not stop the fuzz loop)
                     traceback.print_exc()
             _die_as_crash()
     os._exit(0)

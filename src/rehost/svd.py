@@ -139,8 +139,7 @@ def _expand_register(node: ET.Element, defaults: dict[str, int], base_offset: in
     reset = _int(_text(node.find("resetValue")), defaults["reset"]) or 0
     dim = _int(_text(node.find("dim")), 1) or 1
     increment = _int(_text(node.find("dimIncrement")), 4) or 4
-    if dim > _MAX_DIM:
-        dim = _MAX_DIM
+    dim = min(dim, _MAX_DIM)
     fields = _fields(node)
     registers: list[SvdRegister] = []
     for index in range(dim):

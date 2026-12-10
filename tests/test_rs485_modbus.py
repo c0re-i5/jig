@@ -236,7 +236,7 @@ def _drive(uart, cycles):
 
 
 def test_transceiver_drops_bytes_while_de_is_low_and_sends_them_while_high():
-    machine, uart, gpio = _bare_machine(follow_usart=False)
+    _machine, uart, gpio = _bare_machine(follow_usart=False)
     link = uart.rs485
     gpio.write(0x04, 4, 0x22000000 | (gpio.read(0x04, 4) & 0x00FFFFFF))  # PA14 output, low
     uart.write(0x04, 1, 0x55)
@@ -253,7 +253,7 @@ def test_transceiver_drops_bytes_while_de_is_low_and_sends_them_while_high():
 
 
 def test_tx_is_paced_by_baud_tc_and_txe_semantics():
-    machine, uart, gpio = _bare_machine(follow_usart=False)
+    _machine, uart, gpio = _bare_machine(follow_usart=False)
     link = uart.rs485
     gpio.write(0x04, 4, 0x22000000 | (gpio.read(0x04, 4) & 0x00FFFFFF))
     gpio.write(0x10, 4, 1 << 14)
@@ -269,7 +269,7 @@ def test_tx_is_paced_by_baud_tc_and_txe_semantics():
 
 
 def test_dropping_de_before_tc_truncates_the_byte():
-    machine, uart, gpio = _bare_machine(follow_usart=False)
+    _machine, uart, gpio = _bare_machine(follow_usart=False)
     link = uart.rs485
     gpio.write(0x04, 4, 0x22000000 | (gpio.read(0x04, 4) & 0x00FFFFFF))
     gpio.write(0x10, 4, 1 << 14)
@@ -282,7 +282,7 @@ def test_dropping_de_before_tc_truncates_the_byte():
 
 def test_receiver_follows_re_and_echoes_without_it():
     # /RE tied to DE: receiver off while DE is high, on otherwise.
-    machine, uart, gpio = _bare_machine(follow_usart=False, re="tied")
+    _machine, uart, gpio = _bare_machine(follow_usart=False, re="tied")
     link = uart.rs485
     gpio.write(0x04, 4, 0x22000000 | (gpio.read(0x04, 4) & 0x00FFFFFF))
     link.bus.transmit("host", b"\x11", start=0)
@@ -295,7 +295,7 @@ def test_receiver_follows_re_and_echoes_without_it():
     _drive(uart, 6 * link.bus.char_cycles)
     assert bytes(uart.rx) == b"" and link.stats.rx_gated >= 2
     # No re pin at all: always listening, so our own transmission is heard back.
-    machine, uart, gpio = _bare_machine(follow_usart=False)
+    _machine, uart, gpio = _bare_machine(follow_usart=False)
     link = uart.rs485
     gpio.write(0x04, 4, 0x22000000 | (gpio.read(0x04, 4) & 0x00FFFFFF))
     gpio.write(0x10, 4, 1 << 14)
@@ -305,7 +305,7 @@ def test_receiver_follows_re_and_echoes_without_it():
 
 
 def test_baud_mismatch_is_noise_and_a_separate_re_pin_is_active_low():
-    machine, uart, gpio = _bare_machine(follow_usart=False, re={"port": "a", "pin": 13}, baud=9600)
+    _machine, uart, gpio = _bare_machine(follow_usart=False, re={"port": "a", "pin": 13}, baud=9600)
     link = uart.rs485
     gpio.write(0x04, 4, 0x22200000 | (gpio.read(0x04, 4) & 0x000FFFFF))  # PA13, PA14 outputs
     link.bus.transmit("host", b"\x01", start=0)

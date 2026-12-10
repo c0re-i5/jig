@@ -219,7 +219,7 @@ def _parse(source: str, base: int) -> list[tuple]:
         if not text:
             continue
         lowered = text.lower()
-        if lowered.startswith(".word") or lowered.startswith(".thumb_word"):
+        if lowered.startswith((".word", ".thumb_word")):
             statements.append(("stmt", line_no, text, pc, 4))
             pc += 4
             continue
@@ -256,7 +256,7 @@ def _encode_statement(item: tuple, labels: dict[str, int]) -> tuple[int, str, in
     lowered = text.lower()
     if lowered.startswith(".zero"):
         return line_no, text, address, bytes(_zero_count(text, line_no))
-    if lowered.startswith(".thumb_word") or lowered.startswith(".word"):
+    if lowered.startswith((".thumb_word", ".word")):
         parts = text.split(None, 1)
         if len(parts) != 2:
             raise AssembleError(f"line {line_no}: {parts[0]} needs an operand")

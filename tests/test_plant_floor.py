@@ -102,7 +102,7 @@ def test_plant_floor_answers_before_the_planted_fetch():
 def test_plant_floor_checkpoint_clears_uart_systick_and_nvic():
     machine = Machine.from_fixture("plant-floor")
     harness = PersistentHarness(machine)
-    result, frame = run_exchange(
+    _result, frame = run_exchange(
         machine, read_holding_registers(1, 0, 1), harness=harness
     )
     assert read_holding_values(frame) == [_HOLDING]
