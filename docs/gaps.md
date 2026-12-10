@@ -30,7 +30,7 @@ Most generic gaps have since closed in the chip profile (see [adding-a-board.md]
 | 14. USB OTG reset | `CSRST` clears itself, `AHBIDL` reads set, on FS and HS. | passes | `test_gap14_otg_core_reset_self_clears_and_ahb_goes_idle` |
 | 15. IWDG, WWDG, RTC, CRC, DMA | The init handshakes finish. | passes | `test_gap15_watchdog_rtc_crc_and_dma_handshakes_finish` |
 | 16. ADC | `SWSTART` raises `EOC`. `DR` returns the board's sample. | passes | `test_gap16_adc_swstart_raises_eoc_and_dr_returns_the_board_sample` |
-| 17. SPI NOR (W25Qxx) | JEDEC ID `0x9F`, status `0x05`, `READ 0x03`. | **xfail** | `test_gap17_w25qxx_answers_jedec_id_status_and_read` |
+| 17. SPI NOR (W25Qxx) | JEDEC ID `0x9F`, status `0x05`, `READ 0x03`. | passes (model: `rehost.devices.spi_nor`, `tests/test_spi_nor.py`) | `test_gap17_w25qxx_answers_jedec_id_status_and_read` |
 | 17. SPI LCD panel (MINI12864, ST7567 class) | Keeps the pixels the firmware draws. | **xfail** | `test_gap17_spi_lcd_keeps_the_pixels_firmware_draws` |
 | 17. TMC2209 over UART | Replies to a register read datagram with a valid CRC, keeps a write. | **xfail** | `test_gap17_tmc2209_replies_to_a_uart_register_read_and_keeps_a_write` |
 | 18. I2C EEPROM | Keeps the bytes written to it and returns them on a random read. | **xfail** | `test_gap18_i2c_eeprom_keeps_bytes_it_was_given` |
@@ -49,10 +49,10 @@ The **board** items (pin names, thermistor values, which chip sits behind SPI1, 
 
 Each fix is a generic device model that a board file attaches with `devices:`, so a board's own config keeps shrinking to pins and parts.
 
-1. **W25Qxx SPI NOR.** It appears on many boards, and without it a UI that loads fonts from external flash reads `0xFF` and stops (the "font not initialized" error). Needs chip-select from a GPIO pin.
+1. **W25Qxx SPI NOR. Done.** It appears on many boards, and without it a UI that loads fonts from external flash reads `0xFF` and stops (the "font not initialized" error). It is a `spi_nor` entry in `devices:` with a chip-select GPIO pin, see [adding-a-board.md](adding-a-board.md#spi-nor-flash). Still open on it: DMA to and from the SPI data register is not modeled, so a firmware that loads fonts by DMA gets the wrong bytes.
 2. **TMC2209 over UART.** Stepper drivers answer a register read, so the axes stop reading as absent.
 3. **I2C EEPROM.** Small. Needs the I2C data phase (`TXE`, `BTF`, `RXNE`) that the handshake model does not have yet.
-4. **SD card over SPI.** Builds on the chip-select work in step 1. A native SDIO card is a separate board-level task.
+4. **SD card over SPI.** Builds on the chip-select wiring from step 1 (`Spi.bind_peripherals` and `Gpio.watch`). A native SDIO card is a separate board-level task.
 5. **SPI LCD panel (MINI12864).** Largest. Ties into a virtual display that shows what the firmware drew.
 
 Two engine items sit next to that list: a chip profile with no `cpu:` should pick the part's core (gap 20), and a block-mode run should count a straight-line block the way instruction mode does (gap 9).

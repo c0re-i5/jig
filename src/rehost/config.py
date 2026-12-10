@@ -75,6 +75,22 @@ _POLL_KEYS = {"enabled", "threshold"}
 _CHIP_CONFIG_KEYS = {"hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode"}
 _PIN_KEYS = {"name", "port", "pin", "level"}
 _DEVICE_KEYS = {"name", "kind", "peripheral", "miso", "address", "channel", "value"}
+_SPI_NOR_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "cs",
+    "jedec_id",
+    "device_id",
+    "size_kb",
+    "size_bytes",
+    "image",
+    "data",
+    "persist",
+    "address_bytes",
+    "busy_polls",
+    "busy_instructions",
+}
 _CPUS = frozenset(
     {"cortex-m0", "cortex-m3", "cortex-m4", "cortex-m4f", "cortex-m7", "cortex-m33"}
 )
@@ -689,18 +705,20 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
     devices: list[dict[str, Any]] = []
     for index, item in enumerate(value):
         raw = _mapping(item, f"devices[{index}]")
-        _check_keys(raw, _DEVICE_KEYS, f"devices[{index}]")
-        name = raw.get("name")
         kind = raw.get("kind")
+        _check_keys(raw, _SPI_NOR_KEYS if kind == "spi_nor" else _DEVICE_KEYS, f"devices[{index}]")
+        name = raw.get("name")
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc"}:
-            raise ConfigError(f"devices[{index}].kind must be spi, i2c, or adc")
+        if kind not in {"spi", "i2c", "adc", "spi_nor"}:
+            raise ConfigError(f"devices[{index}].kind must be spi, i2c, adc, or spi_nor")
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
         device: dict[str, Any] = {"name": name, "kind": kind, "on": target}
-        if kind == "spi":
+        if kind == "spi_nor":
+            device.update(_parse_spi_nor(raw, f"devices[{index}]"))
+        elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
         elif kind == "i2c":
@@ -710,6 +728,77 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device["value"] = parse_u32(raw.get("value", 2048), what=f"devices[{index}].value")
         devices.append(device)
     return devices
+
+
+def _parse_cs(value: Any, what: str) -> dict[str, Any]:
+    """A GPIO pin as ``"PA4"`` or ``{port: A, pin: 4}``."""
+    if isinstance(value, str):
+        text = value.strip().upper()
+        if len(text) < 3 or text[0] != "P" or not text[1].isalpha() or not text[2:].isdigit():
+            raise ConfigError(f"{what} must look like PA4, got {value!r}")
+        port, pin = text[1], int(text[2:])
+    elif isinstance(value, dict):
+        _check_keys(value, {"port", "pin"}, what)
+        port = str(value.get("port", "")).strip().upper()
+        pin = parse_int(value.get("pin"), what=f"{what}.pin")
+        if len(port) != 1 or not port.isalpha():
+            raise ConfigError(f"{what}.port must be one letter")
+    else:
+        raise ConfigError(f"{what} must be a pin such as PA4 or a mapping with port and pin")
+    if not 0 <= pin <= 15:
+        raise ConfigError(f"{what} pin must be 0..15")
+    return {"port": port.lower(), "pin": pin}
+
+
+def _parse_spi_nor(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    if "cs" not in raw:
+        raise ConfigError(f"{what}.cs is required: the GPIO pin that selects the flash, such as PA4")
+    out: dict[str, Any] = {"cs": _parse_cs(raw["cs"], f"{what}.cs")}
+    out["jedec_id"] = parse_u32(raw.get("jedec_id", 0xEF4017), what=f"{what}.jedec_id")
+    if out["jedec_id"] > 0xFFFFFF:
+        raise ConfigError(f"{what}.jedec_id must fit in 24 bits")
+    if raw.get("device_id") is not None:
+        out["device_id"] = parse_u32(raw["device_id"], what=f"{what}.device_id") & 0xFF
+    if "size_kb" in raw and "size_bytes" in raw:
+        raise ConfigError(f"{what} takes size_kb or size_bytes, not both")
+    if "size_bytes" in raw:
+        size = parse_int(raw["size_bytes"], what=f"{what}.size_bytes")
+    else:
+        size = parse_int(raw.get("size_kb", 8192), what=f"{what}.size_kb") * 1024
+    if size < 4096 or size % 4096:
+        raise ConfigError(f"{what} size must be a multiple of 4096 bytes")
+    out["size"] = size
+    if raw.get("image") is not None and raw.get("data") is not None:
+        raise ConfigError(f"{what} takes image or data, not both")
+    for key in ("image", "data"):
+        if raw.get(key) is not None:
+            if not isinstance(raw[key], str) or not raw[key]:
+                raise ConfigError(f"{what}.{key} must be a non-empty string")
+            out[key] = raw[key]
+    if "data" in out:
+        try:
+            blob = bytes.fromhex(out["data"])
+        except ValueError as exc:
+            raise ConfigError(f"{what}.data must be hex") from exc
+        if len(blob) > size:
+            raise ConfigError(f"{what}.data is larger than the part")
+    persist = raw.get("persist", False)
+    if not isinstance(persist, bool):
+        raise ConfigError(f"{what}.persist must be true or false")
+    if persist:
+        if "image" not in out:
+            raise ConfigError(f"{what}.persist needs image: the file to write back to")
+        out["persist_path"] = out["image"]
+    if "address_bytes" in raw:
+        out["address_bytes"] = parse_int(raw["address_bytes"], what=f"{what}.address_bytes")
+        if out["address_bytes"] not in (3, 4):
+            raise ConfigError(f"{what}.address_bytes must be 3 or 4")
+    for key in ("busy_polls", "busy_instructions"):
+        if key in raw:
+            out[key] = parse_int(raw[key], what=f"{what}.{key}")
+            if out[key] < 0:
+                raise ConfigError(f"{what}.{key} must not be negative")
+    return out
 
 
 def _parse_svc_nop(value: Any) -> frozenset[int]:

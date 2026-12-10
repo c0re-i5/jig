@@ -127,7 +127,7 @@ run:
 
 A spin on a register the model does not drive is satisfied and logged, for example `spinning on DAC.CR bit 0, satisfied after 8 reads`. The same image and the same threshold always produce the same value. An SVD you supply (`chip_config.svd`) names every register and supplies reset values the behavior does not already own. ST's SVD is under their own license and is not in this tree; the doc says where to get it.
 
-What is still board-side, not part of the chip model: the SPI NOR or panel behind a handshake, an I2C EEPROM's contents, an SD card, thermistor curves, and USB enumeration. The SPI, I2C, and ADC blocks answer the handshake (TXE, NACK, EOC) so boot can get past them.
+An SPI NOR flash (W25Qxx command set) attaches with a `spi_nor` entry under `devices:`; see [SPI NOR flash](docs/adding-a-board.md#spi-nor-flash). What is still board-side, not part of the chip model: a panel behind a handshake, an I2C EEPROM's contents, an SD card, thermistor curves, and USB enumeration. The SPI, I2C, and ADC blocks answer the handshake (TXE, NACK, EOC) so boot can get past them.
 
 ## Run your own image
 

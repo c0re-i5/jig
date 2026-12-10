@@ -12,7 +12,7 @@ load:
 pins:
   - {name: led, port: C, pin: 13, level: 1}
 devices:
-  - {name: spi_nor, kind: spi, peripheral: spi1, miso: 0xFF}
+  - {name: font_flash, kind: spi_nor, peripheral: spi1, cs: PA4, jedec_id: 0xEF4017, size_kb: 8192}
   - {name: eeprom, kind: i2c, peripheral: i2c1, address: 0x50}
   - {name: hotend, kind: adc, peripheral: adc, channel: 0, value: 2048}
 run:
@@ -35,13 +35,53 @@ The proof that this is enough is `tests/fw/stm32f407`. pytest compiles it with `
 - TIM1 through TIM14 as running counters. The prescaler and the RCC timer clock scale the advance. The update interrupt is the one that is pended.
 - USART1 through USART6 and UART4/UART5 on the existing UART plugin (TXE, TC, RXNE, captured TX).
 - DMA streams (EN completes and sets TCIF), IWDG (PVU/RVU read clear), WWDG, RTC (INITF and RSF), CRC, and the USB OTG core-reset handshake (`CSRST` clears, `AHBIDL` reads set). Enumeration is not modeled.
-- SPI (TXE set, BSY clear, RXNE after a write, MISO from `devices`), I2C (start sets SB, addresses not listed NACK), and ADC (SWSTART raises EOC, the sample defaults to mid-scale).
+- SPI (TXE set, BSY clear, RXNE after a write, MISO from `devices`, SPI NOR flash from `spi_nor` devices), I2C (start sets SB, addresses not listed NACK), and ADC (SWSTART raises EOC, the sample defaults to mid-scale).
 - The SRAM bit-band at `0x22000000` and the peripheral bit-band at `0x42000000`.
 - SysTick and DWT `CYCCNT`.
 
 `chip_config` can set `hse_hz`, `hsi_hz`, `flash_kb`, `sram_kb`, `ccm_kb`, `idcode`, `uid` (12 bytes, hex), and `svd`.
 
 A `memory:` entry with the same name replaces the profile's region. A new name is added. That is how a board grows a window the profile does not have, without editing Jig.
+
+## SPI NOR flash
+
+A `spi_nor` entry in `devices:` attaches a W25Qxx-style NOR flash to any SPI peripheral of the chip. The part is selected by a GPIO pin you name in `cs`, so the SPI block does not need to know about it. Several parts can share a bus, each with its own pin.
+
+```yaml
+devices:
+  - name: font_flash
+    kind: spi_nor
+    peripheral: spi1        # spi1, spi2 or spi3
+    cs: PA4                 # or {port: A, pin: 4}
+    jedec_id: 0xEF4017      # W25Q64. Default.
+    size_kb: 8192           # or size_bytes. A multiple of 4096. Default 8192.
+    image: fonts.bin        # optional. Without it the part is erased (0xFF).
+```
+
+| Key | Meaning |
+| --- | --- |
+| `cs` | Required. The GPIO pin that selects the part. |
+| `jedec_id` | 24-bit ID returned by `0x9F`. The last byte is also the device ID for `0x90` and `0xAB`. |
+| `device_id` | Override the device ID for `0x90` and `0xAB`. |
+| `size_kb`, `size_bytes` | Capacity. One of them. |
+| `image` | A file loaded as the starting contents. It can be smaller than the part. The rest reads `0xFF`. |
+| `data` | The same thing as hex text, for small tests. Not with `image`. |
+| `persist` | Opt-in. `true` writes every program and erase back to `image` at the touched range. It needs `image`. Off by default, and a snapshot restore does not undo what reached the file, so leave it off for fuzzing. |
+| `address_bytes` | `3` (default) or `4`. |
+| `busy_polls`, `busy_instructions` | How long WIP reads set after a program or erase (below). |
+
+The part answers `0x9F`, `0x90`, `0xAB` (with the three dummy bytes) and `0xB9`, `0x05` and `0x35`, `0x06` and `0x04`, `0x03`, `0x0B`, `0x02`, `0x20`, `0xD8`, and `0xC7` / `0x60`. Other opcodes are ignored. A few points where it matches the silicon:
+
+- Write enable, write disable, program, erase, and power-down take effect when chip select rises, not when the last byte is clocked.
+- A program or erase without WEL set is ignored. WEL clears after a program or erase that ran.
+- A page program only clears bits, so programming over data ANDs it. The address wraps inside its 256-byte page, and only the last 256 bytes of a longer transfer are kept.
+- While WIP is set the part answers only the two status reads. WIP reads set for `busy_polls` status reads (default 1), or until `busy_instructions` instructions have retired (default 2000), whichever comes first. `busy_polls: 0` leaves it to the instruction count. Setting both to 0 makes program and erase instantaneous.
+
+Two things the board must do the way the firmware would. Set the chip-select pin to an output before the first command. A pin that is not an output reads high, like a line with a pull-up, so the part stays deselected. And drive it low for the whole command. A deselected part leaves MISO at the SPI block's idle byte (`miso`, `0xFF` by default).
+
+Contents are kept as a sparse overlay of 4 KiB pages over the base image, so a snapshot of a large part is small. The overlay is part of the machine snapshot.
+
+Not modeled: 16-bit SPI frames and DMA to or from the SPI data register (only the low byte of `DR` reaches the part, and the DMA model does not copy data), quad and dual I/O, the status-register write (`0x01`), block-protect bits, and real program and erase durations. That last item is the reason for the short WIP window above. The flash model answers per byte, so a firmware that uses DMA for the font load will see the wrong data until DMA copies are modeled.
 
 ## SVD register maps
 
