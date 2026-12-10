@@ -91,6 +91,10 @@ class SysTick(Peripheral):
         # CALIB is read-only.
         return
 
+    def clock_active(self) -> bool:
+        """True while the machine is clocking SysTick and its ENABLE bit is set."""
+        return bool(self.cpu_clock and (self.ctrl & ENABLE))
+
     def consume_cpu_tick(self, cycles: int = 1) -> bool:
         """Step ``cycles`` counts if ``Machine`` is clocking this counter.
 

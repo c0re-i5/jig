@@ -263,12 +263,6 @@ def test_gap09_tim_counter_runs_wraps_and_sets_uif():
     assert _rd(machine, TIM2 + 0x10) & 1, "the wrap set UIF"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: block execution credits a block's time at its first instruction, so a timer "
-    "enabled inside a straight-line block misses the rest of that block (instruction mode counts it).",
-)
 def test_gap09_tim_enabled_mid_block_counts_the_same_in_block_and_instruction_mode():
     source = _TIM2_ENABLE + "        nop\n" * 64 + "        bkpt #0\n"
     seen = {}
@@ -276,6 +270,45 @@ def test_gap09_tim_enabled_mid_block_counts_the_same_in_block_and_instruction_mo
         machine = _run_asm(source, run={"execution": execution})
         seen[execution] = (_rd(machine, TIM2 + 0x24), _rd(machine, TIM2 + 0x10) & 1)
     assert seen["instruction"][1] == 1, "instruction mode sets UIF"
+    assert seen["block"] == seen["instruction"]
+
+
+@pytest.mark.parametrize("lead_nops", [0, 1, 7, 30])
+def test_gap09_tim_enable_offset_inside_a_block_is_counted_exactly(lead_nops: int):
+    source = "        nop\n" * lead_nops + _TIM2_ENABLE + "        nop\n" * 40 + "        bkpt #0\n"
+    seen = {}
+    for execution in ("instruction", "block"):
+        machine = _run_asm(source, run={"execution": execution})
+        seen[execution] = (_rd(machine, TIM2 + 0x24), _rd(machine, TIM2 + 0x10) & 1)
+    assert seen["block"] == seen["instruction"]
+
+
+def test_gap09_systick_enabled_mid_block_counts_the_same_in_block_and_instruction_mode():
+    source = """
+        movw r0, #0xE010
+        movt r0, #0xE000
+        movw r1, #0xFFFF
+        str r1, [r0, #4]
+        movs r1, #1
+        str r1, [r0, #0]
+""" + "        nop\n" * 50 + "        bkpt #0\n"
+    seen = {}
+    for execution in ("instruction", "block"):
+        machine = _run_asm(source, run={"execution": execution})
+        seen[execution] = _rd(machine, 0xE000E018)
+    assert seen["instruction"] != 0xFFFF, "the counter moved"
+    assert seen["block"] == seen["instruction"]
+
+
+def test_gap09_a_timer_that_was_already_running_is_not_counted_twice_in_a_block():
+    source = _TIM2_ENABLE + "        nop\n" * 10 + """
+        movs r1, #1
+        str r1, [r0, #0]
+""" + "        nop\n" * 10 + "        bkpt #0\n"
+    seen = {}
+    for execution in ("instruction", "block"):
+        machine = _run_asm(source, run={"execution": execution})
+        seen[execution] = (_rd(machine, TIM2 + 0x24), _rd(machine, TIM2 + 0x10) & 1)
     assert seen["block"] == seen["instruction"]
 
 
@@ -670,15 +703,25 @@ def test_gap20_cpu_from_the_board_file_selects_the_m4f_core_and_fpu():
     assert machine.backend.nvic.cpuid_value == 0x410FC241
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GAP: a chip profile without cpu: leaves the backend on its default core, "
-    "which lacks the M4 FPU instructions.",
-)
 def test_gap20_chip_profile_defaults_to_the_part_s_core_when_the_board_names_none():
     config = parse_config({"name": "no-cpu", "arch": "cortex-m", "chip": "stm32f407"})
-    assert config.cpu in ("cortex-m4f", "cortex-m4")
+    assert config.cpu == "cortex-m4f"
+    assert Machine(config).backend.nvic.fpu is True
+
+
+def test_gap20_board_cpu_overrides_the_chip_profile_default():
+    config = parse_config({"name": "m3", "arch": "cortex-m", "chip": "stm32f407", "cpu": "cortex-m3"})
+    assert config.cpu == "cortex-m3"
+
+
+def test_gap20_no_chip_and_no_cpu_leaves_the_backend_default():
+    config = parse_config({"name": "bare", "arch": "cortex-m", "memory": [{"name": "flash", "base": 0, "size": 0x1000, "perms": "rx"}]})
+    assert config.cpu is None
+
+
+def test_gap20_every_f4_profile_names_the_m4f_core():
+    for chip in ("stm32f405", "stm32f407", "stm32f429"):
+        assert parse_config({"name": chip, "arch": "cortex-m", "chip": chip}).cpu == "cortex-m4f"
 
 
 # --- Row 21: FPU lazy stacking (also covered by tests/test_stm32f4.py) --------------------------

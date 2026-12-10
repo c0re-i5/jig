@@ -104,6 +104,10 @@ class Timer(Peripheral):
         if word == self.cr_offset and (merged & (1 << self.enable_bit)) == 0:
             self._div = 0
 
+    def clock_active(self) -> bool:
+        """True while the machine is clocking this timer and its enable bit is set."""
+        return bool(self.cpu_clock and (self._reg(self.cr_offset) & (1 << self.enable_bit)))
+
     def consume_cpu_tick(self, steps: int = 1) -> int | None:
         """Count ``steps`` instructions. Return ``irq`` when an enabled flag is newly set.
 
