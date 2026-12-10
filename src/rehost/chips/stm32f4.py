@@ -257,6 +257,11 @@ class Stm32F4:
                     )
                 spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
                 config.setdefault("spi_devices", []).append(spec)
+            elif kind == "i2c_eeprom":
+                if region.get("peripheral") != "stm32_i2c":
+                    raise ConfigError(f"device {device['name']!r}: {target!r} is not an I2C peripheral")
+                spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
+                config.setdefault("i2c_devices", []).append(spec)
             elif kind == "uart_tmc2209":
                 spec = {key: value for key, value in device.items() if key not in ("kind", "on")}
                 if "tx" in device:

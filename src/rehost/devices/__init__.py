@@ -6,8 +6,9 @@ answers back. A SPI device is selected by a GPIO pin. A UART device is wired to
 a USART or to a bit-banged GPIO pin pair.
 """
 
+from rehost.devices.i2c_eeprom import I2cEeprom
 from rehost.devices.softserial import SoftSerialLink
 from rehost.devices.spi_nor import SpiNor
 from rehost.devices.tmc2209 import Tmc2209
 
-__all__ = ["SoftSerialLink", "SpiNor", "Tmc2209"]
+__all__ = ["I2cEeprom", "SoftSerialLink", "SpiNor", "Tmc2209"]

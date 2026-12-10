@@ -127,7 +127,7 @@ run:
 
 A spin on a register the model does not drive is satisfied and logged, for example `spinning on DAC.CR bit 0, satisfied after 8 reads`. The same image and the same threshold always produce the same value. An SVD you supply (`chip_config.svd`) names every register and supplies reset values the behavior does not already own. ST's SVD is under their own license and is not in this tree; the doc says where to get it.
 
-An SPI NOR flash (W25Qxx command set) attaches with a `spi_nor` entry under `devices:`; see [SPI NOR flash](docs/adding-a-board.md#spi-nor-flash). A TMC2209 stepper driver attaches with a `uart_tmc2209` entry, on a USART or on a bit-banged GPIO pin; see [TMC2209 stepper drivers](docs/adding-a-board.md#tmc2209-stepper-drivers-uart). What is still board-side, not part of the chip model: a panel behind a handshake, an I2C EEPROM's contents, an SD card, thermistor curves, and USB enumeration. The SPI, I2C, and ADC blocks answer the handshake (TXE, NACK, EOC) so boot can get past them.
+An SPI NOR flash (W25Qxx command set) attaches with a `spi_nor` entry under `devices:`; see [SPI NOR flash](docs/adding-a-board.md#spi-nor-flash). A TMC2209 stepper driver attaches with a `uart_tmc2209` entry, on a USART or on a bit-banged GPIO pin; see [TMC2209 stepper drivers](docs/adding-a-board.md#tmc2209-stepper-drivers-uart). A 24Cxx I2C EEPROM attaches with an `i2c_eeprom` entry; see [I2C EEPROM](docs/adding-a-board.md#i2c-eeprom-24cxx). What is still board-side, not part of the chip model: a panel behind a handshake, an SD card, thermistor curves, and USB enumeration. The SPI, I2C, and ADC blocks answer the handshake (TXE, NACK, EOC) so boot can get past them.
 
 ## Run your own image
 

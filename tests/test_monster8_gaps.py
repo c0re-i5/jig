@@ -581,11 +581,6 @@ def test_gap17_tmc2209_on_a_bit_banged_gpio_pin_like_arduino_softwareserial(tmp_
 
 
 @requires_arm_gcc
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MISSING,
-    reason="GAP: no I2C EEPROM model (fix order 3). Written bytes are not kept and DR reads 0xFF.",
-)
 def test_gap18_i2c_eeprom_keeps_bytes_it_was_given(tmp_path: Path):
     _, words = _run_gap_fw(
         tmp_path,

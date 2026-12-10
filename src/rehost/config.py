@@ -74,6 +74,21 @@ _CLOCK_KEYS = {
 _POLL_KEYS = {"enabled", "threshold"}
 _CHIP_CONFIG_KEYS = {"hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode"}
 _PIN_KEYS = {"name", "port", "pin", "level"}
+_I2C_EEPROM_KEYS = {
+    "name",
+    "kind",
+    "peripheral",
+    "address",
+    "size_bytes",
+    "size_kb",
+    "page_size",
+    "address_bytes",
+    "image",
+    "data",
+    "persist",
+    "write_cycle_polls",
+    "write_cycle_instructions",
+}
 _DEVICE_KEYS = {"name", "kind", "peripheral", "miso", "address", "channel", "value"}
 _SPI_NOR_KEYS = {
     "name",
@@ -722,6 +737,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             allowed = _SPI_NOR_KEYS
         elif kind == "uart_tmc2209":
             allowed = _UART_TMC2209_KEYS
+        elif kind == "i2c_eeprom":
+            allowed = _I2C_EEPROM_KEYS
         else:
             allowed = _DEVICE_KEYS
         _check_keys(raw, allowed, f"devices[{index}]")
@@ -729,8 +746,10 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor", "uart_tmc2209"}:
-            raise ConfigError(f"devices[{index}].kind must be spi, i2c, adc, spi_nor, or uart_tmc2209")
+        if kind not in {"spi", "i2c", "adc", "spi_nor", "uart_tmc2209", "i2c_eeprom"}:
+            raise ConfigError(
+                f"devices[{index}].kind must be spi, i2c, adc, spi_nor, uart_tmc2209, or i2c_eeprom"
+            )
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
         device: dict[str, Any] = {"name": name, "kind": kind, "on": target}
@@ -738,6 +757,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device.update(_parse_spi_nor(raw, f"devices[{index}]"))
         elif kind == "uart_tmc2209":
             device.update(_parse_uart_tmc2209(raw, f"devices[{index}]"))
+        elif kind == "i2c_eeprom":
+            device.update(_parse_i2c_eeprom(raw, f"devices[{index}]"))
         elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
@@ -847,6 +868,61 @@ def _parse_spi_nor(raw: dict[str, Any], what: str) -> dict[str, Any]:
         if out["address_bytes"] not in (3, 4):
             raise ConfigError(f"{what}.address_bytes must be 3 or 4")
     for key in ("busy_polls", "busy_instructions"):
+        if key in raw:
+            out[key] = parse_int(raw[key], what=f"{what}.{key}")
+            if out[key] < 0:
+                raise ConfigError(f"{what}.{key} must not be negative")
+    return out
+
+
+def _parse_i2c_eeprom(raw: dict[str, Any], what: str) -> dict[str, Any]:
+    """A 24Cxx I2C EEPROM: ``address`` (7-bit, default 0x50), size, page size, word-address width."""
+    out: dict[str, Any] = {}
+    address = raw.get("address", 0x50)
+    if isinstance(address, bool) or not isinstance(address, int) or not 0 <= address <= 0x7F:
+        raise ConfigError(f"{what}.address must be a 7-bit I2C address (0x00 to 0x7F)")
+    out["address"] = address
+    if "size_kb" in raw and "size_bytes" in raw:
+        raise ConfigError(f"{what} takes size_kb or size_bytes, not both")
+    if "size_kb" in raw:
+        size = parse_int(raw["size_kb"], what=f"{what}.size_kb") * 1024
+    else:
+        size = parse_int(raw.get("size_bytes", 4096), what=f"{what}.size_bytes")
+    if size < 16 or size & (size - 1):
+        raise ConfigError(f"{what} size must be a power of two of at least 16 bytes")
+    out["size"] = size
+    if raw.get("page_size") is not None:
+        page = parse_int(raw["page_size"], what=f"{what}.page_size")
+        if page < 1 or page > size or page & (page - 1):
+            raise ConfigError(f"{what}.page_size must be a power of two no larger than the part")
+        out["page_size"] = page
+    if raw.get("address_bytes") is not None:
+        width = parse_int(raw["address_bytes"], what=f"{what}.address_bytes")
+        if width not in (1, 2):
+            raise ConfigError(f"{what}.address_bytes must be 1 or 2")
+        out["address_bytes"] = width
+    if raw.get("image") is not None and raw.get("data") is not None:
+        raise ConfigError(f"{what} takes image or data, not both")
+    for key in ("image", "data"):
+        if raw.get(key) is not None:
+            if not isinstance(raw[key], str) or not raw[key]:
+                raise ConfigError(f"{what}.{key} must be a non-empty string")
+            out[key] = raw[key]
+    if "data" in out:
+        try:
+            blob = bytes.fromhex(out["data"])
+        except ValueError as exc:
+            raise ConfigError(f"{what}.data must be hex") from exc
+        if len(blob) > size:
+            raise ConfigError(f"{what}.data is larger than the part")
+    persist = raw.get("persist", False)
+    if not isinstance(persist, bool):
+        raise ConfigError(f"{what}.persist must be true or false")
+    if persist:
+        if "image" not in out:
+            raise ConfigError(f"{what}.persist needs image: the file to write back to")
+        out["persist_path"] = out["image"]
+    for key in ("write_cycle_polls", "write_cycle_instructions"):
         if key in raw:
             out[key] = parse_int(raw[key], what=f"{what}.{key}")
             if out[key] < 0:
