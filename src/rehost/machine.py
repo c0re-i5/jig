@@ -123,6 +123,14 @@ class Machine:
             for plugin in self._peripherals
             if isinstance(plugin, (SysTick, Timer, Uart)) or callable(getattr(plugin, "on_instructions", None))
         ]
+        # Plugins that only have an on_instructions hook (the STM32 timers) are called straight, without the
+        # type dispatch of _clock_plugin.
+        self._clock_hooks = [
+            plugin.on_instructions
+            for plugin in self._clocked
+            if not isinstance(plugin, (SysTick, Timer, Uart))
+        ]
+        self._clock_rest = [plugin for plugin in self._clocked if isinstance(plugin, (SysTick, Timer, Uart))]
         self._hz_readers = [
             plugin for plugin in self._peripherals if callable(getattr(plugin, "cpu_hz", None))
         ]
@@ -975,7 +983,11 @@ class Machine:
         if steps <= 0 or self._hold_clocks():
             return
         cycles = self._cycle_count(steps)
-        for plugin in self._clocked:
+        for hook in self._clock_hooks:
+            irq = hook(steps, cycles)
+            if isinstance(irq, int):
+                self.inject_irq(irq)
+        for plugin in self._clock_rest:
             self._clock_plugin(plugin, steps, cycles)
 
     def _clock_plugin(self, plugin, steps: int, cycles: int) -> None:
