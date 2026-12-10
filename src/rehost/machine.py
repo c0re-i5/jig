@@ -136,6 +136,10 @@ class Machine:
             bind_rcc = getattr(plugin, "bind_rcc", None)
             if bind_rcc is not None:
                 bind_rcc(rcc)
+        for plugin in self._peripherals:
+            bind_peripherals = getattr(plugin, "bind_peripherals", None)
+            if bind_peripherals is not None:
+                bind_peripherals(self._by_name)
         self._final_perms: dict[int, int] = {}
         self._hook_pages: set[int] = set()
         self._map_pages()

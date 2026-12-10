@@ -11,6 +11,7 @@ typedef unsigned char uint8_t;
 
 #define REG32(addr) (*(volatile uint32_t *)(addr))
 
+#define GPIOA_MODER REG32(0x40020000)
 #define GPIOA_BSRR REG32(0x40020018)
 #define SPI1_CR1 REG32(0x40013000)
 #define SPI1_SR REG32(0x40013008)
@@ -57,6 +58,7 @@ UNUSED static uint8_t spi_xfer(uint8_t out) {
 }
 
 UNUSED static void spi_start(void) {
+    GPIOA_MODER |= (1u << (2 * CS_PIN)) | (1u << (2 * DC_PIN)); /* CS and DC are outputs */
     SPI1_CR1 = (1u << 2) | (1u << 6) | (1u << 8) | (1u << 9); /* MSTR, SPE, SSI, SSM */
     cs_high();
 }

@@ -483,11 +483,6 @@ def test_gap17_to_19_without_a_device_model_the_bus_idles_and_the_firmware_still
 
 
 @requires_arm_gcc
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MISSING,
-    reason="GAP: no W25Qxx SPI NOR model (fix order 1). Font and image loads read 0xFF.",
-)
 def test_gap17_w25qxx_answers_jedec_id_status_and_read(tmp_path: Path):
     flash = _hex_image(
         0x1000,

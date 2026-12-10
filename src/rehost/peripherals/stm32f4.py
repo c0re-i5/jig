@@ -15,9 +15,11 @@ fork the register behavior.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from rehost.config import parse_int, parse_u32
+from rehost.devices.spi_nor import SpiNor
 from rehost.errors import ConfigError
 from rehost.memory import access_mask
 from rehost.peripherals.base import Peripheral, extract_field, insert_field
@@ -413,6 +415,8 @@ class Gpio(RegFile):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.levels: dict[int, int] = {}
+        self._watch: dict[int, list[Any]] = {}
+        self._watch_last: dict[int, int] = {}
         pins = self.config.get("pins") or []
         if not isinstance(pins, list):
             raise ConfigError(f"{self.name} pins must be a list")
@@ -445,12 +449,48 @@ class Gpio(RegFile):
             odr = (odr | sets) & ~clears
             odr = (odr & ~clears) | (sets & ~clears)
             self.cells[0x14] = odr & 0xFFFF
+            self._notify()
             return 0
         if offset == 0x10:
             return old
         if offset == 0x14:
+            self._notify(odr=new & 0xFFFF)
             return new & 0xFFFF
+        if offset == 0x00:
+            self._notify(moder=new)
         return new
+
+    def watch(self, pin: int, callback: Any) -> int:
+        """Call ``callback(level)`` when an output pin changes level.
+
+        A pin that is not an output reads high here, the way a chip-select
+        line with its pull-up does. Returns the level right now.
+        """
+        if not 0 <= pin <= 15:
+            raise ConfigError(f"{self.name} pin {pin} is outside 0..15")
+        self._watch.setdefault(pin, []).append(callback)
+        level = self._driven_level(pin, self.cells.get(0x00, 0), self.cells.get(0x14, 0))
+        self._watch_last[pin] = level
+        return level
+
+    @staticmethod
+    def _driven_level(pin: int, moder: int, odr: int) -> int:
+        if (moder >> (2 * pin)) & 3 == 1:
+            return (odr >> pin) & 1
+        return 1
+
+    def _notify(self, *, moder: int | None = None, odr: int | None = None) -> None:
+        if not self._watch:
+            return
+        moder = self.cells.get(0x00, 0) if moder is None else moder
+        odr = self.cells.get(0x14, 0) if odr is None else odr
+        for pin, callbacks in self._watch.items():
+            level = self._driven_level(pin, moder, odr)
+            if self._watch_last.get(pin) == level:
+                continue
+            self._watch_last[pin] = level
+            for callback in callbacks:
+                callback(level)
 
     def _idr(self) -> int:
         moder = self.cells.get(0x00, 0)
@@ -479,6 +519,8 @@ class Gpio(RegFile):
         self.levels = {}
         for key, level in dict(state.get("levels", {})).items():
             self.levels[int(key)] = 1 if int(level) else 0
+        for pin in self._watch:
+            self._watch_last[pin] = self._driven_level(pin, self.cells.get(0x00, 0), self.cells.get(0x14, 0))
 
 
 @register("stm32_tim")
@@ -749,11 +791,15 @@ class Spi(RegFile):
     """SPI handshake. TXE reads set, BSY reads clear, and a DR write makes RXNE.
 
     The byte shifted out is kept in ``tx``. The byte shifted in is ``miso``
-    (0xFF when the board names no device). A board device can replace ``miso``
-    through ``config`` or ``transfer``.
+    (0xFF when the board names no device). A board can attach SPI NOR flash
+    with ``spi_devices`` (the ``spi_nor`` kind in a board file's ``devices:``).
+    Each one is selected by its own chip-select GPIO pin. When one is selected
+    its answer replaces ``miso``. ``bind_transfer`` still wins for a test that
+    wants to script the bus. Only the low byte of DR reaches a device, so 16-bit
+    frames and DMA transfers are not modeled.
     """
 
-    config_keys = RegFile.config_keys | {"miso"}
+    config_keys = RegFile.config_keys | {"miso", "spi_devices"}
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C})
     reset_values = {0x08: 0x00000002}  # TXE
     register_names = {0x00: "CR1", 0x04: "CR2", 0x08: "SR", 0x0C: "DR"}
@@ -766,6 +812,31 @@ class Spi(RegFile):
         self._rx_byte = self.miso
         self._rx_pending = False
         self._transfer = None
+        self.devices: list[SpiNor] = []
+        self._device_cs: list[tuple[str, int]] = []
+        raw_devices = self.config.get("spi_devices") or []
+        if not isinstance(raw_devices, list):
+            raise ConfigError(f"{self.name} spi_devices must be a list")
+        for spec in raw_devices:
+            self.devices.append(_build_spi_nor(self.name, spec))
+            self._device_cs.append((str(spec["cs"]["port"]).lower(), int(spec["cs"]["pin"])))
+        if not self.devices:
+            # No device to tick, so the machine skips this plugin in its per-block clock loop.
+            self.on_instructions = None  # type: ignore[assignment]
+
+    def bind_peripherals(self, by_name: dict[str, Any]) -> None:
+        """Wire each device's chip select to its GPIO port. Called by the machine."""
+        for device, (port, pin) in zip(self.devices, self._device_cs):
+            gpio = by_name.get(f"gpio{port}")
+            if gpio is None or not hasattr(gpio, "watch"):
+                raise ConfigError(
+                    f"{self.name} device {device.name!r}: no GPIO port {port.upper()} to carry chip select"
+                )
+            device.select(gpio.watch(pin, device.select))
+
+    def on_instructions(self, steps: int, cycles: int) -> None:
+        for device in self.devices:
+            device.tick(steps)
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x08:
@@ -786,6 +857,11 @@ class Spi(RegFile):
             produced = self.miso
             if self._transfer is not None:
                 produced = int(self._transfer(byte)) & 0xFF
+            else:
+                for device in self.devices:
+                    if device.selected:
+                        produced = device.transfer(byte)
+                        break
             self._rx_byte = produced
             self._rx_pending = True
             return produced
@@ -796,6 +872,8 @@ class Spi(RegFile):
         state["tx"] = bytes(self.tx)
         state["rx_byte"] = self._rx_byte
         state["rx_pending"] = self._rx_pending
+        if self.devices:
+            state["devices"] = [device.snapshot_state() for device in self.devices]
         return state
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -803,9 +881,41 @@ class Spi(RegFile):
         self.tx = bytearray(state.get("tx", b""))
         self._rx_byte = int(state.get("rx_byte", self.miso)) & 0xFF
         self._rx_pending = bool(state.get("rx_pending", False))
+        saved = state.get("devices")
+        if isinstance(saved, list):
+            for device, device_state in zip(self.devices, saved):
+                device.restore_state(device_state)
 
     def bind_transfer(self, transfer) -> None:
         self._transfer = transfer
+
+
+def _build_spi_nor(bus: str, spec: Any) -> SpiNor:
+    if not isinstance(spec, dict):
+        raise ConfigError(f"{bus} spi_devices entries must be mappings")
+    image = None
+    if spec.get("image"):
+        path = Path(str(spec["image"]))
+        if not path.is_file():
+            raise ConfigError(f"{bus} spi_nor image not found: {path}")
+        image = path.read_bytes()
+    elif spec.get("data"):
+        try:
+            image = bytes.fromhex(str(spec["data"]))
+        except ValueError as exc:
+            raise ConfigError(f"{bus} spi_nor data is not hex") from exc
+    persist = spec.get("persist_path")
+    return SpiNor(
+        name=str(spec.get("name", "spi_nor")),
+        size=int(spec["size"]),
+        jedec_id=int(spec.get("jedec_id", 0xEF4017)),
+        device_id=spec.get("device_id"),
+        image=image,
+        persist_path=persist,
+        address_bytes=int(spec.get("address_bytes", 3)),
+        busy_polls=int(spec.get("busy_polls", 1)),
+        busy_instructions=int(spec.get("busy_instructions", 2000)),
+    )
 
 
 @register("stm32_i2c")

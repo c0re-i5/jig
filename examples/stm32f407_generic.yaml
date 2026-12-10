@@ -36,6 +36,8 @@ devices:
   # when the board has one. I2C addresses in ack_addresses are present;
   # every other address NACKs. ADC samples default to mid-scale.
   - {name: spi1_idle, kind: spi, peripheral: spi1, miso: 0xFF}
+  # An SPI NOR flash on SPI1, selected by PA4. Without an image it is erased.
+  # - {name: font_flash, kind: spi_nor, peripheral: spi1, cs: PA4, size_kb: 8192, image: fonts.bin}
 
 run:
   # Block hooks are the fast path. instruction is the debug hook.
