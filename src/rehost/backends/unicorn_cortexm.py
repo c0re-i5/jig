@@ -286,20 +286,36 @@ class UnicornCortexM(CpuBackend):
                 return
             callback(address, size)
 
-        # cmpb $0, 9(%rip); je +6; jmpq *9(%rip); ret; flag; pad; callback
+        # Python stepping and the Rust EXC_RETURN stepper share this hook.
+        # py flag set -> the Python callback. Else step flag set -> Rust, with
+        # the engine pointer in the user argument. Both clear -> ret.
+        #   0: cmpb $0, py(%rip)   py byte at 64
+        #   7: jne  python
+        #   9: cmpb $0, step(%rip) step byte at 65
+        #  16: jne  step
+        #  18: ret
+        #  19: jmpq *pycb(%rip)    pycb at 72
+        #  25: mov rcx, user(%rip) user at 88
+        #  32: jmpq *stepcb(%rip)  stepcb at 80
         code = bytes([
-            0x80, 0x3D, 0x09, 0x00, 0x00, 0x00, 0x00,
-            0x74, 0x06,
-            0xFF, 0x25, 0x09, 0x00, 0x00, 0x00,
+            0x80, 0x3D, 0x39, 0x00, 0x00, 0x00, 0x00,
+            0x75, 0x0A,
+            0x80, 0x3D, 0x31, 0x00, 0x00, 0x00, 0x00,
+            0x75, 0x07,
             0xC3,
+            0xFF, 0x25, 0x2F, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x0D, 0x38, 0x00, 0x00, 0x00,
+            0xFF, 0x25, 0x2A, 0x00, 0x00, 0x00,
         ])
         page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
         view = ctypes.c_char.from_buffer(page)
         base = ctypes.addressof(view)
         ctypes.memmove(base, code, len(code))
-        ctypes.c_uint64.from_address(base + 24).value = ctypes.cast(enter, ctypes.c_void_p).value
-        flag = ctypes.c_ubyte.from_address(base + 16)
+        ctypes.c_uint64.from_address(base + 72).value = ctypes.cast(enter, ctypes.c_void_p).value
+        flag = ctypes.c_ubyte.from_address(base + 64)
         flag.value = 0
+        step_flag = ctypes.c_ubyte.from_address(base + 65)
+        step_flag.value = 0
         handle = uc_hook_h()
         status = uclib.uc_hook_add(
             self.uc._uch,
@@ -319,6 +335,10 @@ class UnicornCortexM(CpuBackend):
         self._gate_flag = flag
         self._gate_cb = enter
         self._gate_handle = handle
+        self._step_flag = step_flag
+        self._step_flag_addr = base + 65
+        self._step_fn_addr = base + 80
+        self._step_user_addr = base + 88
         return True
 
     def set_insn_step(self, enabled: bool) -> None:

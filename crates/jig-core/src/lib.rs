@@ -23,6 +23,7 @@ type StepFn = unsafe extern "C" fn(u32, *mut c_void);
 type MimoFn = unsafe extern "C" fn(u32, u32, u32, u32, *mut c_void);
 type UartFn = unsafe extern "C" fn(u32, *mut c_void);
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
+type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
 
 #[repr(C)]
 pub struct JigBind {
@@ -42,6 +43,10 @@ pub struct JigBind {
     pub reg_faultmask: u32,
     pub reg_pc: u32,
     pub gate: u64,
+    pub step_gate: u64,
+    pub reg_lr: u32,
+    pub reg_control: u32,
+    pub reg_r0: u32,
 }
 
 #[repr(C)]
@@ -482,6 +487,70 @@ pub extern "C" fn jig_core_set_uart_notify(eng: *mut Engine, enabled: u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn jig_core_set_redirect_cb(eng: *mut Engine, cb: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.redirect = cb;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_step_hook() -> u64 {
+    engine::step_hook_addr()
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_idle(eng: *mut Engine, index: i32, limit: u64, tx_len: u32, quiet: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.set_idle(index, limit, tx_len, quiet);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_idle_get(eng: *mut Engine, tx_len: *mut u32, quiet: *mut u64) {
+    let Some(eng) = engine(eng) else { return };
+    unsafe {
+        if !tx_len.is_null() {
+            *tx_len = eng.idle_tx_len;
+        }
+        if !quiet.is_null() {
+            *quiet = eng.idle_quiet;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_idle_halted(eng: *mut Engine) -> u32 {
+    let Some(eng) = engine(eng) else { return 0 };
+    eng.idle_halted as u32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_exc_counts(eng: *mut Engine, entries: *mut u64, returns: *mut u64) {
+    let Some(eng) = engine(eng) else { return };
+    unsafe {
+        if !entries.is_null() {
+            *entries = eng.exc_entries;
+        }
+        if !returns.is_null() {
+            *returns = eng.exc_returns;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_fault_text(eng: *mut Engine, dst: *mut c_char, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if dst.is_null() || cap == 0 {
+        return eng.fault_text.len() as i32;
+    }
+    let bytes = eng.fault_text.as_bytes();
+    let n = bytes.len().min(cap as usize - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, n);
+        *dst.add(n) = 0;
+    }
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn jig_core_block_pcs(eng: *mut Engine, dst: *mut u32, cap: u32) -> i32 {
     let Some(eng) = engine(eng) else { return -1 };
     eng.copy_block_pcs(dst, cap)
@@ -693,5 +762,6 @@ fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u3
 #[allow(dead_code)]
 fn _abi_types(
     _: MemRead, _: MemWrite, _: RegRead, _: RegWrite, _: HookAdd, _: SlowFn, _: StepFn, _: MimoFn, _: UartFn, _: StopFn,
+    _: RedirectFn,
 ) {
 }

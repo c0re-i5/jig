@@ -35,6 +35,7 @@ pub struct Cbs {
     pub mmio: u64,
     pub step: u64,
     pub uart: u64,
+    pub redirect: u64,
     pub user: *mut c_void,
 }
 
@@ -234,6 +235,24 @@ enum Effect {
     Dma { index: usize, channel: u32, ccr: u32 },
 }
 
+enum ReturnAction {
+    None,
+    Taken,
+    Branch,
+    Fallback,
+}
+
+struct SoftPop {
+    values: [u32; 8],
+    mask: u16,
+    new_sp: u32,
+}
+
+struct ReturnPeek {
+    value: u32,
+    pop: Option<SoftPop>,
+}
+
 pub struct Engine {
     pub cbs: Cbs,
     uc: u64,
@@ -252,6 +271,10 @@ pub struct Engine {
     reg_faultmask: u32,
     reg_pc: u32,
     gate: u64,
+    step_gate: u64,
+    reg_lr: u32,
+    reg_control: u32,
+    reg_r0: u32,
     pub armed: bool,
     pub shadow_live: bool,
     pub shadow_stale: bool,
@@ -322,12 +345,21 @@ pub struct Engine {
     pub trace: std::collections::VecDeque<TraceItem>,
     uart_notify: bool,
     pending_uart_note: Option<u32>,
+    idle_limit: u64,
+    pub idle_quiet: u64,
+    pub idle_tx_len: u32,
+    idle_uart: Option<usize>,
+    pub idle_halted: bool,
+    stepping: bool,
+    pub exc_entries: u64,
+    pub exc_returns: u64,
+    pub fault_text: String,
 }
 
 impl Engine {
     pub fn new() -> Self {
         Self {
-            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, user: std::ptr::null_mut() },
+            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, redirect: 0, user: std::ptr::null_mut() },
             uc: 0,
             mem_read: 0,
             mem_write: 0,
@@ -344,6 +376,10 @@ impl Engine {
             reg_faultmask: 0,
             reg_pc: 0,
             gate: 0,
+            step_gate: 0,
+            reg_lr: 0,
+            reg_control: 0,
+            reg_r0: 0,
             armed: false,
             shadow_live: false,
             shadow_stale: false,
@@ -414,6 +450,15 @@ impl Engine {
             trace: std::collections::VecDeque::new(),
             uart_notify: false,
             pending_uart_note: None,
+            idle_limit: 0,
+            idle_quiet: 0,
+            idle_tx_len: 0,
+            idle_uart: None,
+            idle_halted: false,
+            stepping: false,
+            exc_entries: 0,
+            exc_returns: 0,
+            fault_text: String::new(),
         }
     }
 
@@ -434,6 +479,10 @@ impl Engine {
         self.reg_faultmask = bind.reg_faultmask;
         self.reg_pc = bind.reg_pc;
         self.gate = bind.gate;
+        self.step_gate = bind.step_gate;
+        self.reg_lr = bind.reg_lr;
+        self.reg_control = bind.reg_control;
+        self.reg_r0 = bind.reg_r0;
     }
 
     pub fn configure(&mut self, cfg: &JigConfig) {
@@ -705,6 +754,11 @@ impl Engine {
         self.shadow_stale = false;
         self.trace_total = 0;
         self.trace.clear();
+        self.idle_halted = false;
+        self.exc_entries = 0;
+        self.exc_returns = 0;
+        self.fault_text.clear();
+        self.disarm_step();
     }
 
     pub fn copy_block_pcs(&self, dst: *mut u32, cap: u32) -> i32 {
@@ -1093,25 +1147,43 @@ impl Engine {
             return false;
         }
         self.in_fast_block = false;
+        if self.stepping {
+            self.disarm_step();
+        }
         self.note_it(addr, size);
         if self.use_insn() && !self.block_rejoin {
             return false;
         }
-        if self.many_halts || self.clock_hot || self.uart_hot || self.defer || self.fault || self.it_end != 0 || self.reset_request != 0 {
-            return true;
-        }
         if self.redirect_valid {
+            let landed = addr & !1;
+            if landed == self.redirect_pc {
+                self.redirect_valid = false;
+                self.call_redirect(0, self.redirect_pc);
+            } else {
+                self.call_redirect(2, landed);
+                self.redirect_valid = false;
+                self.emu_stop();
+                return false;
+            }
+        }
+        if self.idle_halted {
+            self.emu_stop();
+            return false;
+        }
+        if self.block_must_yield() {
             return true;
         }
         let Some(ent) = self.lookup_block(addr, size) else { return true };
-        let (n, flags, offs) = {
+        let (n, flags, offs, lens) = {
             let n = ent.n as u32;
             let flags = ent.flags;
             let mut offs = [0u32; MAX_INSNS];
+            let mut lens = [0u16; MAX_INSNS];
             for i in 0..ent.n as usize {
                 offs[i] = addr + ent.off[i] as u32;
+                lens[i] = ent.len[i];
             }
-            (n, flags, offs)
+            (n, flags, offs, lens)
         };
         let mut needs = flags & (FLAG_SENS | FLAG_HALT) != 0 || (self.fpu && flags & FLAG_FP != 0);
         if self.shadow_stale && !needs {
@@ -1124,30 +1196,630 @@ impl Engine {
         if self.retire_budget != UNLIM && n as u64 >= self.retire_budget {
             needs = true;
         }
-        if self.many_halts || self.clock_hot || self.uart_hot || self.defer || self.fault || self.it_end != 0 || self.reset_request != 0 {
+        if self.block_must_yield() {
             needs = true;
         }
         if needs {
+            // A finite retire budget belongs to a Python watcher. Stepping
+            // here would count those instructions without calling it.
+            if self.retire_budget == UNLIM && !self.shadow_stale && self.block_can_step(n, &offs, &lens) {
+                self.clear_step();
+                self.arm_step();
+                return false;
+            }
             return true;
         }
-        if self.would_take() {
-            return true;
-        }
+        // Python aligns, clocks one instruction, then takes a pending
+        // exception before the rest of a straight-line block retires.
+        self.align_stacks();
+        self.clear_step();
         let snap = self.snap_clocks();
         let cycles1 = self.take_cycles(1);
         self.clock_chunk(1, cycles1);
-        if self.would_take() {
-            self.restore_clocks(snap);
-            return true;
+        match self.pending_exception() {
+            Err(()) => {
+                self.restore_clocks(snap);
+                return true;
+            }
+            Ok(Some(exc)) => {
+                if self.try_enter(exc, addr) {
+                    return false;
+                }
+                self.restore_clocks(snap);
+                return true;
+            }
+            Ok(None) => {}
         }
         if n > 1 {
             let rest = self.take_cycles(n - 1);
             self.clock_chunk(n - 1, rest);
         }
-        self.align_stacks();
-        self.clear_step();
-        self.retire(n, &offs);
+        let taken = self.idle_take(n);
+        if taken > 0 {
+            self.retire(taken, &offs);
+        }
+        if self.idle_halted || taken < n {
+            self.emu_stop();
+        }
         false
+    }
+
+    fn block_must_yield(&self) -> bool {
+        self.many_halts || self.clock_hot || self.uart_hot || self.defer || self.fault || self.it_end != 0 || self.reset_request != 0
+    }
+
+    pub fn set_idle(&mut self, index: i32, limit: u64, tx_len: u32, quiet: u64) {
+        self.idle_halted = false;
+        if index < 0 || limit == 0 {
+            self.idle_uart = None;
+            self.idle_limit = 0;
+            return;
+        }
+        let index = index as usize;
+        if !matches!(self.devs.get(index), Some(Dev::Usart(_))) {
+            self.idle_uart = None;
+            self.idle_limit = 0;
+            return;
+        }
+        self.idle_uart = Some(index);
+        self.idle_limit = limit;
+        self.idle_tx_len = tx_len;
+        self.idle_quiet = quiet;
+    }
+
+    /// How many of ``count`` retired instructions run before the UART idle halt.
+    ///
+    /// Matches ``_ExecQuiet.consume_span``: a TX-length change consumes one
+    /// instruction and resets quiet time, a non-empty RX clears it, and an
+    /// empty line stops on the instruction that reaches ``idle``.
+    fn idle_take(&mut self, count: u32) -> u32 {
+        if self.idle_halted {
+            return 0;
+        }
+        if self.idle_limit == 0 || count == 0 {
+            return count;
+        }
+        let Some((tx_len, rx_empty)) = self.idle_view() else {
+            return count;
+        };
+        if tx_len != self.idle_tx_len {
+            self.idle_tx_len = tx_len;
+            self.idle_quiet = 0;
+            if count == 1 {
+                return 1;
+            }
+            return 1 + self.idle_take(count - 1);
+        }
+        if !rx_empty {
+            self.idle_quiet = 0;
+            return count;
+        }
+        let mut need = self.idle_limit.saturating_sub(self.idle_quiet);
+        if need == 0 {
+            need = 1;
+        }
+        if (count as u64) < need {
+            self.idle_quiet += count as u64;
+            return count;
+        }
+        self.idle_quiet += need;
+        self.idle_halted = true;
+        need as u32
+    }
+
+    fn idle_view(&self) -> Option<(u32, bool)> {
+        let index = self.idle_uart?;
+        match self.devs.get(index) {
+            Some(Dev::Usart(uart)) => Some((uart.tx.len() as u32, uart.rx.is_empty())),
+            _ => None,
+        }
+    }
+
+    fn block_can_step(&self, n: u32, pcs: &[u32; MAX_INSNS], lens: &[u16; MAX_INSNS]) -> bool {
+        if self.step_gate == 0 || self.fpu || self.reg_r0 == 0 || self.reg_lr == 0 || self.reg_control == 0 {
+            return false;
+        }
+        let mut any = false;
+        for i in 0..n as usize {
+            let pc = pcs[i];
+            let size = lens[i] as u32;
+            let Some(first) = self.read_u16(pc) else { return false };
+            let (second, has_second) = if size >= 4 {
+                (self.read_u16(pc.wrapping_add(2)).unwrap_or(0), true)
+            } else {
+                (0, false)
+            };
+            if !sensitive(first, has_second, second) {
+                continue;
+            }
+            if is_return_candidate(first) {
+                any = true;
+                continue;
+            }
+            return false;
+        }
+        any
+    }
+
+    pub fn on_native_insn(&mut self, addr: u32, size: u32) {
+        if !self.armed || !self.stepping {
+            return;
+        }
+        let addr = addr & !1;
+        if self.idle_halted || self.fault {
+            self.disarm_step();
+            self.emu_stop();
+            return;
+        }
+        self.align_stacks();
+        if self.max_instructions != 0 && self.instructions >= self.max_instructions {
+            self.disarm_step();
+            self.emu_stop();
+            return;
+        }
+        if self.reset_request != 0 || self.it_end != 0 {
+            self.disarm_step();
+            self.call_slow(addr as u64, size);
+            return;
+        }
+        let snap = self.snap_clocks();
+        let cycles = self.take_cycles(1);
+        self.clock_chunk(1, cycles);
+        match self.pending_exception() {
+            Err(()) => {
+                self.restore_clocks(snap);
+                self.disarm_step();
+                self.call_slow(addr as u64, size);
+                return;
+            }
+            Ok(Some(exc)) => {
+                if self.try_enter(exc, addr) {
+                    self.disarm_step();
+                    return;
+                }
+                self.restore_clocks(snap);
+                self.disarm_step();
+                self.call_slow(addr as u64, size);
+                return;
+            }
+            Ok(None) => {}
+        }
+        match self.consume_return(addr) {
+            ReturnAction::Taken => {
+                self.disarm_step();
+                return;
+            }
+            ReturnAction::Fallback => {
+                self.restore_clocks(snap);
+                self.disarm_step();
+                self.call_slow(addr as u64, size);
+                return;
+            }
+            ReturnAction::Branch => {
+                let taken = self.idle_take(1);
+                if taken == 1 {
+                    self.retire_one(addr);
+                }
+                self.disarm_step();
+                if self.idle_halted {
+                    self.emu_stop();
+                }
+                return;
+            }
+            ReturnAction::None => {}
+        }
+        let taken = self.idle_take(1);
+        if taken == 1 {
+            self.retire_one(addr);
+        }
+        if self.idle_halted {
+            self.disarm_step();
+            self.emu_stop();
+        }
+    }
+
+    fn retire_one(&mut self, pc: u32) {
+        self.note_retired(pc);
+        self.instructions += 1;
+        self.shadow_live = true;
+        if self.retire_budget != UNLIM {
+            self.retire_budget = self.retire_budget.saturating_sub(1);
+            self.retire_consumed += 1;
+        }
+    }
+
+    fn try_enter(&mut self, exc: i32, return_pc: u32) -> bool {
+        if self.fpu || self.reg_control == 0 || self.reg_lr == 0 || self.reg_r0 == 0 {
+            return false;
+        }
+        if !(0..272).contains(&exc) || self.active[exc as usize] != 0 {
+            return false;
+        }
+        let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
+        let Some(control) = self.r32(self.reg_control) else { return false };
+        let Some(r0) = self.gpr(0) else { return false };
+        let Some(r1) = self.gpr(1) else { return false };
+        let Some(r2) = self.gpr(2) else { return false };
+        let Some(r3) = self.gpr(3) else { return false };
+        let Some(r12) = self.gpr(12) else { return false };
+        let Some(lr) = self.gpr(14) else { return false };
+        let ipsr = xpsr & 0x1FF;
+        let in_handler = ipsr != 0;
+        let use_psp = !in_handler && (control & 2) != 0;
+        let exc_lr = if in_handler {
+            0xFFFFFFF1
+        } else if use_psp {
+            0xFFFFFFFD
+        } else {
+            0xFFFFFFF9
+        };
+        let bank = if use_psp { self.reg_psp } else { self.reg_msp };
+        let Some(raw_sp) = self.r32(bank) else { return false };
+        let bank_sp = raw_sp & !3;
+        let vector_addr = self.vtor.wrapping_add((exc as u32).wrapping_mul(4));
+        let Some(vector) = self.read_u32(vector_addr) else { return false };
+        if vector & 1 == 0 {
+            return false;
+        }
+        let align = if self.ccr & (1 << 9) != 0 && bank_sp & 4 != 0 { 1u32 } else { 0 };
+        let frame = bank_sp.wrapping_sub(align.wrapping_mul(4).wrapping_add(32));
+        let stacked = (xpsr & !(1 << 9)) | (align << 9);
+        let mut blob = [0u8; 32];
+        for (slot, word) in [r0, r1, r2, r3, r12, lr, return_pc & !1, stacked].into_iter().enumerate() {
+            blob[slot * 4..slot * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        if !self.write_bytes(frame, &blob) {
+            return false;
+        }
+        let Some(msp_now) = self.r32(self.reg_msp) else { return false };
+        let handler_sp = if use_psp { msp_now & !3 } else { frame };
+        if use_psp {
+            if !self.w_reg(self.reg_psp, frame) {
+                return false;
+            }
+        } else if !self.w_reg(self.reg_msp, frame) {
+            return false;
+        }
+        if !self.w_reg(self.reg_control, control & !2) {
+            return false;
+        }
+        if !self.w_reg(self.reg_msp, handler_sp) || !self.w_reg(self.reg_sp, handler_sp) {
+            return false;
+        }
+        let new_xpsr = (xpsr & !0x1FF & !(ITSTATE as u32)) | (1 << 24) | ((exc as u32) & 0x1FF);
+        if !self.w_reg(self.reg_xpsr, new_xpsr) || !self.w_reg(self.reg_lr, exc_lr) {
+            return false;
+        }
+        self.active[exc as usize] = 1;
+        self.clear_exc_pending(exc);
+        self.refresh_handler();
+        self.it_end = 0;
+        self.shadow_live = true;
+        self.exc_entries += 1;
+        self.redirect_to(vector & !1);
+        true
+    }
+
+    fn consume_return(&mut self, addr: u32) -> ReturnAction {
+        let Some(first) = self.read_u16(addr) else { return ReturnAction::None };
+        if !is_return_candidate(first) {
+            return ReturnAction::None;
+        }
+        let peeked = if first & 0xFE00 == 0xBC00 && first & 0x0100 != 0 {
+            match self.peek_pop(first) {
+                Ok(Some(pop)) => Some(pop),
+                Ok(None) => return ReturnAction::Branch,
+                Err(()) => return ReturnAction::Fallback,
+            }
+        } else {
+            let rm = ((first >> 3) & 0xF) as u32;
+            match self.gpr(rm) {
+                Some(value) => Some(ReturnPeek { value, pop: None }),
+                None => return ReturnAction::Fallback,
+            }
+        };
+        let Some(peek) = peeked else { return ReturnAction::Branch };
+        if !looks_like_exc_return(peek.value) {
+            return ReturnAction::Branch;
+        }
+        let Some(ipsr) = self.r32(self.reg_xpsr).map(|v| v & 0x1FF) else { return ReturnAction::Fallback };
+        if ipsr == 0 {
+            self.fail_return("EXC_RETURN used outside handler mode");
+            return ReturnAction::Taken;
+        }
+        if let Some(reason) = exc_return_error(peek.value, self.fpu) {
+            self.fail_return(&reason);
+            return ReturnAction::Taken;
+        }
+        if !self.exception_return(peek.value, peek.pop.as_ref()) {
+            return ReturnAction::Fallback;
+        }
+        ReturnAction::Taken
+    }
+
+    fn peek_pop(&mut self, first: u16) -> Result<Option<ReturnPeek>, ()> {
+        let mut regs = [0u8; 9];
+        let mut n = 0usize;
+        for i in 0..8 {
+            if first & (1 << i) != 0 {
+                regs[n] = i as u8;
+                n += 1;
+            }
+        }
+        regs[n] = 15;
+        n += 1;
+        let Some(sp) = self.r32(self.reg_sp) else { return Err(()) };
+        let sp = sp & !3;
+        let mut values = [0u32; 8];
+        let mut mask = 0u16;
+        for slot in 0..n {
+            let reg = regs[slot];
+            let Some(word) = self.read_u32(sp.wrapping_add((slot as u32) * 4)) else { return Err(()) };
+            if reg == 15 {
+                let pop = SoftPop { values, mask, new_sp: sp.wrapping_add((n as u32) * 4) };
+                return Ok(Some(ReturnPeek { value: word, pop: Some(pop) }));
+            }
+            values[reg as usize] = word;
+            mask |= 1 << reg;
+        }
+        Ok(None)
+    }
+
+    fn exception_return(&mut self, exc_return: u32, pop: Option<&SoftPop>) -> bool {
+        if self.fpu && exc_return & 0x10 == 0 {
+            return false;
+        }
+        let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
+        let current = xpsr & 0x1FF;
+        if current == 0 {
+            self.fail_return("EXC_RETURN used outside handler mode");
+            return true;
+        }
+        let to_thread = exc_return & 0x8 != 0;
+        let to_psp = exc_return & 0x4 != 0;
+        if to_thread && self.ccr & 1 == 0 {
+            let other = self.active.iter().enumerate().find(|(exc, flag)| **flag != 0 && *exc as u32 != current).map(|(exc, _)| exc);
+            if let Some(other) = other {
+                self.fail_return(&format!("exception return to thread while exception {other} is still active"));
+                return true;
+            }
+        }
+        let bank = if to_psp { self.reg_psp } else { self.reg_msp };
+        let Some(bank_sp) = self.r32(bank) else { return false };
+        let mut frame_sp = bank_sp & !3;
+        if let Some(pop) = pop {
+            // The software pop runs before the hardware unstack. In handler
+            // mode that writeback lands on MSP, which is the frame bank for
+            // the common EXC_RETURN values.
+            if !to_psp {
+                frame_sp = pop.new_sp & !3;
+            }
+        }
+        let Some(blob) = self.read_bytes(frame_sp, 32) else {
+            self.fail_return(&format!("exception return could not unstack at {frame_sp:#x}"));
+            return true;
+        };
+        let mut words = [0u32; 8];
+        for i in 0..8 {
+            words[i] = u32::from_le_bytes(blob[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let stacked = words[7];
+        if stacked & (1 << 24) == 0 {
+            self.fail_return("exception return stacked xPSR.T is clear");
+            return true;
+        }
+        if let Some(pop) = pop {
+            for reg in 0..8u32 {
+                if pop.mask & (1 << reg) != 0 && !self.w_gpr(reg, pop.values[reg as usize]) {
+                    return false;
+                }
+            }
+            if !self.write_sp(pop.new_sp) {
+                return false;
+            }
+        }
+        let new_sp = frame_sp.wrapping_add(32).wrapping_add(if stacked & (1 << 9) != 0 { 4 } else { 0 });
+        for (reg, value) in [(0u32, words[0]), (1, words[1]), (2, words[2]), (3, words[3]), (12, words[4]), (14, words[5])] {
+            if !self.w_gpr(reg, value) {
+                return false;
+            }
+        }
+        if (current as usize) < self.active.len() {
+            self.active[current as usize] = 0;
+        }
+        if current != 2 && !self.w_reg(self.reg_faultmask, 0) {
+            return false;
+        }
+        let Some(saved_msp) = self.r32(self.reg_msp) else { return false };
+        let new_xpsr = (stacked & !(1 << 9)) | (1 << 24);
+        if !self.w_reg(self.reg_xpsr, new_xpsr) {
+            return false;
+        }
+        let Some(mut control) = self.r32(self.reg_control) else { return false };
+        if to_psp {
+            control |= 2;
+            if !self.w_reg(self.reg_psp, new_sp) || !self.w_reg(self.reg_control, control) || !self.w_reg(self.reg_sp, new_sp) {
+                return false;
+            }
+            if self.r32(self.reg_msp).unwrap_or(saved_msp) != (saved_msp & !3) && !self.w_reg(self.reg_msp, saved_msp) {
+                return false;
+            }
+        } else {
+            control &= !2;
+            if !self.w_reg(self.reg_control, control) || !self.w_reg(self.reg_msp, new_sp) || !self.w_reg(self.reg_sp, new_sp) {
+                return false;
+            }
+        }
+        self.refresh_handler();
+        self.shadow_live = true;
+        self.exc_returns += 1;
+        self.redirect_to(words[6] & !1);
+        true
+    }
+
+    fn fail_return(&mut self, text: &str) {
+        self.fault = true;
+        self.fault_text = text.to_string();
+        self.emu_stop();
+    }
+
+    fn clear_exc_pending(&mut self, exc: i32) {
+        match exc {
+            2 => self.nmi = false,
+            14 => self.pendsv = false,
+            15 => self.systick_nvic = false,
+            n if n >= 16 => self.set_ext_pending((n - 16) as usize, false),
+            _ => {}
+        }
+    }
+
+    fn refresh_handler(&mut self) {
+        self.in_handler = self.active.iter().any(|flag| *flag != 0);
+    }
+
+    fn redirect_to(&mut self, pc: u32) {
+        let pc = pc & !1;
+        self.redirect_valid = true;
+        self.redirect_pc = pc;
+        self.call_redirect(1, pc);
+        let _ = self.write_thumb_pc(pc);
+    }
+
+    fn write_thumb_pc(&mut self, pc: u32) -> bool {
+        let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
+        if !self.w_reg(self.reg_xpsr, xpsr | (1 << 24)) {
+            return false;
+        }
+        self.reg_write(self.reg_pc, ((pc & !1) | 1) as u64)
+    }
+
+    fn write_sp(&mut self, value: u32) -> bool {
+        let value = value & !3;
+        let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
+        let Some(control) = self.r32(self.reg_control) else { return false };
+        if !self.w_reg(self.reg_sp, value) {
+            return false;
+        }
+        if xpsr & 0x1FF == 0 && control & 2 != 0 {
+            self.w_reg(self.reg_psp, value)
+        } else {
+            self.w_reg(self.reg_msp, value)
+        }
+    }
+
+    fn gpr(&self, index: u32) -> Option<u32> {
+        let reg = match index {
+            0..=12 => self.reg_r0.wrapping_add(index),
+            13 => self.reg_sp,
+            14 => self.reg_lr,
+            15 => self.reg_pc,
+            _ => return None,
+        };
+        if reg == 0 {
+            return None;
+        }
+        self.r32(reg)
+    }
+
+    fn w_gpr(&mut self, index: u32, value: u32) -> bool {
+        match index {
+            13 => self.write_sp(value),
+            15 => self.write_thumb_pc(value),
+            _ => {
+                let Some(reg) = (match index {
+                    0..=12 => Some(self.reg_r0.wrapping_add(index)),
+                    14 => Some(self.reg_lr),
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                if reg == 0 {
+                    return false;
+                }
+                self.w_reg(reg, value)
+            }
+        }
+    }
+
+    fn r32(&self, reg: u32) -> Option<u32> {
+        self.reg_read(reg).map(|value| value as u32)
+    }
+
+    fn w_reg(&mut self, reg: u32, value: u32) -> bool {
+        let value = if reg == self.reg_sp || reg == self.reg_msp || reg == self.reg_psp {
+            value & !3
+        } else {
+            value
+        };
+        self.reg_write(reg, value as u64)
+    }
+
+    fn read_u16(&self, addr: u32) -> Option<u16> {
+        let bytes = self.read_bytes(addr, 2)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn read_u32(&self, addr: u32) -> Option<u32> {
+        let bytes = self.read_bytes(addr, 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    fn read_bytes(&self, addr: u32, size: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; size];
+        if !self.mem_read(addr as u64, buf.as_mut_ptr() as *mut c_void, size) {
+            return None;
+        }
+        Some(buf)
+    }
+
+    fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if !self.mem_write(addr as u64, bytes.as_ptr() as *const c_void, bytes.len()) {
+            return false;
+        }
+        self.mark_dirty(addr, bytes.len() as u32);
+        true
+    }
+
+    fn arm_step(&mut self) {
+        if self.step_gate == 0 {
+            return;
+        }
+        self.stepping = true;
+        unsafe { *(self.step_gate as *mut u8) = 1 };
+    }
+
+    fn disarm_step(&mut self) {
+        self.stepping = false;
+        if self.step_gate != 0 {
+            unsafe { *(self.step_gate as *mut u8) = 0 };
+        }
+    }
+
+    fn emu_stop(&self) {
+        if self.emu_stop == 0 || self.uc == 0 {
+            return;
+        }
+        let stop: super::StopFn = unsafe { std::mem::transmute(self.emu_stop) };
+        unsafe { stop(self.uc as *mut c_void); }
+    }
+
+    fn call_slow(&self, address: u64, size: u32) {
+        if self.cbs.slow == 0 {
+            return;
+        }
+        let slow: super::SlowFn = unsafe { std::mem::transmute(self.cbs.slow) };
+        unsafe { slow(address, size, self.cbs.user) };
+    }
+
+    fn call_redirect(&self, kind: u32, pc: u32) {
+        if self.cbs.redirect == 0 {
+            return;
+        }
+        let cb: super::RedirectFn = unsafe { std::mem::transmute(self.cbs.redirect) };
+        unsafe { cb(kind, pc, self.cbs.user) };
     }
 
     pub fn on_mmio_read(&mut self, addr: u32, size: u32) -> Option<u32> {
@@ -1303,14 +1975,16 @@ impl Engine {
         self.rx_ranges.iter().any(|(base, stop)| addr >= *base && end <= *stop)
     }
 
-    fn would_take(&mut self) -> bool {
+    /// `Err` means a register read failed and Python should take the block.
+    /// `Ok(Some)` is the exception entry would take. `Ok(None)` stays in thread.
+    fn pending_exception(&mut self) -> Result<Option<i32>, ()> {
         if !self.any_actionable() {
-            return false;
+            return Ok(None);
         }
-        let Some(primask) = self.reg_read(self.reg_primask) else { return true };
-        let Some(basepri) = self.reg_read(self.reg_basepri) else { return true };
-        let Some(faultmask) = self.reg_read(self.reg_faultmask) else { return true };
-        let Some(xpsr) = self.reg_read(self.reg_xpsr) else { return true };
+        let Some(primask) = self.reg_read(self.reg_primask) else { return Err(()) };
+        let Some(basepri) = self.reg_read(self.reg_basepri) else { return Err(()) };
+        let Some(faultmask) = self.reg_read(self.reg_faultmask) else { return Err(()) };
+        let Some(xpsr) = self.reg_read(self.reg_xpsr) else { return Err(()) };
         let mut priority = 256i32;
         if self.active.iter().any(|b| *b != 0) {
             for exc in 0..272 {
@@ -1367,7 +2041,7 @@ impl Engine {
                 best_sub = sub;
             }
         }
-        best_exc >= 0
+        if best_exc >= 0 { Ok(Some(best_exc)) } else { Ok(None) }
     }
 
     fn consider_exc(&self, exc: i32, pending: bool, priority: i32, best_exc: &mut i32, best_group: &mut i32, best_sub: &mut i32) {
@@ -2515,6 +3189,39 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
     true
 }
 
+fn is_return_candidate(first: u16) -> bool {
+    if first & 0xFF87 == 0x4700 || first & 0xFF87 == 0x4780 || first & 0xFF87 == 0x4687 {
+        return true;
+    }
+    first & 0xFE00 == 0xBC00 && first & 0x0100 != 0
+}
+
+fn looks_like_exc_return(value: u32) -> bool {
+    value & 0xF000_0000 == 0xF000_0000
+}
+
+fn exc_return_error(value: u32, fpu: bool) -> Option<String> {
+    if value & 0xFFFF_FFE0 != 0xFFFF_FFE0 {
+        return Some(format!("invalid EXC_RETURN {value:#x}"));
+    }
+    if value & 0x10 == 0 {
+        if fpu {
+            // Extended frame: the block hook leaves this to Python.
+            return None;
+        }
+        return Some(
+            "EXC_RETURN requests an extended floating-point stack frame, which is not modeled".to_string(),
+        );
+    }
+    if value & 1 == 0 || value & 2 != 0 {
+        return Some(format!("invalid EXC_RETURN {value:#x}"));
+    }
+    if value & 8 == 0 && value & 4 != 0 {
+        return Some(format!("invalid EXC_RETURN {value:#x}"));
+    }
+    None
+}
+
 fn sensitive(first: u16, has_second: bool, second: u16) -> bool {
     if first == 0xBF20 || first == 0xBF30 || first & 0xFF00 == 0xDF00 { return true; }
     if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { return true; }
@@ -3305,6 +4012,18 @@ impl DwtDev {
     }
 }
 
+pub fn step_hook_addr() -> u64 {
+    on_step as usize as u64
+}
+
+extern "C" fn on_step(_uc: *mut c_void, address: u64, size: u32, user: *mut c_void) {
+    if user.is_null() {
+        return;
+    }
+    let eng = user as *mut Engine;
+    unsafe { (*eng).on_native_insn(address as u32, size) };
+}
+
 extern "C" fn on_block(_uc: *mut c_void, address: u64, size: u32, user: *mut c_void) {
     if user.is_null() { return; }
     let eng = user as *mut Engine;
@@ -3386,4 +4105,75 @@ extern "C" fn on_ram(_uc: *mut c_void, _access: i32, address: u64, size: i32, _v
     if user.is_null() || size <= 0 { return; }
     let eng = user as *mut Engine;
     unsafe { (*eng).mark_dirty(address as u32, size as u32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usart(rx: &[u8], tx: &[u8]) -> Engine {
+        let mut eng = Engine::new();
+        let info = JigUsartInfo {
+            base: 0x4001_3800,
+            size: 0x400,
+            data_off: 4,
+            status_off: 0,
+            tx_empty: 0x80,
+            tx_complete: 0x40,
+            rx_ready: 0x20,
+            rx_irq: 37,
+            rx_level: 1,
+            cr1_off: 0x0C,
+            txeie: 0x80,
+            tcie: 0x40,
+            tx_irq: 37,
+            tx_model: 0,
+        };
+        let index = eng.add_usart(&info);
+        if let Dev::Usart(uart) = &mut eng.devs[index] {
+            uart.rx.extend_from_slice(rx);
+            uart.tx.extend_from_slice(tx);
+        }
+        eng.set_idle(index as i32, 4, tx.len() as u32, 0);
+        eng
+    }
+
+    #[test]
+    fn idle_span_matches_the_quiet_hook() {
+        let mut eng = usart(&[1, 2], &[]);
+        assert_eq!(eng.idle_take(10), 10);
+        assert_eq!(eng.idle_quiet, 0);
+        assert!(!eng.idle_halted);
+        if let Dev::Usart(uart) = &mut eng.devs[eng.idle_uart.unwrap()] {
+            uart.rx.clear();
+        }
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        assert_eq!(eng.idle_take(4), 1);
+        assert!(eng.idle_halted);
+        assert_eq!(eng.idle_quiet, 4);
+    }
+
+    #[test]
+    fn idle_span_resets_on_tx_then_counts_the_rest() {
+        let mut eng = usart(&[], &[9]);
+        eng.idle_quiet = 2;
+        if let Dev::Usart(uart) = &mut eng.devs[eng.idle_uart.unwrap()] {
+            uart.tx.push(8);
+        }
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_tx_len, 2);
+        assert_eq!(eng.idle_quiet, 2);
+        assert!(!eng.idle_halted);
+    }
+
+    #[test]
+    fn basic_exc_return_values_are_accepted() {
+        for value in [0xFFFFFFF1u32, 0xFFFFFFF9, 0xFFFFFFFD] {
+            assert!(looks_like_exc_return(value));
+            assert!(exc_return_error(value, false).is_none());
+        }
+        let extended = exc_return_error(0xFFFFFFE9, false).unwrap();
+        assert!(extended.contains("extended floating-point"));
+    }
 }

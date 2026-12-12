@@ -207,3 +207,190 @@ def test_mmio_scan_is_much_faster_than_main(monkeypatch):
     assert rust["coverage"] == python["coverage"]
     assert rust["sram"] == python["sram"]
     assert rust["elapsed"] * 10 < python["elapsed"]
+
+
+# Interrupt-driven STM32F103 / GD32F103 shape: USART1 RXNE (IRQ 37), TIM2
+# (IRQ 28), and SysTick. The ISR drains DR into SRAM and returns with
+# ``bx lr``. ``idle_instructions`` halts once RX is empty and TX stays quiet.
+_IRQ = """
+        .word 0x20010000
+        .thumb_word reset
+        .zero 52
+        .thumb_word systick_isr
+        .zero 112
+        .thumb_word tim2_isr
+        .zero 32
+        .thumb_word usart1_isr
+reset:
+        movw r0, #0xE100
+        movt r0, #0xE000
+        movs r1, #1
+        lsls r1, r1, #28
+        str r1, [r0, #0]
+        movs r1, #1
+        lsls r1, r1, #5
+        str r1, [r0, #4]
+        movw r0, #0x0000
+        movt r0, #0x4000
+        movs r1, #0
+        str r1, [r0, #40]
+        movs r1, #49
+        str r1, [r0, #44]
+        movs r1, #1
+        str r1, [r0, #12]
+        str r1, [r0, #0]
+        movw r0, #0xE010
+        movt r0, #0xE000
+        movs r1, #80
+        str r1, [r0, #4]
+        movs r1, #0
+        str r1, [r0, #8]
+        movs r1, #7
+        str r1, [r0, #0]
+        movw r0, #0x0400
+        movt r0, #0x2000
+        movw r1, #0x0000
+        movt r1, #0x2000
+        str r0, [r1, #0]
+        cpsie i
+        b loop
+loop:
+        b loop
+usart1_isr:
+        movw r0, #0x3804
+        movt r0, #0x4001
+        ldr r1, [r0, #0]
+        movw r2, #0x0000
+        movt r2, #0x2000
+        ldr r3, [r2, #0]
+        str r1, [r3, #0]
+        adds r3, #4
+        str r3, [r2, #0]
+        bx lr
+systick_isr:
+        movw r0, #0x0004
+        movt r0, #0x2000
+        ldr r1, [r0, #0]
+        adds r1, #1
+        str r1, [r0, #0]
+        bx lr
+tim2_isr:
+        movw r0, #0x0000
+        movt r0, #0x4000
+        movs r1, #0
+        str r1, [r0, #16]
+        movw r0, #0x0008
+        movt r0, #0x2000
+        ldr r1, [r0, #0]
+        adds r1, #1
+        str r1, [r0, #0]
+        bx lr
+"""
+
+
+def _irq_machine(monkeypatch, *, rust: bool):
+    from rehost.fuzz import PersistentHarness
+
+    monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+    monkeypatch.setenv("JIG_NATIVE_BLOCK", "0" if not rust else "1")
+    image, _labels = assemble_image(_IRQ, base=0x08000000)
+    config = parse_config(
+        {
+            "name": "irq-idle",
+            "arch": "cortex-m",
+            "chip": "stm32f103",
+            "chip_config": {"sram_kb": 64, "flash_kb": 64},
+            "clock": {"cpu_hz": 72_000_000},
+            "boot": {"mode": "vector", "vector_base": 0x08000000},
+            "run": {
+                "execution": "block",
+                "block_rejoin": True,
+                "timeout_ms": 0,
+                "max_instructions": 30000,
+                "halt_on_bkpt": True,
+                "trace_limit": 0,
+            },
+            "unmapped": {"action": "log", "read_default": 0, "log": False},
+            "fuzz": {
+                "mode": "uart",
+                "uart": {"name": "usart1", "max_size": 256},
+                "checkpoint": {"mode": "boot"},
+                "exec": {"max_instructions": 30000, "idle_instructions": 4000},
+                "hang_on_limit": False,
+            },
+        }
+    )
+    machine = Machine(config)
+    machine.load_image(image, base=0x08000000)
+    machine.boot()
+    machine.attach_coverage(CoverageMap())
+    return machine, PersistentHarness(machine)
+
+
+def _irq_observe(machine, harness) -> dict:
+    started = time.perf_counter()
+    result = harness.exec_one(bytes(range(256)))
+    elapsed = time.perf_counter() - started
+    native = machine._native
+    entries = returns = 0
+    if native is not None and type(native).__name__ == "RustEngine":
+        got_e = ctypes_counts(native)
+        entries, returns = got_e
+    return {
+        "status": result.status,
+        "detail": result.detail,
+        "instructions": result.instructions,
+        "pc": result.pc & ~1,
+        "tx": bytes(machine.peripheral("usart1").tx),
+        "head": machine.read_memory(0x20000000, 16),
+        "buf": machine.read_memory(0x20000400, 256 * 4),
+        "coverage": machine._coverage_map.snapshot_bytes(),
+        "recent": (tuple(machine._recent_pcs), tuple(machine._recent_edges)),
+        "elapsed": elapsed,
+        "slow": 0 if native is None else int(getattr(native, "slow_trips", 0)),
+        "defer": False if native is None else bool(getattr(native, "defer_used", False)),
+        "entries": entries,
+        "returns": returns,
+        "native": type(native).__name__ if native is not None else None,
+    }
+
+
+def ctypes_counts(native) -> tuple[int, int]:
+    import ctypes
+
+    entries = ctypes.c_uint64()
+    returns = ctypes.c_uint64()
+    native.lib.jig_core_exc_counts(native.handle, ctypes.byref(entries), ctypes.byref(returns))
+    return int(entries.value), int(returns.value)
+
+
+def test_irq_idle_matches_python_and_stays_in_rust(monkeypatch):
+    """30k-instruction USART RXNE run with idle_instructions stays in Rust.
+
+    Pure Python pays a full device flush on every exception entry and
+    EXC_RETURN, and the quiet-idle hook used to force defer on every block.
+    """
+    _require_rust()
+    python_m, python_h = _irq_machine(monkeypatch, rust=False)
+    python = _irq_observe(python_m, python_h)
+    rust_m, rust_h = _irq_machine(monkeypatch, rust=True)
+    rust = _irq_observe(rust_m, rust_h)
+    print(
+        f"\nirq-idle 256-byte RX: "
+        f"python {python['elapsed']*1000:.1f} ms ({1/python['elapsed']:.2f} exec/s), "
+        f"rust {rust['elapsed']*1000:.1f} ms ({1/rust['elapsed']:.1f} exec/s), "
+        f"slow {rust['slow']} defer {rust['defer']} "
+        f"entries {rust['entries']} returns {rust['returns']} "
+        f"insns {rust['instructions']}"
+    )
+    assert rust["native"] == "RustEngine"
+    assert rust["status"] == python["status"] == "halted"
+    assert rust["detail"] == python["detail"]
+    assert "rx empty and tx quiet for 4000 instructions" in rust["detail"]
+    for key in ("instructions", "pc", "tx", "head", "buf", "coverage", "recent"):
+        assert rust[key] == python[key], key
+    assert rust["defer"] is False
+    assert rust["slow"] == 0
+    assert rust["entries"] > 256
+    assert rust["returns"] > 256
+    assert rust["elapsed"] * 15 < python["elapsed"]
