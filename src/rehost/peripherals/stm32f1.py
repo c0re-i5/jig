@@ -778,6 +778,10 @@ class DmaF1(RegFile):
 
     def restore_state(self, state: dict[str, Any]) -> None:
         super().restore_state(state)
+        # The copy finishes inside the enabling write, so a restored image is
+        # never inside ``_start``. A stale ``_busy`` would turn the next EN
+        # into a transfer error.
+        self._busy = False
         self._mark()
 
     def debug_lines(self) -> list[str]:

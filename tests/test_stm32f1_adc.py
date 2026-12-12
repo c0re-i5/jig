@@ -469,27 +469,29 @@ def test_firmware_calibration_poll_reaches_the_programmed_sample(chip, chip_conf
     assert not machine.read_mmio(ADC1 + SR, 4) & EOC
 
 
-# Straight-line init for a silent controller: program DMA1 channel 1, enable
-# SysTick, then start a two-channel ADC scan and consume the first sample.
-# SysTick is armed before the conversion so the instruction that follows the
-# DR read is ``ready`` itself: the checkpoint stops before that instruction
-# is clocked, with EOC clear and the second channel still waiting.
-# dma1/dma2 are sticky ``stm32_mmio`` windows (F1 has no separate DMA
-# behavior). Their cells, the ADC scan cursor, and SysTick have to come
-# back on every harness restore.
+# Straight-line init for a silent controller. DMA1 channel 1 copies one word
+# from 0x20000100 to 0x20000110 (memory-to-memory). EN is written last, so the
+# transfer runs and normal mode clears EN, leaves CNDTR at 0, and sets TCIF.
+# SysTick is armed before the ADC conversion so the instruction after the DR
+# read is ``ready``: the checkpoint stops before that instruction is clocked,
+# with EOC clear and the second channel still waiting.
 _WARM_F1 = """
+        movw r2, #0x0100
+        movt r2, #0x2000
+        movw r1, #0x00A5
+        str r1, [r2]
         movw r0, #0x0000
         movt r0, #0x4002
-        movs r1, #0x11
-        str r1, [r0, #8]
-        movs r1, #4
-        str r1, [r0, #12]
-        movw r1, #0x244C
-        movt r1, #0x4001
-        str r1, [r0, #16]
         movw r1, #0x0100
         movt r1, #0x2000
+        str r1, [r0, #16]
+        movw r1, #0x0110
+        movt r1, #0x2000
         str r1, [r0, #20]
+        movs r1, #1
+        str r1, [r0, #12]
+        movw r1, #0x4AC3
+        str r1, [r0, #8]
         movw r0, #0xE010
         movt r0, #0xE000
         movw r1, #0x00FF
@@ -512,6 +514,10 @@ _WARM_F1 = """
 ready:
         b ready
 """
+
+# EN | TCIE | PINC | MINC | PSIZE=word | MSIZE=word | MEM2MEM, then EN clears.
+_DMA_CCR_DONE = 0x4AC2
+_DMA_ISR_TC = 0x3
 
 _DMA1 = 0x40020000
 _FLASH = 0x08000000
@@ -568,10 +574,14 @@ def test_instructions_checkpoint_restores_f1_dma_adc_and_systick():
     dma = machine.peripheral("dma1")
     adc = machine.peripheral("adc1")
     systick = machine.peripheral("systick")
-    assert dma.cells[0x08] == 0x11
-    assert dma.cells[0x0C] == 4
-    assert dma.cells[0x10] == ADC1 + DR
-    assert dma.cells[0x14] == 0x20000100
+    # Normal mode ran the copy when EN rose and then cleared EN.
+    assert dma.cells[0x08] == _DMA_CCR_DONE
+    assert dma.cells[0x0C] == 0
+    assert dma.cells[0x10] == 0x20000100
+    assert dma.cells[0x14] == 0x20000110
+    assert dma.cells.get(0, 0) == _DMA_ISR_TC
+    assert machine.read_u32(0x20000110) == 0xA5
+    assert 11 in machine.backend.pending_irqs
     assert machine.peripheral("dma2").cells.get(0x08, 0) == 0
     assert adc._armed is True
     assert adc._sequence == [1, 2]
@@ -585,6 +595,10 @@ def test_instructions_checkpoint_restores_f1_dma_adc_and_systick():
 
     def scribble() -> None:
         machine.write_mmio(_DMA1 + 0x08, 0xFFFFFFFF, 4)
+        machine.write_mmio(_DMA1 + 0x0C, 0xFFFF, 4)
+        machine.write_mmio(_DMA1, 0, 4)
+        machine.write_u32(0x20000110, 0)
+        machine.backend.inject_irq(5)
         machine.write_mmio(ADC1 + CR2, 0, 4)
         adc._sequence = [9, 9, 9]
         adc._seq_index = 3
@@ -607,9 +621,17 @@ def test_instructions_checkpoint_restores_f1_dma_adc_and_systick():
     scribble()
     harness.reset_to_checkpoint()
     assert_restored()
+    assert dma.cells[0x08] == _DMA_CCR_DONE
+    assert dma.cells[0x0C] == 0
+    assert dma.cells.get(0, 0) == _DMA_ISR_TC
+    assert machine.read_u32(0x20000110) == 0xA5
+    assert 11 in machine.backend.pending_irqs
+    assert 5 not in machine.backend.pending_irqs
+    assert dma._busy is False
     # A second restore of the same snapshot must not drift.
     harness.reset_to_checkpoint()
     assert_restored()
+    assert dma.snapshot_state() == saved["dma1"]
 
     stepped = harness.exec_one(b"\xab\xcd")
     assert stepped.status == "instruction_limit"
