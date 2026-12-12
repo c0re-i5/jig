@@ -131,6 +131,25 @@ class CoverageMap:
                 dirty.append(index)
         self.prev = prev
 
+    def rebuild_dirty(self) -> None:
+        """Rebuild ``dirty`` from a bitmap the native hook updated in place.
+
+        ``begin_run`` leaves every byte 0 except byte 0, which is 1. Any
+        other non-zero byte was incremented this execution. Absorb only
+        cares about the final class, so listing those bytes matches a
+        per-instruction dirty list.
+        """
+        buf = self.buf
+        found: list[int] = []
+        for index, slot in enumerate(buf):
+            if slot == 0:
+                continue
+            if index == 0 and slot == 1:
+                continue
+            found.append(index)
+        self.dirty.clear()
+        self.dirty.extend(found)
+
     def absorb(self, best: bytearray) -> bool:
         """Fold this run's hit classes into ``best``. True when any class grew."""
         if len(best) != len(self.buf):

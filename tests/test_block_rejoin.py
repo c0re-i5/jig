@@ -54,18 +54,6 @@ def _machine(execution: str, rejoin: bool, source: str = _CALLS) -> Machine:
     return machine
 
 
-def _count_fast_blocks(machine: Machine) -> list[int]:
-    counter = [0]
-    original = machine._fast_block
-
-    def counted(pcs):
-        counter[0] += 1
-        return original(pcs)
-
-    machine._fast_block = counted
-    return counter
-
-
 def test_block_rejoin_defaults_off_and_must_be_a_bool():
     base = {"name": "x", "arch": "cortex-m", "memory": [{"name": "f", "base": 0, "size": 0x1000, "perms": "rx"}]}
     assert parse_config(base).run.block_rejoin is False
@@ -76,18 +64,16 @@ def test_block_rejoin_defaults_off_and_must_be_a_bool():
 
 def test_without_rejoin_the_first_returning_block_pins_the_run_to_the_instruction_hook():
     machine = _machine("block", rejoin=False)
-    fast = _count_fast_blocks(machine)
     result = machine.run()
     assert result.status == "halted", result.detail
-    assert fast[0] <= 3, "the first bx lr switched the rest of the run"
+    assert machine.fast_block_count <= 3, "the first bx lr switched the rest of the run"
 
 
 def test_rejoin_returns_to_block_execution_after_a_stepped_block():
     machine = _machine("block", rejoin=True)
-    fast = _count_fast_blocks(machine)
     result = machine.run()
     assert result.status == "halted", result.detail
-    assert fast[0] >= 40, "the blocks between the returns ran on the fast path"
+    assert machine.fast_block_count >= 40, "the blocks between the returns ran on the fast path"
     assert machine.read_u32(0x20000000) is not None
 
 

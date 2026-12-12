@@ -42,7 +42,7 @@ rehost = "rehost.cli:cli"
 where = ["src"]
 
 [tool.setuptools.package-data]
-rehost = ["fixtures/data/*"]
+rehost = ["fixtures/data/*", "native/blockfast.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
