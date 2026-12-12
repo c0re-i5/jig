@@ -185,7 +185,7 @@ _FUZZ_KEYS = {
 }
 _BUFFER_KEYS = {"address", "max_size", "length_address"}
 _UART_FUZZ_KEYS = {"name", "max_size"}
-_CHECKPOINT_KEYS = {"mode", "idle_instructions", "max_instructions", "contains"}
+_CHECKPOINT_KEYS = {"mode", "idle_instructions", "max_instructions", "contains", "instructions"}
 _EXEC_KEYS = {"max_instructions", "timeout_ms", "idle_instructions"}
 _LOAD_KEYS = {"base"}
 
@@ -294,8 +294,18 @@ class FuzzCheckpointConfig:
 
     ``boot`` is the reset state, before any guest instruction. ``banner``
     runs until the fuzz UART has transmitted and then gone quiet, and
-    snapshots that state. Each later case restores it and queues RX, so
-    the fuzzer does not pay for reset on every input.
+    snapshots that state. ``instructions`` retires exactly
+    ``instructions`` guest instructions and snapshots that post-boot
+    state. A target that boots silently into its main loop (a PLC, a
+    Modbus slave, anything with no UART banner) uses it so each case
+    starts after init. Each later case restores the snapshot and then
+    applies the testcase, so the fuzzer does not pay for reset on every
+    input.
+
+    ``instructions`` is that exact retired count, the same kind of count
+    as ``--serial-after``. ``max_instructions`` stays the banner warmup
+    cap: the banner run may stop earlier, when TX goes quiet.
+    ``idle_instructions`` and ``contains`` are banner-only.
     """
 
     mode: str = "boot"
@@ -304,6 +314,9 @@ class FuzzCheckpointConfig:
     # When set, a quiet gap counts only after the UART TX buffer contains
     # this ASCII text. That skips a pause in the middle of the banner.
     contains: str | None = None
+    # Retired instructions before an ``instructions`` checkpoint. Required
+    # for that mode, and rejected for ``boot`` and ``banner``.
+    instructions: int | None = None
 
 
 @dataclass
@@ -1231,33 +1244,60 @@ def _parse_fuzz_uart(raw: dict[str, Any]) -> FuzzUartConfig:
     return FuzzUartConfig(max_size=max_size, name=name)
 
 
+def _optional_ge(raw: dict[str, Any], key: str, *, what: str, minimum: int) -> int | None:
+    """Parse ``raw[key]`` when it is present and not null. ``None`` means unset."""
+    if key not in raw or raw[key] is None:
+        return None
+    number = parse_int(raw[key], what=what)
+    if number < minimum:
+        raise ConfigError(f"{what} must be >= {minimum}")
+    return number
+
+
 def _parse_checkpoint(value: Any, *, mode: str) -> FuzzCheckpointConfig:
     if value is None:
         return FuzzCheckpointConfig()
     raw = _mapping(value, "fuzz.checkpoint")
     _check_keys(raw, _CHECKPOINT_KEYS, "fuzz.checkpoint")
     checkpoint_mode = raw.get("mode", "boot")
-    if checkpoint_mode not in {"boot", "banner"}:
-        raise ConfigError("fuzz.checkpoint.mode must be 'boot' or 'banner'")
+    if checkpoint_mode not in {"boot", "banner", "instructions"}:
+        raise ConfigError("fuzz.checkpoint.mode must be 'boot', 'banner', or 'instructions'")
     if checkpoint_mode == "banner" and mode != "uart":
         raise ConfigError("fuzz.checkpoint mode banner requires fuzz.mode uart")
-    idle = None
-    if "idle_instructions" in raw and raw["idle_instructions"] is not None:
-        idle = parse_int(raw["idle_instructions"], what="fuzz.checkpoint.idle_instructions")
-        if idle < 1:
-            raise ConfigError("fuzz.checkpoint.idle_instructions must be >= 1")
-    if checkpoint_mode == "banner" and idle is None:
-        raise ConfigError("fuzz.checkpoint mode banner requires idle_instructions")
-    if checkpoint_mode == "boot" and idle is not None:
-        raise ConfigError("fuzz.checkpoint mode boot does not use idle_instructions")
-    cap = None
-    if "max_instructions" in raw and raw["max_instructions"] is not None:
-        cap = parse_int(raw["max_instructions"], what="fuzz.checkpoint.max_instructions")
-        if cap < 1:
-            raise ConfigError("fuzz.checkpoint.max_instructions must be >= 1")
-    if checkpoint_mode == "boot" and cap is not None:
-        raise ConfigError("fuzz.checkpoint mode boot does not use max_instructions")
+    idle = _optional_ge(
+        raw, "idle_instructions", what="fuzz.checkpoint.idle_instructions", minimum=1
+    )
+    cap = _optional_ge(raw, "max_instructions", what="fuzz.checkpoint.max_instructions", minimum=1)
+    count = _optional_ge(raw, "instructions", what="fuzz.checkpoint.instructions", minimum=1)
     contains = raw.get("contains")
+    if checkpoint_mode == "boot":
+        if idle is not None:
+            raise ConfigError("fuzz.checkpoint mode boot does not use idle_instructions")
+        if cap is not None:
+            raise ConfigError("fuzz.checkpoint mode boot does not use max_instructions")
+        if count is not None:
+            raise ConfigError("fuzz.checkpoint mode boot does not use instructions")
+    elif checkpoint_mode == "banner":
+        if idle is None:
+            raise ConfigError("fuzz.checkpoint mode banner requires idle_instructions")
+        if count is not None:
+            raise ConfigError(
+                "fuzz.checkpoint mode banner does not use instructions; "
+                "max_instructions is the warmup cap"
+            )
+    elif checkpoint_mode == "instructions":
+        # ``instructions`` is the checkpoint itself, matching --serial-after:
+        # retire this many instructions, then snapshot. max_instructions is
+        # the banner cap and would name a second, conflicting count.
+        if count is None:
+            raise ConfigError("fuzz.checkpoint mode instructions requires instructions")
+        if idle is not None:
+            raise ConfigError("fuzz.checkpoint mode instructions does not use idle_instructions")
+        if cap is not None:
+            raise ConfigError(
+                "fuzz.checkpoint mode instructions does not use max_instructions; "
+                "set instructions to the retired-instruction count"
+            )
     if contains is not None:
         if checkpoint_mode != "banner":
             raise ConfigError("fuzz.checkpoint.contains requires mode banner")
@@ -1272,6 +1312,7 @@ def _parse_checkpoint(value: Any, *, mode: str) -> FuzzCheckpointConfig:
         idle_instructions=idle,
         max_instructions=cap,
         contains=contains,
+        instructions=count,
     )
 
 

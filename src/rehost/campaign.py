@@ -3,8 +3,9 @@
 
 ``jig-emu fuzz`` uses this when it is not attached to an AFL++ forkserver.
 Each iteration calls ``PersistentHarness.exec_one``, so guest CPU, RAM,
-plugin, and NVIC state come from the boot checkpoint. The coverage map and
-the crash decision are the same ones the forkserver reports to afl-fuzz.
+plugin, and NVIC state come from the checkpoint (reset, a UART banner, or
+a fixed instruction count). The coverage map and the crash decision are
+the same ones the forkserver reports to afl-fuzz.
 
 The schedule is deliberately small: a deterministic byte walk on short
 corpus items (so a 4-byte magic value is reachable from a zero seed when
@@ -152,8 +153,9 @@ class Campaign:
 
     def run(self) -> CampaignResult:
         self.out.mkdir(parents=True, exist_ok=True)
-        # Banner mode runs the guest once here, before any testcase, so a
-        # missing banner fails the campaign instead of looking like a hang.
+        # Banner and instructions modes run the guest once here, before any
+        # testcase, so a warmup that never reaches the checkpoint fails the
+        # campaign instead of looking like a hang.
         self.harness.checkpoint()
         self._started = time.perf_counter()
         for seed in self._initial_seeds():

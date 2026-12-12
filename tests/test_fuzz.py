@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import ctypes
+import re
 
 import pytest
 
 from rehost.errors import FuzzInputError
+from rehost.fixtures.assemble import assemble_image
 from rehost.fuzz import (
     PersistentHarness,
     encode_mmio_script,
@@ -345,3 +347,222 @@ class FakeStdin:
 
     def isatty(self) -> bool:
         return self._tty
+
+
+# Silent boot: SRAM[0] counts how many times init ran, UART control at
+# offset 8 is programmed, and TX stays empty. The command loop then echoes
+# RX and faults on 'X'. A banner checkpoint would wait forever.
+_SILENT_BOOT = """
+movw r4, #0x0000
+movt r4, #0x2000
+ldr r0, [r4]
+adds r0, #1
+str r0, [r4]
+movw r2, #0x0000
+movt r2, #0x4000
+movs r0, #0x11
+str r0, [r2, #8]
+loop:
+ldr r1, [r2, #4]
+cmp r1, #0xA0
+bne loop
+ldrb r1, [r2]
+str r1, [r2]
+cmp r1, #0x58
+bne done
+movw r3, #0x0001
+movt r3, #0x6000
+bx r3
+done:
+bkpt #0
+"""
+
+
+def _thumb_instructions_until(image: bytes, end: int) -> int:
+    """Instructions retired before ``end``, using the machine's Thumb widths."""
+    offset = 0
+    count = 0
+    while offset < end:
+        if offset + 2 > len(image):
+            raise AssertionError(f"offset {end:#x} runs past the image")
+        first = int.from_bytes(image[offset : offset + 2], "little")
+        length = 4 if (first >> 11) >= 0x1D else 2
+        if offset + length > end:
+            raise AssertionError(f"offset {end:#x} splits an instruction")
+        offset += length
+        count += 1
+    return count
+
+
+def _silent_machine(*, execution: str = "instruction"):
+    image, labels = assemble_image(_SILENT_BOOT)
+    count = _thumb_instructions_until(image, labels["loop"])
+    machine = machine_from_asm(
+        _SILENT_BOOT,
+        regions=[
+            {
+                "name": "uart0",
+                "base": 0x40000000,
+                "size": 0x100,
+                "perms": "rw",
+                "peripheral": "uart",
+                "config": {
+                    "data_offset": 0,
+                    "status_offset": 4,
+                    "tx_empty_mask": 0x80,
+                    "rx_ready_mask": 0x20,
+                    "control_offsets": [8],
+                },
+            }
+        ],
+        run={
+            "timeout_ms": 1000,
+            "max_instructions": 5000,
+            "halt_on_bkpt": True,
+            "execution": execution,
+        },
+        fuzz={
+            "mode": "uart",
+            "uart": {"name": "uart0", "max_size": 8},
+            "checkpoint": {"mode": "instructions", "instructions": count},
+            "exec": {"max_instructions": 2000},
+            "hang_on_limit": False,
+        },
+    )
+    return machine
+
+
+def _count_runs(machine):
+    """Wrap ``run`` and ``boot`` so a test can see the warmup happen once."""
+    runs: list[int] = []
+    orig_run = machine.run
+
+    def wrapped_run():
+        runs.append(machine.backend.read_register("pc") & ~1)
+        return orig_run()
+
+    machine.run = wrapped_run
+    boots = {"n": 0}
+    orig_boot = machine.boot
+
+    def wrapped_boot(*args, **kwargs):
+        boots["n"] += 1
+        return orig_boot(*args, **kwargs)
+
+    machine.boot = wrapped_boot
+    return runs, boots
+
+
+@pytest.mark.parametrize("execution", ["instruction", "block"])
+def test_instructions_checkpoint_snapshots_the_silent_loop(execution, capsys):
+    machine = _silent_machine(execution=execution)
+    loop = machine.labels["loop"]
+    count = machine.config.fuzz.checkpoint.instructions
+    runs, boots = _count_runs(machine)
+    harness = PersistentHarness(machine)
+    first = harness.checkpoint()
+    assert boots["n"] == 1
+    assert runs == [0]
+    assert harness.checkpoint() is first
+    assert runs == [0]
+    assert harness.checkpoint_mode == "instructions"
+    assert harness.checkpoint_instructions == count
+    assert harness.checkpoint_pc & ~1 == loop
+    assert machine.read_u32(0x20000000) == 1
+    assert machine.read_mmio(0x40000008, 4) == 0x11
+    assert bytes(machine.peripheral("uart0").tx) == b""
+    assert bytes(machine.peripheral("uart0").rx) == b""
+    err = capsys.readouterr().err
+    assert re.search(
+        rf"checkpoint: instructions pc: {harness.checkpoint_pc:#010x} "
+        rf"instructions: {count} warmup: \d+\.\d{{2}}s",
+        err,
+    )
+
+    machine.write_u32(0x20000000, 99)
+    machine.write_mmio(0x40000008, 0, 4)
+    machine.backend.inject_irq(3)
+    harness.reset_to_checkpoint()
+    assert machine.read_u32(0x20000000) == 1
+    assert machine.read_mmio(0x40000008, 4) == 0x11
+    assert machine.backend.read_register("pc") & ~1 == loop
+    assert machine.backend.pending_irqs == []
+
+    answered = harness.exec_one(b"A")
+    assert answered.status == "halted", answered.detail
+    assert bytes(machine.peripheral("uart0").tx) == b"A"
+    # Init increments the sentinel. Restoring the warm snapshot and staying
+    # in the command loop leaves it at 1. Re-running init would make it 2.
+    assert machine.read_u32(0x20000000) == 1
+    fault = harness.exec_one(b"X")
+    assert fault.status == "fault"
+    assert bytes(machine.peripheral("uart0").tx) == b"X"
+    again = harness.exec_one(b"B")
+    assert again.status == "halted"
+    assert bytes(machine.peripheral("uart0").tx) == b"B"
+    harness.reset_to_checkpoint()
+    assert machine.backend.read_register("pc") & ~1 == loop
+    assert machine.read_u32(0x20000000) == 1
+    assert bytes(machine.peripheral("uart0").tx) == b""
+    assert boots["n"] == 1
+    assert runs[0] == 0
+    assert all(pc == loop for pc in runs[1:])
+
+
+def test_instructions_campaign_finds_the_crash_without_rerunning_boot(tmp_path, capsys):
+    from rehost.campaign import Campaign
+
+    machine = _silent_machine()
+    loop = machine.labels["loop"]
+    runs, boots = _count_runs(machine)
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    (seeds / "letter.txt").write_bytes(b"A")
+    result = Campaign(
+        machine,
+        out=tmp_path / "out",
+        seed_files=[seeds / "letter.txt"],
+        max_execs=250,
+        rng_seed=1,
+        stop_on_crash=True,
+        cmplog=True,
+    ).run()
+    assert boots["n"] == 1
+    assert runs[0] == 0
+    assert len(runs) > 1
+    assert all(pc == loop for pc in runs[1:])
+    assert result.crashes == 1
+    assert result.buckets == 1
+    assert result.corpus >= 1
+    assert result.edges >= 1
+    assert result.crash_paths[0].read_bytes().startswith(b"X")
+    assert machine.read_u32(0x20000000) == 1
+    err = capsys.readouterr().err
+    assert "checkpoint: instructions " in err
+
+
+def test_instructions_checkpoint_reports_a_halt_before_the_count():
+    machine = machine_from_asm(
+        "bkpt #0",
+        fuzz={
+            "mode": "buffer",
+            "buffer": {"address": 0x20000000, "max_size": 4},
+            "checkpoint": {"mode": "instructions", "instructions": 50},
+        },
+    )
+    with pytest.raises(FuzzInputError, match="wanted 50"):
+        PersistentHarness(machine).checkpoint()
+
+
+def test_instructions_checkpoint_honors_the_run_timeout():
+    machine = machine_from_asm(
+        "self:\n    b self",
+        run={"timeout_ms": 30, "max_instructions": 0},
+        fuzz={
+            "mode": "buffer",
+            "buffer": {"address": 0x20000000, "max_size": 4},
+            "checkpoint": {"mode": "instructions", "instructions": 50_000_000},
+        },
+    )
+    with pytest.raises(FuzzInputError, match="timeout"):
+        PersistentHarness(machine).checkpoint()

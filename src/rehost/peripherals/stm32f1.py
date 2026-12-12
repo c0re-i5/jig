@@ -585,7 +585,14 @@ class AdcF1(RegFile):
 
     def snapshot_state(self) -> dict[str, Any]:
         state = super().snapshot_state()
-        state["sr"] = self.sr
+        # SR lives in ``self.sr``. ``restore_state`` writes that value back
+        # into the cell, including when the cell was never stored (a
+        # converter still at reset). Put it in the snapshot so a second
+        # snapshot after restore matches the first.
+        cells = dict(state["cells"])
+        cells[f"{_SR:#x}"] = self.sr & _SR_FLAGS
+        state["cells"] = {key: cells[key] for key in sorted(cells, key=lambda item: int(item, 0))}
+        state["sr"] = self.sr & _SR_FLAGS
         state["dr"] = self._dr
         state["jdr"] = list(self._jdr)
         state["sequence"] = list(self._sequence)

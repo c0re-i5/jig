@@ -464,7 +464,7 @@ The snapshot includes general-purpose registers, `sp`, `lr`, `pc`, `xpsr`, the C
 
 ## Fuzzing
 
-`jig-emu fuzz` is a coverage-guided fuzzer for Unicorn Cortex-M. It calls `PersistentHarness.exec_one`, so every case starts from the same boot checkpoint (CPU, RAM, plugins, and NVIC). An RV32 machine is refused. Two drivers share that hook, the edge map, and the crash rule:
+`jig-emu fuzz` is a coverage-guided fuzzer for Unicorn Cortex-M. It calls `PersistentHarness.exec_one`, so every case starts from the same checkpoint (CPU, RAM, plugins, and NVIC). An RV32 machine is refused. Two drivers share that hook, the edge map, and the crash rule:
 
 * **In-process campaign**, used when you run `jig-emu fuzz` yourself. No AFL++ install is required. This is the driver to use for the planted-crash demo.
 * **AFL++ persistent-mode forkserver**, used when `afl-fuzz` has attached the control pipes. The same process then stops between cases and lets afl-fuzz mutate.
@@ -529,7 +529,7 @@ That is AFL's edge update. AFL QEMU mode hashes a translation-block address; thi
 
 The forkserver implements AFL++'s version-1 handshake (`0x41464c00 + 1`, map size, shared-memory fuzzing when the fuzz region is present) and the persistent loop: the child raises `SIGSTOP` between cases, and a crash is `SIGSEGV` so `waitpid` reports `WIFSIGNALED`. `FS_NEW_OPT_FUTEX` is not offered; current AFL++ still accepts this `SIGSTOP` path. A guest fault and a PC listed in `fuzz.crash_addresses` are both crashes. A timeout or an instruction limit is not: afl-fuzz has its own `-t` timeout, and a `BKPT` is a normal exit unless that PC is configured as a crash.
 
-The forkserver process does not create a Unicorn engine. The child does, after `fork`, and checkpoints before the first case. A banner checkpoint runs inside that child, so the first `-t` has to cover warmup plus one command. Later cases restore the snapshot. `AFL_FORKSRV_INIT_TMOUT` is the handshake, not that warmup.
+The forkserver process does not create a Unicorn engine. The child does, after `fork`, and checkpoints before the first case. A banner or instructions checkpoint runs inside that child, so the first `-t` has to cover warmup plus one command. Later cases restore the snapshot. `AFL_FORKSRV_INIT_TMOUT` is the handshake, not that warmup.
 
 ```bash
 mkdir -p seeds
@@ -567,7 +567,21 @@ You can still drive one case yourself. `fuzz.mode: buffer` zeroes `buffer.max_si
 
 `fuzz.mode: mmio` treats the testcase as a script of 12-byte records: `u32` address, `u32` value, `u8` size (1, 2, or 4), three padding bytes. Each record becomes a plugin write. The campaign trims a mutated script to a whole number of records.
 
-`fuzz.mode: uart` replaces the named UART's RX queue with the testcase (truncated to `fuzz.uart.max_size`). Omit `fuzz.uart.name` when the machine has one UART. This is the input surface for a shell or a Grbl parser. `jig-emu run --input` queues those bytes before boot. `jig-emu fuzz` does not: with `fuzz.checkpoint.mode: banner` it boots, runs until that UART has transmitted and then gone quiet, snapshots, and applies each case to the snapshot. `fuzz.checkpoint.contains` is optional ASCII that must already be in TX before a quiet gap counts, so a pause in the middle of the banner is not the checkpoint. `fuzz.checkpoint.max_instructions` is the warmup cap. If the marker never shows up, the campaign stops with an error instead of fuzzing a half-booted image.
+`fuzz.mode: uart` replaces the named UART's RX queue with the testcase (truncated to `fuzz.uart.max_size`). Omit `fuzz.uart.name` when the machine has one UART. This is the input surface for a shell or a Grbl parser. `jig-emu run --input` queues those bytes before boot. `jig-emu fuzz` does not: it snapshots a checkpoint, then applies each case to that snapshot.
+
+`fuzz.checkpoint.mode` chooses the snapshot. `boot` (the default) is reset, before any guest instruction. `banner` boots, runs until the fuzz UART has transmitted and then gone quiet, and snapshots that state. `fuzz.checkpoint.contains` is optional ASCII that must already be in TX before a quiet gap counts, so a pause in the middle of the banner is not the checkpoint. `fuzz.checkpoint.max_instructions` is the warmup cap. `fuzz.checkpoint.idle_instructions` is the quiet gap and is required for `banner`. If the marker never shows up, the campaign stops with an error instead of fuzzing a half-booted image.
+
+`instructions` is the checkpoint for a target that boots silently. A PLC, a Modbus RTU slave, a DNP3 outstation, or any other headless controller never prints a banner, so `banner` does not fire, and `boot` repeats reset on every case and can deliver UART RX before the peripheral is enabled. `instructions` boots, retires exactly `fuzz.checkpoint.instructions` guest instructions, and snapshots that post-boot state: CPU, RAM, peripherals, NVIC, DMA, UART, and SysTick, whatever the guest programmed. Each case restores the snapshot and then applies the testcase. The mode is not tied to a UART. `buffer` and `mmio` use the same snapshot. The count is required and at least 1. It is the same kind of count as `--serial-after`: instructions retired, then act. `max_instructions` stays the banner warmup cap, because that run may stop early when TX goes quiet. Naming `max_instructions`, `idle_instructions`, or `contains` on an `instructions` checkpoint is a config error, and naming `instructions` on `boot` or `banner` is too. The warmup still honors `run.timeout_ms`. If the guest halts, faults, or times out before the count, the campaign stops with an error.
+
+```yaml
+fuzz:
+  mode: uart
+  uart:
+    max_size: 64
+  checkpoint:
+    mode: instructions
+    instructions: 12000
+```
 
 `fuzz.exec.max_instructions` and `fuzz.exec.timeout_ms` override `run.*` for each case and are restored afterward. `fuzz.exec.idle_instructions` (UART only) ends the case once RX is empty and TX has been quiet for that many instructions. A reply resets the quiet count while it is still printing. A partial line that the guest has already taken, and a command that does not answer, end on that gap instead of the instruction cap. A guest that never drains RX still runs to the cap. The status of that early stop is `halted`, and the detail names the UART. It is not a crash.
 
@@ -596,7 +610,7 @@ for testcase in inputs:
         machine.snapshot().write_json(result_path)
 ```
 
-`exec_one` restores the checkpoint, applies the testcase, and runs. The checkpoint is boot, unless the machine file asks for the banner. Peripheral logs, RAM, UART RX/TX (including the RX IRQ latch), SysTick, and NVIC pending bits from the previous case are gone. `PersistentHarness.reset_to_checkpoint` is that restore without applying a testcase. Queue a Modbus frame after it; bytes queued before the restore are dropped with the previous case. A recorded UART campaign against the published P2IM images is in [P2IM CNC](#p2im-cnc) and [P2IM Console](#p2im-console). CI does not run it.
+`exec_one` restores the checkpoint, applies the testcase, and runs. The checkpoint is boot, a banner, or a fixed instruction count, whichever the machine file selects. Peripheral logs, RAM, UART RX/TX (including the RX IRQ latch), SysTick, and NVIC pending bits from the previous case are gone. `PersistentHarness.reset_to_checkpoint` is that restore without applying a testcase. Queue a Modbus frame after it; bytes queued before the restore are dropped with the previous case. A recorded UART campaign against the published P2IM images is in [P2IM CNC](#p2im-cnc) and [P2IM Console](#p2im-console). CI does not run it.
 
 Input sources, in order:
 
@@ -1142,7 +1156,7 @@ Done:
 - Grbl session on that image. GPIO BSRR, an instruction-paced `timer` on TIM2, and `rehost.serial` / `--serial-in` take the published CNC ELF from the banner through `$$`, `?`, `$X`, and `G91 G0 X1` to `<Idle,MPos:0.997,...>`. Asynchronous exceptions wait out an `IT` block. The binary is still not in this tree. See [Serial text](#serial-text) and [P2IM CNC](#p2im-cnc).
 - ELF32 and Intel HEX load. `PT_LOAD` bytes are written at `p_paddr`, and HEX spans are written at the record addresses. A segment outside the memory map is an error. The raw-bin path is unchanged. The published CNC ELF runs the Grbl session without a hand-extracted bin, and a HEX encoding of the same spans reaches the banner. See [Firmware image formats](#firmware-image-formats).
 - A second published image. P2IM Console (RIOT on an NXP FRDM-K64F) prints the RIOT banner and answers `help`. The map is declarative: MCG `follow` rules, a byte UART with `rx_level`, `svc_nop` for the P2IM `svc #63` hook, and sticky RAM for the blocks that are not decoded. The ELF is not in this tree. See [P2IM Console](#p2im-console).
-- UART fuzzing and a starter map. `fuzz.mode: uart` queues the testcase on a UART after a banner checkpoint, and `jig-emu map init` writes a starter YAML from an ELF or Intel HEX image. `--aggressive` promotes recognized clock and UART constants. A recorded in-process campaign against the published CNC ELF is in [P2IM CNC](#p2im-cnc). The ELF is not in this tree, and CI does not run the campaign. See [Start a map from an ELF](#start-a-map-from-an-elf) and [Fuzzing](#fuzzing).
+- UART fuzzing and a starter map. `fuzz.mode: uart` queues the testcase on a UART after a banner checkpoint, or after `fuzz.checkpoint.mode: instructions` when the target boots silently. `jig-emu map init` writes a starter YAML from an ELF or Intel HEX image. `--aggressive` promotes recognized clock and UART constants. A recorded in-process campaign against the published CNC ELF is in [P2IM CNC](#p2im-cnc). The ELF is not in this tree, and CI does not run the campaign. See [Start a map from an ELF](#start-a-map-from-an-elf) and [Fuzzing](#fuzzing).
 - A modeled core reset. `AIRCR.SYSRESETREQ` and `VECTRESET` take the `boot(reset=True)` path and the run continues. `run.halt_on_reset` stops on the first request. `run.max_resets` stops a silent reboot streak before it spends the instruction cap. On the published Console ELF, `reboot` prints the RIOT banner a second time. See [P2IM Console](#p2im-console).
 - Phase 7, first slice: a QEMU Cortex-M backend on `CpuBackend`. `jig-emu run --backend qemu` drives `qemu-system-arm -machine mps2-an385` and traps decoded MMIO into the existing plugins. The synthetic `uart-gpio` fixture halts with the same UART and GPIO outcome as Unicorn. Unicorn remains the default. See [QEMU Cortex-M](#qemu-cortex-m).
 - Phase 7, next slice: a Renode Cortex-M backend on the same interface. `jig-emu run --backend renode` drives the `renode` monitor on `@platforms/cpus/nrf52840.repl` and traps decoded MMIO into the existing plugins. The synthetic `uart-gpio` fixture halts with the same UART and GPIO outcome as Unicorn. See [Renode Cortex-M](#renode-cortex-m).
