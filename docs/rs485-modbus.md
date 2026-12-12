@@ -16,12 +16,13 @@ chip: stm32f103        # 256 KiB flash, 48 KiB SRAM, DBGMCU id 0x414 (high densi
 # gd32f103             # the F103 windows; set chip_config.idcode if the firmware checks it
 ```
 
-The profile is Cortex-M3 (`cpu: cortex-m3` is implied). It keeps the F4 behaviors where the F1 register layout is the same (USART, timers, SPI, I2C, EXTI, IWDG, WWDG, CRC), and adds two F1 plugins where it is not:
+The profile is Cortex-M3 (`cpu: cortex-m3` is implied). It keeps the F4 behaviors where the F1 register layout is the same (USART, timers, SPI, I2C, EXTI, IWDG, WWDG, CRC), and adds F1 plugins where it is not:
 
 - **`stm32f1_rcc`**: HSI is 8 MHz, `CR` ready bits follow the enables, `CFGR.SWS` follows `SW`, and the clock tree is the F1 one (`PLLSRC`, `PLLXTPRE`, `PLLMUL` x2..x16, `HPRE`, `PPRE1`, `PPRE2`). `rcc.cpu_hz()` drives SysTick, the timers, and the RS485 character time.
 - **`stm32f1_gpio`**: `CRL`/`CRH` (four bits per pin), `IDR` 0x08, `ODR` 0x0C, `BSRR` 0x10, `BRR` 0x14. A pin is an output when its MODE bits are not 00. `watch()` and `set_input_level()` work as on the F4 port, so devices that need a pin (a DE line, a chip select) attach the same way. GPIOA to GPIOG exist.
+- **`stm32f1_adc`**: ADC1 (`0x40012400`), ADC2 (`0x40012800`) and ADC3 (`0x40013C00`). `RSTCAL` and `CAL` clear themselves. `SWSTART` / `JSWSTART` (and a second write of `ADON` while it is already 1) run the programmed sequence. Reading `DR` clears `EOC`. Channel samples come from an `adc` device (`peripheral: adc1`, `channel`, `value`) and otherwise sit at mid-scale. ADC1 and ADC2 share IRQ 18; ADC3 is IRQ 47. `EOCIE` / `JEOCIE` pend that line.
 
-USART1 to USART3, UART4 and UART5 reuse the generic `uart` plugin (the F1 USART has the same SR/DR/BRR/CR1 offsets as the F4). Everything else the F103 has (ADC, DMA, CAN, USB, SDIO, FSMC, RTC, BKP, PWR, AFIO, flash interface) is a sticky register window: firmware can write and read it back, nothing behaves. DMA transfers, AFIO remap effects and the F1 flash interface are not modeled.
+USART1 to USART3, UART4 and UART5 reuse the generic `uart` plugin (the F1 USART has the same SR/DR/BRR/CR1 offsets as the F4). DMA, CAN, USB, SDIO, FSMC, RTC, BKP, PWR, AFIO, and the flash interface are sticky register windows: firmware can write and read them back, nothing behaves. DMA transfers, AFIO remap effects, ADC external trigger events, and the F1 flash interface are not modeled.
 
 ## The transceiver: `kind: uart_rs485`
 
@@ -105,7 +106,7 @@ jig-emu run -c examples/stm32f103_rs485_modbus.yaml -f dump.bin    # does it boo
 python -m rehost.modbus_master -c board.yaml -f dump.bin --read-holding 1:0:4
 ```
 
-A real dump will touch peripherals the profile only stores (DMA, AFIO, ADC, the flash interface). `jig-emu run -v` and the poll log name what it is waiting on; model the missing behavior generically (a `memory:` window with `follow` rules, or a chip-family plugin) rather than patching the image.
+A real dump will touch peripherals the profile only stores (DMA, AFIO, the flash interface). `jig-emu run -v` and the poll log name what it is waiting on; model the missing behavior generically (a `memory:` window with `follow` rules, or a chip-family plugin) rather than patching the image.
 
 ## Tests
 
