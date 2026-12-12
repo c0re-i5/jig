@@ -180,6 +180,11 @@ class UnicornCortexM(CpuBackend):
         # PC written by interrupt entry or exception return. The next code
         # hook must land there. None on the common path.
         self._redirect_pc: int | None = None
+        # Optional callables the native block hook uses around SCS accesses
+        # and host memory writes. None on the pure-Python path.
+        self.before_scs = None
+        self.after_scs = None
+        self.on_host_write = None
 
     def map_memory(self, address: int, size: int, perms: int) -> None:
         self._check_pages(address, size)
@@ -200,6 +205,9 @@ class UnicornCortexM(CpuBackend):
             self.uc.mem_write(address, bytes(data))
         except UcError as exc:
             raise BackendError(f"mem_write {address:#x} size {len(data)} failed: {exc}") from exc
+        notify = self.on_host_write
+        if notify is not None and data:
+            notify(address, len(data))
 
     def read_memory(self, address: int, size: int) -> bytes:
         try:
@@ -517,16 +525,26 @@ class UnicornCortexM(CpuBackend):
         self._redirect_pc = None
 
     def _on_scs_read(self, address: int, size: int, _value: int) -> None:
+        if self.before_scs is not None:
+            self.before_scs()
         data = self.nvic.io_read(address, size, ipsr=self.read_register("xpsr") & 0x1FF)
         if data is None:
             return
         width = 8 * size
         self.write_memory(address, (data & ((1 << width) - 1)).to_bytes(size, "little"))
+        if self.after_scs is not None:
+            self.after_scs()
 
     def _on_scs_write(self, address: int, size: int, value: int) -> None:
+        if self.before_scs is not None:
+            self.before_scs()
         if not self.nvic.io_write(address, size, value):
+            if self.after_scs is not None:
+                self.after_scs()
             return
         self._sync_pending_irqs()
+        if self.after_scs is not None:
+            self.after_scs()
         if self.nvic.fault:
             self.cpu_fault = self.nvic.fault
             self.stop()

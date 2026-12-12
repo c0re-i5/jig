@@ -187,6 +187,13 @@ class Machine:
         self._execution = config.run.execution
         self._use_insn = config.run.execution != "block"
         self._block_cache: dict[tuple[int, bytes], list[tuple[int, int, int, int | None]]] = {}
+        self._retire_hook = None
+        self._recent_pcs: deque[int] = deque(maxlen=_RECENT_LIMIT)
+        self._recent_edges: deque[int] = deque(maxlen=_RECENT_LIMIT)
+        self._edge_prev = 0
+        self._halt_addresses = set(config.run.halt_addresses)
+        self._fast_block_count = 0
+        self._native = None
         self._install_hooks()
         self.backend.ensure_system_control()
         self._image_loaded = False
@@ -203,13 +210,6 @@ class Machine:
         # inactive except during that campaign's shadow run.
         self._cmplog = None
         self._rx_feed = None
-        # Optional callable(instructions) after each retired instruction.
-        # The banner checkpoint uses it. A serial feed is separate.
-        self._retire_hook = None
-        self._recent_pcs: deque[int] = deque(maxlen=_RECENT_LIMIT)
-        self._recent_edges: deque[int] = deque(maxlen=_RECENT_LIMIT)
-        self._edge_prev = 0
-        self._halt_addresses = set(config.run.halt_addresses)
         self._resets = 0
         self._silent_resets = 0
         # UART tx bytes observed at the previous reset. A later request with
@@ -453,8 +453,10 @@ class Machine:
             self.backend.set_insn_step(False)
         elif self._execution == "block" and self._use_insn:
             self.backend.set_insn_step(True)
+        self._fast_block_count = 0
         timeout_us = self.config.run.timeout_ms * 1000
         timed_out = False
+        self._native_begin()
         try:
             pc = self.backend.read_register("pc")
             timed_out = self.backend.start(
@@ -467,6 +469,8 @@ class Machine:
             if self._reason is None:
                 self._reason = STATUS_FAULT
                 self._detail = str(exc)
+        finally:
+            self._native_end()
         if self._reason is None and self.backend.cpu_fault:
             self._reason = STATUS_FAULT
             self._detail = self.backend.cpu_fault
@@ -503,7 +507,7 @@ class Machine:
                 cpu_state["poll"] = poll_state
             if self._cycle_acc:
                 cpu_state["cycle_acc"] = self._cycle_acc
-        return Snapshot(
+        snap = Snapshot(
             arch=self.config.arch,
             registers=self.backend.read_registers(),
             memory=memory,
@@ -511,6 +515,9 @@ class Machine:
             peripherals=peripherals,
             cpu=cpu_state,
         )
+        if self._native is not None:
+            self._native.remember_snapshot(snap)
+        return snap
 
     def restore(self, snap: Snapshot) -> None:
         """Restore a snapshot onto this machine. The loaded image is left in place."""
@@ -542,7 +549,8 @@ class Machine:
                     f"snapshot region {name} base {base:#x} does not match {region.base:#x}"
                 )
             try:
-                self.backend.write_memory(region.base, blob)
+                if self._native is None or not self._native.restore_region(region.base, blob):
+                    self.backend.write_memory(region.base, blob)
             except BackendError as exc:
                 raise MachineError(f"failed to restore region {name}: {exc}") from exc
         for plugin in self._peripherals:
@@ -650,9 +658,17 @@ class Machine:
             # The per-instruction gate is installed up front so every
             # translation can see it. On x86_64 it returns in C until a
             # block asks to be stepped. Otherwise it is the Python gate.
-            self.backend.hook_block(self._on_block)
+            # The native block hook replaces the Python one when it builds.
             if not self.backend.install_fast_gate(self._on_code):
                 self.backend.hook_code(self._code_gate)
+            from rehost.blockfast import BlockEngine
+
+            self._native = BlockEngine.try_install(self)
+            if self._native is None:
+                self.backend.hook_block(self._on_block)
+            else:
+                self.backend.before_scs = self._native.before_mmio
+                self.backend.after_scs = self._native.after_mmio
         else:
             self.backend.hook_code(self._on_code)
         self.backend.hook_interrupt(self._on_interrupt)
@@ -756,6 +772,7 @@ class Machine:
         return False
 
     def _fast_block(self, pcs: list[tuple[int, int, int, int | None]]) -> None:
+        self._fast_block_count += 1
         address, size, _first, _second = pcs[0]
         if address in self._halt_addresses:
             self._reason = STATUS_HALTED
@@ -936,6 +953,18 @@ class Machine:
             return 0
 
     def _on_code(self, address: int, size: int) -> None:
+        try:
+            self._on_code_impl(address, size)
+        finally:
+            native = self._native
+            # Rejoin can return to the native hook, which reads the shadow.
+            # Without it, the per-instruction hook is the rest of the run and
+            # republishing timers and the NVIC on every instruction only
+            # burns the wall-clock budget of a long UART poll.
+            if native is not None and native.active and self.config.run.block_rejoin:
+                native.sync_from_step()
+
+    def _on_code_impl(self, address: int, size: int) -> None:
         # Guest writes to SP skip write_register. Clear the low bits before
         # the instruction and before exception entry. Only the Unicorn
         # backend tracks those bits this way.
@@ -1131,6 +1160,9 @@ class Machine:
         program counter in the write hook is the storing instruction.
         """
         pcs = self._fast_pcs
+        native = self._native
+        if pcs is None and native is not None and native.state.contents.in_fast_block:
+            pcs = native.fast_pcs()
         if pcs is None or was_active:
             return
         active = getattr(plugin, "clock_active", None)
@@ -1223,7 +1255,35 @@ class Machine:
         self._detail = self.backend.cpu_fault or f"exception {vector}"
         self.backend.stop()
 
+    def _native_begin(self) -> None:
+        if self._native is not None and self._execution == "block":
+            self._native.begin_run()
+
+    def _native_end(self) -> None:
+        native = self._native
+        if native is not None and native.active:
+            native.end_run()
+
+    @property
+    def fast_block_count(self) -> int:
+        """Straight-line blocks retired without the per-instruction hook."""
+        extra = 0
+        native = self._native
+        if native is not None:
+            extra = int(native.state.contents.fast_blocks)
+        return self._fast_block_count + extra
+
     def _on_read(self, address: int, size: int, _value: int) -> None:
+        native = self._native
+        if native is not None and native.active:
+            native.before_mmio()
+        try:
+            self._on_read_body(address, size, _value)
+        finally:
+            if native is not None and native.active:
+                native.after_mmio()
+
+    def _on_read_body(self, address: int, size: int, _value: int) -> None:
         if size not in (1, 2, 4):
             logger.info("unsupported MMIO read size %d at %#x", size, address)
             self.backend.write_memory(address, bytes(size))
@@ -1264,6 +1324,16 @@ class Machine:
         self.backend.write_memory(address, result.to_bytes(size, "little"))
 
     def _on_write(self, address: int, size: int, value: int) -> None:
+        native = self._native
+        if native is not None and native.active:
+            native.before_mmio()
+        try:
+            self._on_write_body(address, size, value)
+        finally:
+            if native is not None and native.active:
+                native.after_mmio()
+
+    def _on_write_body(self, address: int, size: int, value: int) -> None:
         if size not in (1, 2, 4):
             logger.info("unsupported MMIO write size %d at %#x", size, address)
             self._record("write", address, size, value)
@@ -1273,7 +1343,10 @@ class Machine:
             return
         masked = value & access_mask(size)
         plugin = region.peripheral
-        if self._fast_pcs is not None:
+        native_fast = (
+            self._native is not None and self._native.active and self._native.state.contents.in_fast_block
+        )
+        if self._fast_pcs is not None or native_fast:
             was_active = bool(getattr(plugin, "clock_active", lambda: True)())
             plugin.write(address - region.base, size, masked)
             self._catch_up_started_clock(plugin, was_active)

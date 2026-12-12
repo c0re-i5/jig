@@ -333,6 +333,34 @@ class _BannerWatch:
         )
         return need
 
+    def native_span_budget(self) -> int:
+        """Instructions the native hook may retire before this watcher must run.
+
+        The budget is strict: the block that would reach ``idle`` stays on
+        the Python path so the stop lands on that instruction.
+        """
+        self._native_counting = False
+        if self.reached:
+            return 0
+        if len(self.uart.tx) != self.tx_len:
+            return 0
+        if not self.seen:
+            return 1 << 62
+        if self.contains and self.contains not in self.uart.tx:
+            self.quiet = 0
+            return 1 << 62
+        need = self.idle - self.quiet
+        if need <= 0:
+            return 0
+        self._native_counting = True
+        return need
+
+    def apply_native_span(self, count: int) -> None:
+        """Count ``count`` quiet instructions the native hook already retired."""
+        if count <= 0 or not self._native_counting:
+            return
+        self.quiet += count
+
 
 class _ExecQuiet:
     """End one UART case once RX is empty and TX has settled.
@@ -401,6 +429,26 @@ class _ExecQuiet:
             f"uart {self.uart.name} rx empty and tx quiet for {self.idle} instructions",
         )
         return need
+
+    def native_span_budget(self) -> int:
+        """Instructions the native hook may retire before this watcher must run."""
+        self._native_counting = False
+        if len(self.uart.tx) != self.tx_len:
+            return 0
+        if self.uart.rx:
+            self.quiet = 0
+            return 1 << 62
+        need = self.idle - self.quiet
+        if need <= 0:
+            return 0
+        self._native_counting = True
+        return need
+
+    def apply_native_span(self, count: int) -> None:
+        """Count ``count`` quiet instructions the native hook already retired."""
+        if count <= 0 or not self._native_counting:
+            return
+        self.quiet += count
 
 
 class PersistentHarness:
