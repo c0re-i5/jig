@@ -2,7 +2,7 @@
 """STM32F1 (and GD32F1-class) peripheral behaviors: the pieces that differ from the F4.
 
 Most F1 blocks keep the F4 register layout (USART, timers, SPI, I2C, EXTI,
-IWDG), so the chip profile reuses those plugins. Three blocks are different
+IWDG), so the chip profile reuses those plugins. Four blocks are different
 enough to need their own behavior:
 
 * RCC: HSI is 8 MHz, the PLL is ``source * (PLLMUL + 2)``, and the registers
@@ -11,6 +11,8 @@ enough to need their own behavior:
   the data registers are IDR 0x08, ODR 0x0C, BSRR 0x10, BRR 0x14.
 * ADC: one window per converter (ADC1, ADC2, ADC3). Calibration bits clear
   themselves, and a software start converts the programmed sequence.
+* DMA: the F1 controller is channels at ``0x40020000``, not the F4 stream
+  file. Enabling a channel copies between ``CPAR`` and ``CMAR``.
 
 RCC and GPIO keep the public methods the rest of the tree calls on the F4
 versions (``cpu_hz``, ``timer_hz``, ``watch``, ``output_level``,
@@ -20,10 +22,12 @@ up the same way.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar
 
 from rehost.config import parse_int, parse_u32
-from rehost.errors import ConfigError
+from rehost.errors import ConfigError, MachineError
+from rehost.memory import access_mask
 from rehost.nvic import NUM_EXTERNAL
 from rehost.peripherals.registry import register
 from rehost.peripherals.stm32f4 import (
@@ -34,6 +38,8 @@ from rehost.peripherals.stm32f4 import (
     RegFile,
     _follow_bits,
 )
+
+logger = logging.getLogger(__name__)
 
 _PLLMUL = {value: value + 2 for value in range(14)} | {14: 16, 15: 16}
 
@@ -610,3 +616,339 @@ class AdcF1(RegFile):
                 f"dr: {self._dr:#x} armed: {int(self._armed)} irq: {irq}"
             )
         ]
+
+
+# RM0008 DMA channel register file. CCR at 0x08, then CNDTR, CPAR, CMAR, stride 0x14.
+_CCR = 0
+_CNDTR = 4
+_CPAR = 8
+_CMAR = 12
+_EN = 1 << 0
+_TCIE = 1 << 1
+_HTIE = 1 << 2
+_TEIE = 1 << 3
+_DIR = 1 << 4
+_CIRC = 1 << 5
+_PINC = 1 << 6
+_MINC = 1 << 7
+_MEM2MEM = 1 << 14
+_CCR_MASK = 0x7FFF
+_HT = 2
+_TC = 1
+_TE = 3
+_CCR_FIELDS = {
+    0: "EN",
+    1: "TCIE",
+    2: "HTIE",
+    3: "TEIE",
+    4: "DIR",
+    5: "CIRC",
+    6: "PINC",
+    7: "MINC",
+    8: "PSIZE",
+    10: "MSIZE",
+    12: "PL",
+    14: "MEM2MEM",
+}
+
+
+def _width(code: int) -> int | None:
+    """Byte width for a PSIZE/MSIZE field. 0b11 is reserved."""
+    if code > 2:
+        return None
+    return 1 << code
+
+
+@register("stm32f1_dma")
+class DmaF1(RegFile):
+    """STM32F10x / GD32F10x DMA (RM0008).
+
+    DMA1 has seven channels and IRQs 11–17 (``irq_base`` 11). DMA2, on
+    high-density parts, has five channels and IRQs 56–60 (``irq_base`` 56).
+    ``CCR.EN`` rising with ``CNDTR > 0`` copies that many items between
+    ``CPAR`` and ``CMAR``. ``DIR`` 0 reads the peripheral address and writes
+    the memory address; ``DIR`` 1 does the opposite. ``MEM2MEM`` is the same
+    copy, started by software rather than by a request, and ``DIR`` still
+    chooses the source.
+
+    A peripheral address goes through the machine's MMIO path, so a write to
+    ``USART1->DR`` is captured by the UART plugin and a read of ``ADC1->DR``
+    returns that plugin's sample. RAM and flash go through guest memory.
+    Each item is one access of ``PSIZE`` on the peripheral port and one of
+    ``MSIZE`` on the memory port (right-aligned when the widths differ; the
+    F1 has no FIFO to pack several beats into one word). ``PINC`` and
+    ``MINC`` advance those ports by their own width. ``CPAR`` and ``CMAR``
+    keep the addresses software programmed.
+
+    Normal mode leaves ``CNDTR`` at 0 and clears ``EN``. Circular mode
+    reloads ``CNDTR`` and leaves ``EN`` set, but only one pass runs: the
+    peripheral is always ready here, and another pass would not return.
+    ``CIRC`` together with ``MEM2MEM`` is ignored and the copy is one-shot,
+    which is the combination the reference manual forbids. Half and full
+    completion set ``HTIF`` / ``TCIF`` and ``GIF``. A reserved size, an
+    unaligned address, or a failed access sets ``TEIF`` and stops the
+    channel. The channel IRQ (``irq_base + channel - 1``) is pended when
+    ``HTIE``, ``TCIE``, or ``TEIE`` matches a flag this pass raised.
+
+    ``ISR`` is read-only. ``IFCR`` is write-1-to-clear: ``CGIF`` clears that
+    channel's four flags, and ``CTCIF`` / ``CHTIF`` / ``CTEIF`` clear their
+    own flag and clear ``GIF`` once none of the three remain.
+    """
+
+    config_keys = RegFile.config_keys | {"channels", "irq_base"}
+    modeled_offsets = frozenset({0x00, 0x04})
+    register_names: ClassVar[dict[int, str]] = {0x00: "ISR", 0x04: "IFCR"}
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.channels = parse_int(self.config.get("channels", 7), what=f"{self.name} channels")
+        if not 1 <= self.channels <= 7:
+            raise ConfigError(f"{self.name} channels must be from 1 to 7, not {self.channels}")
+        self.irq_base = parse_int(self.config.get("irq_base", 11), what=f"{self.name} irq_base")
+        last = self.irq_base + self.channels - 1
+        if self.irq_base < 0 or last >= NUM_EXTERNAL:
+            raise ConfigError(
+                f"{self.name} irq_base {self.irq_base} does not fit {self.channels} channels"
+            )
+        self._machine: Any = None
+        self._busy = False
+        self._mark()
+
+    def bind_machine(self, machine: Any) -> None:
+        """Copy through ``machine`` and pend IRQs on it. Called while the machine is built."""
+        self._machine = machine
+
+    def transform_read(self, offset: int, stored: int) -> int:
+        if offset == 0x04:
+            return 0
+        if offset == 0x00:
+            return stored & self._isr_mask
+        decoded = self._decode(offset)
+        if decoded is None:
+            return stored
+        _channel, index = decoded
+        if index == _CNDTR:
+            return stored & 0xFFFF
+        if index == _CCR:
+            return stored & _CCR_MASK
+        return stored
+
+    def transform_write(self, offset: int, old: int, new: int) -> int:
+        if offset == 0x00:
+            return old & self._isr_mask
+        if offset == 0x04:
+            self._clear_flags(new)
+            return 0
+        decoded = self._decode(offset)
+        if decoded is None:
+            return new
+        channel, index = decoded
+        if index == _CNDTR:
+            if self._enabled(channel):
+                return old & 0xFFFF
+            return new & 0xFFFF
+        if index in (_CPAR, _CMAR):
+            if self._enabled(channel):
+                return old
+            return new & 0xFFFFFFFF
+        merged = new & _CCR_MASK
+        if old & _EN:
+            # The channel is running. Software may clear EN. Other bits stick.
+            if merged & _EN:
+                return old & _CCR_MASK
+            return (old & _CCR_MASK) & ~_EN
+        if not merged & _EN:
+            return merged
+        if self._busy:
+            self._raise_flag(channel, _TE)
+            self._pend(channel, merged, ht=False, tc=False, te=True)
+            return merged & ~_EN
+        self._busy = True
+        try:
+            return self._start(channel, merged)
+        finally:
+            self._busy = False
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        super().restore_state(state)
+        self._mark()
+
+    def debug_lines(self) -> list[str]:
+        isr = self.cells.get(0, 0) & self._isr_mask
+        shown: list[str] = []
+        for channel in range(1, self.channels + 1):
+            base = self._channel_base(channel)
+            ccr = self.cells.get(base, 0) & _CCR_MASK
+            ndtr = self.cells.get(base + _CNDTR, 0) & 0xFFFF
+            flags = (isr >> (4 * (channel - 1))) & 0xF
+            if not (ccr & _EN or ndtr or flags):
+                continue
+            cpar = self.cells.get(base + _CPAR, 0)
+            cmar = self.cells.get(base + _CMAR, 0)
+            shown.append(
+                f"ch{channel} en={ccr & 1} ndtr={ndtr} ccr={ccr:#x} "
+                f"cpar={cpar:#x} cmar={cmar:#x} flags={flags:#x}"
+            )
+        if not shown:
+            return [f"{self.name}: idle"]
+        return [f"{self.name}: isr {isr:#x} " + " ".join(shown)]
+
+    @property
+    def _isr_mask(self) -> int:
+        return (1 << (4 * self.channels)) - 1
+
+    def _mark(self) -> None:
+        """Name the channel file and keep those words modeled across a restore."""
+        self._names[0x00] = "ISR"
+        self._names[0x04] = "IFCR"
+        isr_fields: dict[int, str] = {}
+        ifcr_fields: dict[int, str] = {}
+        for channel in range(1, self.channels + 1):
+            shift = 4 * (channel - 1)
+            isr_fields[shift] = f"GIF{channel}"
+            isr_fields[shift + 1] = f"TCIF{channel}"
+            isr_fields[shift + 2] = f"HTIF{channel}"
+            isr_fields[shift + 3] = f"TEIF{channel}"
+            ifcr_fields[shift] = f"CGIF{channel}"
+            ifcr_fields[shift + 1] = f"CTCIF{channel}"
+            ifcr_fields[shift + 2] = f"CHTIF{channel}"
+            ifcr_fields[shift + 3] = f"CTEIF{channel}"
+            base = self._channel_base(channel)
+            self._names[base] = f"CCR{channel}"
+            self._names[base + _CNDTR] = f"CNDTR{channel}"
+            self._names[base + _CPAR] = f"CPAR{channel}"
+            self._names[base + _CMAR] = f"CMAR{channel}"
+            self._fields[base] = dict(_CCR_FIELDS)
+            for index in (_CCR, _CNDTR, _CPAR, _CMAR):
+                self._modeled.add(base + index)
+        self._fields[0x00] = isr_fields
+        self._fields[0x04] = ifcr_fields
+        self._modeled.update((0x00, 0x04))
+
+    def _channel_base(self, channel: int) -> int:
+        return 0x08 + 0x14 * (channel - 1)
+
+    def _decode(self, offset: int) -> tuple[int, int] | None:
+        if offset < 0x08:
+            return None
+        channel, index = divmod(offset - 0x08, 0x14)
+        channel += 1
+        if channel > self.channels or index not in (_CCR, _CNDTR, _CPAR, _CMAR):
+            return None
+        return channel, index
+
+    def _enabled(self, channel: int) -> bool:
+        return bool(self.cells.get(self._channel_base(channel), 0) & _EN)
+
+    def _raise_flag(self, channel: int, bit: int) -> None:
+        shift = 4 * (channel - 1)
+        isr = self.cells.get(0, 0) | (1 << shift) | (1 << (shift + bit))
+        self.cells[0] = isr & self._isr_mask
+
+    def _clear_flags(self, value: int) -> None:
+        isr = self.cells.get(0, 0)
+        for channel in range(1, self.channels + 1):
+            shift = 4 * (channel - 1)
+            bits = (value >> shift) & 0xF
+            if not bits:
+                continue
+            if bits & 1:  # CGIF clears GIF, TCIF, HTIF and TEIF
+                isr &= ~(0xF << shift)
+                continue
+            if bits & 2:
+                isr &= ~(1 << (shift + _TC))
+            if bits & 4:
+                isr &= ~(1 << (shift + _HT))
+            if bits & 8:
+                isr &= ~(1 << (shift + _TE))
+            if (isr & (0xE << shift)) == 0:
+                isr &= ~(1 << shift)
+        self.cells[0] = isr & self._isr_mask
+
+    def _pend(self, channel: int, ccr: int, *, ht: bool, tc: bool, te: bool) -> None:
+        machine = self._machine
+        if machine is None:
+            return
+        if not ((ht and ccr & _HTIE) or (tc and ccr & _TCIE) or (te and ccr & _TEIE)):
+            return
+        machine.inject_irq(self.irq_base + channel - 1)
+
+    def _start(self, channel: int, ccr: int) -> int:
+        base = self._channel_base(channel)
+        count = self.cells.get(base + _CNDTR, 0) & 0xFFFF
+        if count == 0:
+            return ccr & ~_EN
+        periph_width = _width((ccr >> 8) & 3)
+        mem_width = _width((ccr >> 10) & 3)
+        if periph_width is None or mem_width is None or self._machine is None:
+            self._raise_flag(channel, _TE)
+            self._pend(channel, ccr, ht=False, tc=False, te=True)
+            return ccr & ~_EN
+        periph = self.cells.get(base + _CPAR, 0) & 0xFFFFFFFF
+        mem = self.cells.get(base + _CMAR, 0) & 0xFFFFFFFF
+        to_periph = bool(ccr & _DIR)
+        half = count // 2
+        saw_ht = False
+        moved = 0
+        error = False
+        for _ in range(count):
+            if to_periph:
+                src, src_width, dst, dst_width = mem, mem_width, periph, periph_width
+            else:
+                src, src_width, dst, dst_width = periph, periph_width, mem, mem_width
+            if src & (src_width - 1) or dst & (dst_width - 1):
+                logger.debug("%s channel %d misaligned %#x -> %#x", self.name, channel, src, dst)
+                error = True
+                break
+            try:
+                self._store(dst, self._load(src, src_width), dst_width)
+            except MachineError as exc:
+                logger.debug("%s channel %d: %s", self.name, channel, exc)
+                error = True
+                break
+            if ccr & _PINC:
+                periph = (periph + periph_width) & 0xFFFFFFFF
+            if ccr & _MINC:
+                mem = (mem + mem_width) & 0xFFFFFFFF
+            moved += 1
+            if half and moved == half:
+                saw_ht = True
+                self._raise_flag(channel, _HT)
+        if error:
+            self.cells[base + _CNDTR] = (count - moved) & 0xFFFF
+            self._raise_flag(channel, _TE)
+            self._pend(channel, ccr, ht=saw_ht, tc=False, te=True)
+            return ccr & ~_EN
+        # One pass only. Circular reloads the count software programmed and
+        # stays enabled; memory-to-memory is never circular.
+        circular = bool(ccr & _CIRC) and not bool(ccr & _MEM2MEM)
+        self.cells[base + _CNDTR] = count if circular else 0
+        self._raise_flag(channel, _TC)
+        self._pend(channel, ccr, ht=saw_ht, tc=True, te=False)
+        return ccr if circular else (ccr & ~_EN)
+
+    def _load(self, address: int, size: int) -> int:
+        return self._access(address, size, write=False, value=0)
+
+    def _store(self, address: int, value: int, size: int) -> None:
+        self._access(address, size, write=True, value=value & access_mask(size))
+
+    def _access(self, address: int, size: int, *, write: bool, value: int) -> int:
+        machine = self._machine
+        if machine is None:
+            raise MachineError(f"{self.name} is not bound to a machine")
+        region = machine.memory.region_at(address)
+        peripheral = None if region is None else region.peripheral
+        if peripheral is not None:
+            if not region.contains_access(address, size):
+                raise MachineError(
+                    f"{self.name} access {address:#x} size {size} spills out of {region.name}"
+                )
+            if write:
+                machine.write_mmio(address, value, size)
+                return 0
+            return machine.read_mmio(address, size) & access_mask(size)
+        if write:
+            machine.write_memory(address, value.to_bytes(size, "little"))
+            return 0
+        return int.from_bytes(machine.read_memory(address, size), "little")
