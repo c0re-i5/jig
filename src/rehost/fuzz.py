@@ -15,9 +15,12 @@ AFL++: a little-endian ``u32`` length followed by the testcase bytes.
 ``PersistentHarness.exec_one`` restores a checkpoint, applies one testcase,
 and runs. The checkpoint is the reset state, or, when
 ``fuzz.checkpoint.mode`` is ``banner``, the state after the UART has
-transmitted and gone quiet. ``jig-emu fuzz`` drives that hook from an
-in-process campaign (``rehost.campaign``) or, when spawned by afl-fuzz,
-from an AFL++ persistent-mode forkserver (``rehost.forkserver``).
+transmitted and gone quiet, or, when it is ``instructions``, the state
+after a fixed number of guest instructions. ``jig-emu fuzz`` drives that
+hook from an in-process campaign (``rehost.campaign``, including
+``--cmplog`` and ``jig-emu triage``) or, when spawned by afl-fuzz, from
+an AFL++ persistent-mode forkserver (``rehost.forkserver``). Both call
+``checkpoint`` once, then ``exec_one``.
 """
 
 from __future__ import annotations
@@ -333,12 +336,15 @@ class _ExecQuiet:
 class PersistentHarness:
     """Snapshot, apply one input, run, and restore on the next call.
 
-    Take the checkpoint at boot, before any fuzzer bytes are applied, so each
+    Take the checkpoint before any fuzzer bytes are applied, so each
     ``exec_one`` starts from the same CPU, RAM, peripheral, and NVIC state.
-    The in-tree campaign and the AFL++ forkserver both call ``exec_one``.
-    ``reset_to_checkpoint`` is the same restore without a testcase, and it
-    does not require a ``fuzz:`` section. When a coverage map is attached to
-    the machine, ``run`` clears it for this execution only.
+    ``boot`` snapshots reset. ``banner`` and ``instructions`` run the guest
+    once to a post-boot state and snapshot that. The in-tree campaign
+    (including CmpLog and triage) and the AFL++ forkserver both call
+    ``checkpoint`` and then ``exec_one``. ``reset_to_checkpoint`` is the
+    same restore without a testcase, and it does not require a ``fuzz:``
+    section. When a coverage map is attached to the machine, ``run`` clears
+    it for this execution only.
     """
 
     def __init__(self, machine) -> None:
@@ -360,7 +366,7 @@ class PersistentHarness:
         return self._fuzz
 
     def checkpoint(self):
-        """Snapshot the baseline. Banner mode runs the guest once to get there.
+        """Snapshot the baseline. Banner and instructions modes run once to get there.
 
         A second call returns the same snapshot. It does not run again, so
         a testcase cannot move the baseline.
@@ -369,8 +375,11 @@ class PersistentHarness:
             return self._snapshot
         started = time.perf_counter()
         fuzz = self.machine.config.fuzz
-        if fuzz is not None and fuzz.checkpoint.mode == "banner":
+        mode = None if fuzz is None else fuzz.checkpoint.mode
+        if mode == "banner":
             self._reach_banner(fuzz)
+        elif mode == "instructions":
+            self._reach_instructions(fuzz)
         elif not self.machine.booted:
             self.machine.boot()
         self._snapshot = self.machine.snapshot()
@@ -410,12 +419,52 @@ class PersistentHarness:
                 "if the banner never pauses."
             )
 
+    def _reach_instructions(self, fuzz) -> None:
+        """Boot, retire the configured count, and leave the machine there.
+
+        ``run.timeout_ms`` still bounds the warmup. The instruction count is
+        applied by overriding ``run.max_instructions`` for this run only, the
+        same way the banner cap is applied, and the saved limit is put back
+        before ``exec_one``. A fault, a halt, or a timeout before the count
+        is an error: the snapshot would be a half-booted image.
+        """
+        spec = fuzz.checkpoint
+        if spec.instructions is None:
+            raise ConfigError("fuzz.checkpoint mode instructions requires instructions")
+        if not self.machine.booted:
+            self.machine.boot()
+        run = self.machine.config.run
+        saved = run.max_instructions
+        run.max_instructions = spec.instructions
+        try:
+            result = self.machine.run()
+        finally:
+            run.max_instructions = saved
+        if result.status != STATUS_LIMIT or result.instructions != spec.instructions:
+            raise FuzzInputError(
+                f"instructions checkpoint stopped after {result.instructions} instructions "
+                f"({result.status}: {result.detail}), wanted {spec.instructions}. "
+                "The guest has to retire that many instructions without halting or faulting. "
+                "Raise run.timeout_ms if the warmup timed out."
+            )
+
     def _remember_checkpoint(self, fuzz) -> None:
         registers = self.machine.backend.read_registers()
         self.checkpoint_pc = int(registers.get("pc", 0))
         self.checkpoint_mode = "boot" if fuzz is None else fuzz.checkpoint.mode
         self.checkpoint_uart = None
         self.checkpoint_tx = b""
+        if self.checkpoint_mode == "instructions":
+            self.checkpoint_instructions = self.machine._instructions
+            print(
+                "checkpoint: instructions "
+                f"pc: {self.checkpoint_pc:#010x} "
+                f"instructions: {self.checkpoint_instructions} "
+                f"warmup: {self.checkpoint_seconds:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
         if fuzz is None or fuzz.checkpoint.mode != "banner":
             self.checkpoint_instructions = 0
             return

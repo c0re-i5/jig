@@ -197,3 +197,82 @@ def test_uart_fuzz_mode_and_banner_checkpoint():
                 }
             )
         )
+
+
+def _checkpoint_config(checkpoint, *, mode="buffer"):
+    fuzz: dict = {"mode": mode, "checkpoint": checkpoint}
+    overrides: dict = {}
+    if mode == "buffer":
+        fuzz["buffer"] = {"address": 0x20000000, "max_size": 4}
+    elif mode == "uart":
+        fuzz["uart"] = {"name": "uart0", "max_size": 8}
+        overrides["memory"] = [
+            {"name": "flash", "base": 0, "size": 0x1000, "perms": "rx"},
+            {"name": "sram", "base": 0x20000000, "size": 0x1000, "perms": "rw"},
+            _uart_region(),
+        ]
+    elif mode != "mmio":
+        raise AssertionError(mode)
+    return parse_config(_minimal(fuzz=fuzz, **overrides))
+
+
+def test_instructions_checkpoint_accepts_a_count_for_every_sink():
+    """``instructions`` is the retired count, like ``--serial-after``.
+
+    ``max_instructions`` stays the banner warmup cap. A silent target uses
+    the count on a uart, buffer, or mmio sink.
+    """
+    counted = _checkpoint_config({"mode": "instructions", "instructions": 12})
+    assert counted.fuzz is not None
+    assert counted.fuzz.checkpoint.mode == "instructions"
+    assert counted.fuzz.checkpoint.instructions == 12
+    assert counted.fuzz.checkpoint.max_instructions is None
+    assert counted.fuzz.checkpoint.idle_instructions is None
+    assert counted.fuzz.checkpoint.contains is None
+
+    hex_count = _checkpoint_config({"mode": "instructions", "instructions": "0x20"}, mode="mmio")
+    assert hex_count.fuzz is not None
+    assert hex_count.fuzz.checkpoint.instructions == 32
+
+    uart = _checkpoint_config({"mode": "instructions", "instructions": 40}, mode="uart")
+    assert uart.fuzz is not None
+    assert uart.fuzz.mode == "uart"
+    assert uart.fuzz.checkpoint.instructions == 40
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "mode", "match"),
+    [
+        ({"mode": "instructions"}, "buffer", "requires instructions"),
+        ({"mode": "instructions", "instructions": None}, "buffer", "requires instructions"),
+        ({"mode": "instructions", "instructions": 0}, "buffer", "must be >= 1"),
+        ({"mode": "instructions", "instructions": -4}, "buffer", "must be >= 1"),
+        ({"mode": "instructions", "instructions": "nope"}, "buffer", "not an integer"),
+        ({"mode": "instructions", "instructions": True}, "buffer", "must be an integer"),
+        (
+            {"mode": "instructions", "instructions": 8, "idle_instructions": 4},
+            "buffer",
+            "does not use idle_instructions",
+        ),
+        (
+            {"mode": "instructions", "instructions": 8, "max_instructions": 16},
+            "buffer",
+            "does not use max_instructions",
+        ),
+        (
+            {"mode": "instructions", "instructions": 8, "contains": "boot"},
+            "buffer",
+            "requires mode banner",
+        ),
+        ({"mode": "instruction", "instructions": 8}, "buffer", "boot', 'banner', or 'instructions'"),
+        ({"mode": "boot", "instructions": 8}, "buffer", "does not use instructions"),
+        (
+            {"mode": "banner", "idle_instructions": 4, "instructions": 8},
+            "uart",
+            "does not use instructions",
+        ),
+    ],
+)
+def test_instructions_checkpoint_rejects_missing_and_foreign_keys(checkpoint, mode, match):
+    with pytest.raises(ConfigError, match=match):
+        _checkpoint_config(checkpoint, mode=mode)
