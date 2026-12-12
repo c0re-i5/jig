@@ -957,7 +957,11 @@ class Machine:
             self._on_code_impl(address, size)
         finally:
             native = self._native
-            if native is not None and native.active:
+            # Rejoin can return to the native hook, which reads the shadow.
+            # Without it, the per-instruction hook is the rest of the run and
+            # republishing timers and the NVIC on every instruction only
+            # burns the wall-clock budget of a long UART poll.
+            if native is not None and native.active and self.config.run.block_rejoin:
                 native.sync_from_step()
 
     def _on_code_impl(self, address: int, size: int) -> None:

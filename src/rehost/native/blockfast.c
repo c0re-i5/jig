@@ -930,6 +930,12 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
         return;
     }
     state->in_fast_block = 0;
+    /* Without block_rejoin, the first sensitive block pins the rest of the
+     * run to the per-instruction hook. That hook already clocks and counts.
+     * Calling back into Python here would only repeat a no-op block callback. */
+    if (state->use_insn && !state->block_rejoin) {
+        return;
+    }
     if (state->many_halts || state->clock_hot || state->uart_hot || state->defer_retire || state->fault ||
         state->it_end || state->reset_request) {
         call_slow(state, address, size);
@@ -941,9 +947,6 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
             return;
         }
         state->redirect_valid = 0;
-    }
-    if (state->use_insn && !state->block_rejoin) {
-        return;
     }
     ent = lookup_block(state, addr, size);
     if (ent == NULL) {
