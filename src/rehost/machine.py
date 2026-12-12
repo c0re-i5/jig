@@ -958,9 +958,9 @@ class Machine:
         finally:
             native = self._native
             # Rejoin can return to the native hook, which reads the shadow.
-            # Without it, the per-instruction hook is the rest of the run and
-            # republishing timers and the NVIC on every instruction only
-            # burns the wall-clock budget of a long UART poll.
+            # Mark it stale here. Publishing timers and the NVIC on every
+            # stepped instruction made an IT loop slower than the Python
+            # block hook; the next straight-line block publishes once.
             if native is not None and native.active and self.config.run.block_rejoin:
                 native.sync_from_step()
 

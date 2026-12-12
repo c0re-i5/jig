@@ -192,6 +192,10 @@ class JigState(ctypes.Structure):
         ("ext_prio", ctypes.c_uint8 * 256),
         ("active", ctypes.c_uint8 * 272),
         ("shpr", ctypes.c_uint8 * 16),
+        ("shadow_live", ctypes.c_uint32),
+        ("shadow_stale", ctypes.c_uint32),
+        ("in_it", ctypes.c_uint32),
+        ("sync_cb", ctypes.c_uint64),
     ]
 
 
@@ -370,13 +374,16 @@ class BlockEngine:
         slow_type = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p)
         pend_type = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_int32, ctypes.c_void_p)
         step_type = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
+        sync_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
         slow = slow_type(self._on_slow)
         pend = pend_type(self._on_pend)
         step = step_type(self._on_step)
-        self._callbacks.extend((slow, pend, step))
+        sync = sync_type(self._on_sync)
+        self._callbacks.extend((slow, pend, step, sync))
         state.contents.slow_cb = ctypes.cast(slow, ctypes.c_void_p).value or 0
         state.contents.pend_cb = ctypes.cast(pend, ctypes.c_void_p).value or 0
         state.contents.step_cb = ctypes.cast(step, ctypes.c_void_p).value or 0
+        state.contents.sync_cb = ctypes.cast(sync, ctypes.c_void_p).value or 0
 
         add = ctypes.cast(uclib.uc_hook_add, ctypes.c_void_p)
         self.lib.jig_install_block.argtypes = [
@@ -513,11 +520,13 @@ class BlockEngine:
         state.cov_prev = 0
         state.in_fast_block = 0
         state.block_n = 0
+        state.shadow_stale = 0
         self._publish_control(machine)
         self._publish_devices()
         self._publish_nvic()
         self._publish_coverage(machine)
         self._refresh_retire()
+        state.shadow_live = 1
 
     def end_run(self) -> None:
         machine = self._machine_ref()
@@ -526,13 +535,12 @@ class BlockEngine:
             self.state.contents.armed = 0
             return
         self._apply_retire()
-        # A stepped tail (_on_code) owns the devices and the counters after
-        # the last native block. Copying the native shadow back would drop it.
-        if machine._instructions > int(self.state.contents.instructions):
-            self.sync_from_step()
-        else:
+        # A stepped tail owns the devices and the counters. Copying the
+        # native shadow back would drop instructions Python already retired.
+        if self.state.contents.shadow_live:
             self._flush_devices()
             self._flush_cpu(machine)
+            self.state.contents.shadow_live = 0
         added = int(self.state.contents.fast_blocks)
         machine._fast_block_count += added
         self.state.contents.fast_blocks = 0
@@ -558,14 +566,19 @@ class BlockEngine:
         return True
 
     def sync_from_step(self) -> None:
-        """Copy Python state after one stepped instruction back into the shadow."""
+        """Mark the shadow stale after one stepped instruction.
+
+        Republishing the NVIC and every timer slot here made a tight loop
+        that has to be stepped (an IT block, a return) many times slower
+        than the Python block hook. The next straight-line block publishes
+        once, before it trusts the copy.
+        """
+        state = self.state.contents
+        state.shadow_stale = 1
+        state.shadow_live = 0
         machine = self._machine_ref()
-        if machine is None:
-            return
-        self._publish_cpu(machine)
-        self._publish_devices()
-        self._publish_nvic()
-        self._publish_coverage(machine)
+        if machine is not None:
+            state.use_insn = 1 if machine._use_insn else 0
 
     def before_mmio(self) -> None:
         if self.active and self.state.contents.in_fast_block:
@@ -617,7 +630,6 @@ class BlockEngine:
         machine = self._machine_ref()
         state = self.state.contents
         state.cpu_hz = machine._cpu_hz() & 0xFFFFFFFF
-        hot = self._unknown_clock
         for index, plugin in enumerate(self.tims):
             slot = state.tims[index]
             cpu_hz = 1
@@ -676,6 +688,12 @@ class BlockEngine:
             slot.events = plugin.events & 0xFFFFFFFF
             slot.sr_written = 0
             slot.cnt_written = 0
+        self._publish_devices_hot(machine)
+
+    def _publish_devices_hot(self, machine) -> None:
+        """Clock and UART flags that force the interpreter, without copying slots."""
+        state = self.state.contents
+        hot = self._unknown_clock
         for method in machine._clock_hooks:
             plugin_obj = getattr(method, "__self__", None)
             if plugin_obj is None:
@@ -844,21 +862,77 @@ class BlockEngine:
         if apply is not None:
             apply(consumed)
 
-    def _on_slow(self, address, size, _user) -> None:
+    def _on_sync(self, _user) -> None:
+        """Publish Python state into the shadow before a straight-line block."""
         machine = self._machine_ref()
         if machine is None:
             return
-        self._touched = True
-        self._apply_retire()
-        self._flush_devices()
-        self._flush_cpu(machine)
-        machine._on_block(int(address), int(size))
         self._publish_cpu(machine)
         self._publish_control(machine)
         self._publish_devices()
         self._publish_nvic()
         self._publish_coverage(machine)
         self._refresh_retire()
+        state = self.state.contents
+        state.shadow_live = 1
+        state.shadow_stale = 0
+
+    def _on_slow(self, address, size, _user) -> None:
+        machine = self._machine_ref()
+        if machine is None:
+            return
+        self._touched = True
+        state = self.state.contents
+        self._apply_retire()
+        # The native fast path is the clock of record only while it has been
+        # retiring blocks. A stepped run already updated the Python objects;
+        # flushing the stale shadow would roll those clocks back.
+        if state.shadow_live:
+            self._flush_devices()
+            self._flush_cpu(machine)
+            state.shadow_live = 0
+        machine._on_block(int(address), int(size))
+        self._publish_hot_flags(machine)
+        self._refresh_retire()
+        if self._resume_native(machine):
+            self._on_sync(None)
+        else:
+            state.shadow_stale = 1
+            state.shadow_live = 0
+
+    def _resume_native(self, machine) -> bool:
+        """True when the next straight-line block can stay in C."""
+        if machine._use_insn:
+            return False
+        state = self.state.contents
+        if state.clock_hot or state.uart_hot or state.defer_retire or state.many_halts:
+            return False
+        if state.fault or state.reset_request or state.it_end:
+            return False
+        return True
+
+    def _publish_hot_flags(self, machine) -> None:
+        """Scalars the C hook checks before it will stay in the interpreter.
+
+        Copying the NVIC arrays and every timer slot on this path is what
+        made a Python fallback slower than ``JIG_NATIVE_BLOCK=0``.
+        """
+        state = self.state.contents
+        state.use_insn = 1 if machine._use_insn else 0
+        self._publish_devices_hot(machine)
+        nvic = getattr(machine.backend, "nvic", None)
+        if nvic is None:
+            return
+        state.fault = 1 if nvic.fault else 0
+        state.it_end = int(nvic.it_end) & 0xFFFFFFFF
+        state.reset_request = 1 if nvic.reset_request else 0
+        state.in_handler = 1 if nvic.active else 0
+        redirect = machine.backend._redirect_pc
+        if redirect is None:
+            state.redirect_valid = 0
+        else:
+            state.redirect_valid = 1
+            state.redirect_pc = int(redirect) & ~1
 
     def _on_pend(self, kind, ident, _user) -> None:
         machine = self._machine_ref()
