@@ -24,6 +24,8 @@
 #define CACHE_BITS 11
 #define CACHE_SIZE (1u << CACHE_BITS)
 #define GRANULE 256u
+/* EPSR ITSTATE, the same bits unicorn_cortexm clears after a memory hook. */
+#define ITSTATE_MASK ((3u << 25) | (0x3Fu << 10))
 #define EXC_NMI 2
 #define EXC_HARDFAULT 3
 #define EXC_PENDSV 14
@@ -34,6 +36,7 @@
 #define FLAG_SENS 1u
 #define FLAG_FP 2u
 #define FLAG_HALT 4u
+#define FLAG_IT 8u
 #define RETIRE_UNLIMITED (~(uint64_t)0)
 
 typedef uint32_t (*mem_read_fn)(void *, uint64_t, void *, size_t);
@@ -44,6 +47,7 @@ typedef uint32_t (*hook_add_fn)(void *, void *, int32_t, void *, void *, uint64_
 typedef void (*slow_fn)(uint64_t, uint32_t, void *);
 typedef void (*pend_fn)(uint32_t, int32_t, void *);
 typedef void (*step_fn)(uint32_t, void *);
+typedef void (*sync_fn)(void *);
 
 typedef struct TimSlot {
     uint32_t present;
@@ -191,6 +195,16 @@ typedef struct JigState {
     uint8_t ext_prio[256];
     uint8_t active[272];
     uint8_t shpr[16];
+    /* shadow_live: the C clock/counter copy is the one Python must read back.
+     * shadow_stale: Python has moved on (a stepped instruction, or a block
+     * that stayed in the interpreter) and the fast path has to publish
+     * before it trusts the copy. sync_cb does that publish. */
+    uint32_t shadow_live;
+    uint32_t shadow_stale;
+    /* Set for the block about to run when it contains an IT instruction.
+     * The SRAM write hook clears leaked ITSTATE only then. */
+    uint32_t in_it;
+    uint64_t sync_cb;
 } JigState;
 
 typedef struct CacheEnt {
@@ -381,6 +395,9 @@ static int decode_block(JigState *state, uint32_t addr, uint32_t size, CacheEnt 
         }
         if (sensitive(first, has_second, second)) {
             flags |= FLAG_SENS;
+        }
+        if ((first & 0xFF00u) == 0xBF00u && (first & 0xFu) != 0) {
+            flags |= FLAG_IT;
         }
         if (length == 4u && (first & 0xFC00u) == 0xEC00u) {
             flags |= FLAG_FP;
@@ -883,6 +900,22 @@ static void retire_block(JigState *state, uint32_t addr, const CacheEnt *ent) {
     }
     state->fast_blocks++;
     state->in_fast_block = 1;
+    state->shadow_live = 1;
+    state->shadow_stale = 0;
+}
+
+static void note_it(JigState *state, uint32_t addr, uint32_t size) {
+    CacheEnt *ent = lookup_block(state, addr, size);
+    state->in_it = (ent != NULL && (ent->flags & FLAG_IT) != 0) ? 1u : 0u;
+}
+
+static void publish_shadow(JigState *state) {
+    sync_fn sync = (sync_fn)(uintptr_t)state->sync_cb;
+    if (sync == NULL) {
+        state->shadow_stale = 0;
+        return;
+    }
+    sync((void *)(uintptr_t)state->cb_user);
 }
 
 static void clear_step(JigState *state) {
@@ -930,6 +963,9 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
         return;
     }
     state->in_fast_block = 0;
+    /* The block is about to execute, including when this hook returns
+     * without retiring it. SRAM stores inside an IT block have to see the flag. */
+    note_it(state, addr, size);
     /* Without block_rejoin, the first sensitive block pins the rest of the
      * run to the per-instruction hook. That hook already clocks and counts.
      * Calling back into Python here would only repeat a no-op block callback. */
@@ -954,10 +990,22 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
         return;
     }
     needs_python = (ent->flags & (FLAG_SENS | FLAG_HALT)) != 0 || (state->fpu && (ent->flags & FLAG_FP));
+    /* A stepped instruction leaves the shadow behind Python. Publish once
+     * before trusting it for a straight-line block. A sensitive block is
+     * going back to Python anyway, and publishing here would repeat the
+     * NVIC copy on every iteration of an IT loop. */
+    if (state->shadow_stale && !needs_python) {
+        publish_shadow(state);
+    }
     if (state->max_instructions && state->instructions + ent->n > state->max_instructions) {
         needs_python = 1;
     }
     if (state->retire_budget != RETIRE_UNLIMITED && (uint64_t)ent->n >= state->retire_budget) {
+        needs_python = 1;
+    }
+    /* publish_shadow can notice a clock or UART that now has to stay in Python. */
+    if (state->many_halts || state->clock_hot || state->uart_hot || state->defer_retire || state->fault ||
+        state->it_end || state->reset_request) {
         needs_python = 1;
     }
     if (needs_python) {
@@ -1006,6 +1054,27 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
     }
 }
 
+/* A store inside an IT block makes Unicorn copy condexec into xPSR and then
+ * translate the next block as conditional. The following branch is taken
+ * on that stale predicate, so a copy loop never exits. MMIO hooks clear the
+ * bits; SRAM writes have to as well. The read is the common case. */
+static void clear_itstate(JigState *state) {
+    reg_read_fn read = (reg_read_fn)(uintptr_t)state->fn_reg_read;
+    reg_write_fn write = (reg_write_fn)(uintptr_t)state->fn_reg_write;
+    uint64_t xpsr = 0;
+    if (read == NULL || write == NULL || state->reg_xpsr == 0) {
+        return;
+    }
+    if (read((void *)(uintptr_t)state->uc, (int32_t)state->reg_xpsr, &xpsr) != 0) {
+        return;
+    }
+    if ((xpsr & ITSTATE_MASK) == 0) {
+        return;
+    }
+    xpsr &= ~((uint64_t)ITSTATE_MASK);
+    write((void *)(uintptr_t)state->uc, (int32_t)state->reg_xpsr, &xpsr);
+}
+
 static void on_guest_write(void *uc, int32_t access, uint64_t address, int32_t size, int64_t value, void *user) {
     JigState *state = (JigState *)user;
     uint32_t i;
@@ -1039,6 +1108,9 @@ static void on_guest_write(void *uc, int32_t access, uint64_t address, int32_t s
         to = (end - 1u - ram->base) / GRANULE;
         for (granule = from; granule <= to && granule < ram->ngranules; granule++) {
             bits[granule >> 3] |= (uint8_t)(1u << (granule & 7u));
+        }
+        if (state->in_it) {
+            clear_itstate(state);
         }
     }
 }
