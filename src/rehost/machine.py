@@ -159,6 +159,11 @@ class Machine:
             bind_peripherals = getattr(plugin, "bind_peripherals", None)
             if bind_peripherals is not None:
                 bind_peripherals(self._by_name)
+        # DMA copies through this machine (an MMIO plugin, or RAM) and pends NVIC lines.
+        for plugin in self._peripherals:
+            bind_machine = getattr(plugin, "bind_machine", None)
+            if bind_machine is not None:
+                bind_machine(self)
         self._final_perms: dict[int, int] = {}
         self._hook_pages: set[int] = set()
         self._map_pages()

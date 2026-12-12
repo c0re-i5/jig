@@ -2,11 +2,11 @@
 """STM32F1 part profiles (Cortex-M3), also the shape of a GD32F10x.
 
 The F1 keeps the F4 register layout for USART, timers, SPI, I2C, EXTI and the
-watchdogs, so those windows reuse the F4 plugins. RCC, GPIO and the ADC are F1
-plugins (``stm32f1_rcc``, ``stm32f1_gpio``, ``stm32f1_adc``, in
-``rehost.peripherals.stm32f1``). Blocks with no behavior yet (DMA, CAN, USB,
-FSMC, SDIO, flash interface) are sticky register windows, so firmware can
-configure them and read the values back.
+watchdogs, so those windows reuse the F4 plugins. RCC, GPIO, the ADC and DMA
+are F1 plugins (``stm32f1_rcc``, ``stm32f1_gpio``, ``stm32f1_adc``,
+``stm32f1_dma``, in ``rehost.peripherals.stm32f1``). Blocks with no behavior
+yet (CAN, USB, FSMC, SDIO, flash interface) are sticky register windows, so
+firmware can configure them and read the values back.
 
 Part names:
 
@@ -17,8 +17,12 @@ Part names:
                  own DBGMCU idcode, which ``chip_config.idcode`` overrides
 
 Memory sizes, the idcode and the UID come from ``chip_config`` as for any chip.
-Not modeled: the F1 flash interface (``flash_if`` is storage), AFIO remap, DMA
-transfers (the ADC ``DMA`` bit is stored but does not move samples), ADC
+DMA1 is seven channels at ``0x40020000`` (IRQs 11–17). High-density parts
+also map DMA2 at ``0x40020400`` (channels 1–5, IRQs 56–60). The medium-density
+``stm32f103c8`` profile does not: that silicon has no DMA2. Enabling a channel
+copies; the controller is not paced by ADC requests. The ADC ``DMA`` bit is
+stored and does not itself move samples.
+Not modeled: the F1 flash interface (``flash_if`` is storage), AFIO remap, ADC
 external trigger events, and the USB/CAN cores.
 """
 
@@ -51,6 +55,7 @@ class Stm32F1(Stm32F4):
     idcode = 0x10036414  # DEV_ID 0x414 (high density), REV_ID 0x1003
     has_eth = False
     has_otg_hs = False
+    has_dma2 = True
     cpu = "cortex-m3"
 
     def build(self, options: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple[tuple[int, bytes], ...]]:
@@ -143,8 +148,9 @@ class Stm32F1(Stm32F4):
         regions.append(_usart("usart1", 0x40013800, 37))
         regions.append(_slot("adc3", 0x40013C00, "stm32f1_adc", config={"irq": 47}))
         regions.append(_slot("sdio", 0x40018000, "stm32_mmio", names={0: "POWER", 4: "CLKCR", 8: "ARG"}))
-        regions.append(_slot("dma1", 0x40020000, "stm32_mmio"))
-        regions.append(_slot("dma2", 0x40020400, "stm32_mmio"))
+        regions.append(_slot("dma1", 0x40020000, "stm32f1_dma", config={"channels": 7, "irq_base": 11}))
+        if self.has_dma2:
+            regions.append(_slot("dma2", 0x40020400, "stm32f1_dma", config={"channels": 5, "irq_base": 56}))
         regions.append(_slot("rcc", 0x40021000, "stm32f1_rcc", config={"hse_hz": hse_hz, "hsi_hz": hsi_hz}))
         regions.append(_slot("flash_if", 0x40022000, "stm32_mmio", names={0: "ACR", 0x0C: "SR"}))
         regions.append(_slot("crc", 0x40023000, "stm32_crc"))
@@ -160,12 +166,16 @@ class Stm32F103(Stm32F1):
 
 
 class Stm32F103C8(Stm32F1):
-    """F103C8 medium-density (64 KiB / 20 KiB), the blue-pill part."""
+    """F103C8 medium-density (64 KiB / 20 KiB), the blue-pill part.
+
+    Medium-density silicon has DMA1 only, so DMA2 is not mapped.
+    """
 
     chip_name = "stm32f103c8"
     flash_kb = 64
     sram_kb = 20
     idcode = 0x20036410  # DEV_ID 0x410 (medium density)
+    has_dma2 = False
 
 
 class Gd32F103(Stm32F103):
