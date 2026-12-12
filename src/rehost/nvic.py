@@ -73,6 +73,26 @@ REDIRECT = "redirect"
 STOP = "stop"
 
 
+class _PendingFlags(list):
+    """256 pending bits with an O(1) ``pending_count``.
+
+    Item assignment stays the public interface (tests and the MMIO writes
+    set ``external_pending[irq]`` directly). The count is what the block
+    hook checks so a quiet NVIC does not walk all 256 lines.
+    """
+
+    def __init__(self) -> None:
+        super().__init__([False] * NUM_EXTERNAL)
+        self.pending_count = 0
+
+    def __setitem__(self, index: int, value: bool) -> None:
+        flag = bool(value)
+        if list.__getitem__(self, index) == flag:
+            return
+        list.__setitem__(self, index, flag)
+        self.pending_count += 1 if flag else -1
+
+
 def raz_sp(value: int) -> int:
     """Clear SP[1:0]. Cortex-M ignores writes to those bits."""
     return value & 0xFFFFFFFC
@@ -171,7 +191,7 @@ class Nvic:
     def reset(self) -> None:
         """Architectural reset values for the registers this model owns."""
         self.external_enabled = [False] * NUM_EXTERNAL
-        self.external_pending = [False] * NUM_EXTERNAL
+        self.external_pending = _PendingFlags()
         self.external_priority = [0] * NUM_EXTERNAL
         self.shpr = {exc: 0 for exc in _SHPR_EXCEPTIONS}
         self.active: set[int] = set()
@@ -349,6 +369,38 @@ class Nvic:
             length = _it_block_length(first)
             if length:
                 self._arm_it_block(address, length)
+        return RETIRE
+
+    def any_pending(self) -> bool:
+        """True when any exception is latched, enabled or not."""
+        return bool(
+            self.external_pending.pending_count
+            or self.nmi_pending
+            or self.pendsv_pending
+            or self.systick_pending
+        )
+
+    def service_fast(self, address: int) -> str:
+        """Take a pending exception at a straight-line block boundary.
+
+        The block has no ``WFI``/``WFE``, ``SVC``, or exception return; those
+        stay on ``service``, which also decodes the instruction. A quiet NVIC
+        returns without reading registers or the halfword.
+        """
+        if self.fault:
+            return STOP
+        address &= 0xFFFFFFFE
+        if self.it_end:
+            if address < self.it_end:
+                return self.service(address, 2)
+            self.it_end = 0
+            self.it_remaining = 0
+        if not self.any_pending():
+            return RETIRE
+        exc_num = self.select_exception()
+        if exc_num is not None:
+            self.enter(exc_num, address)
+            return STOP if self.fault else REDIRECT
         return RETIRE
 
     def _arm_it_block(self, address: int, count: int) -> None:
@@ -757,6 +809,8 @@ class Nvic:
             yield EXC_PENDSV
         if self.systick_pending and EXC_SYSTICK not in self.active:
             yield EXC_SYSTICK
+        if self.external_pending.pending_count == 0:
+            return
         for irq, pending in enumerate(self.external_pending):
             exc = EXC_EXTERNAL + irq
             if pending and self.external_enabled[irq] and exc not in self.active:
@@ -1043,7 +1097,7 @@ class Nvic:
             value |= 1 << 28
         if self.systick_pending:
             value |= 1 << 26
-        if any(self.external_pending):
+        if self.external_pending.pending_count:
             value |= 1 << 22
         value |= (self.vectpending() & 0x1FF) << 12
         if ipsr and len(self.active) <= 1:

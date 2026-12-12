@@ -7,7 +7,10 @@ page mapping, register names, and hooks. Peripheral behavior lives in plugins.
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import mmap
+import platform
 
 from unicorn import (
     UC_ARCH_ARM,
@@ -68,6 +71,7 @@ from unicorn.unicorn_const import (
     UC_MEM_WRITE_PROT,
     UC_MEM_WRITE_UNMAPPED,
 )
+from unicorn.unicorn_py3.unicorn import HOOK_CODE_CFUNC, uc_engine, uc_hook_h, uclib
 
 from rehost.backends.base import CpuBackend, MemAccess
 from rehost.backends.registry import register_backend
@@ -168,7 +172,11 @@ class UnicornCortexM(CpuBackend):
                 raise BackendError(f"unicorn rejected cpu {cpu}: {exc}") from exc
         self.nvic = Nvic(_UnicornCore(self), fpu=fpu, cpuid=cpuid)
         self._scs_ready = False
-        self._code_hooked = False
+        self._code_inner = None
+        self._code_handle: int | None = None
+        self._gate_page = None
+        self._gate_flag: ctypes.c_ubyte | None = None
+        self._gate_cb = None
         # PC written by interrupt entry or exception return. The next code
         # hook must land there. None on the common path.
         self._redirect_pc: int | None = None
@@ -248,20 +256,96 @@ class UnicornCortexM(CpuBackend):
             raise BackendError(f"emu_stop failed: {exc}") from exc
 
     def hook_code(self, callback) -> None:
-        if self._code_hooked:
-            return
-        self._code_hooked = True
+        self._bind_code_callback(callback)
+        self.set_insn_hook(True)
 
-        def inner(_uc, address, size, _user) -> None:
-            # Alignment lives in the machine hook. Doing it here makes a
-            # block-mode gate, which returns immediately, pay three register
-            # reads on every instruction. The redirect check is one pointer
-            # compare unless an entry or exception return is outstanding.
+    def install_fast_gate(self, callback) -> bool:
+        """Per-instruction gate that returns in C until stepping is enabled.
+
+        Unicorn calls a code hook on every instruction once one is installed,
+        and a Python callback is too expensive to leave on the fast path.
+        x86_64 gets a few-byte trampoline: a flag byte, then either ``ret``
+        or a jump into the real callback. The hook is installed before any
+        translation, so flipping the flag affects the block that is about
+        to run. Other hosts keep the Python gate.
+        """
+        if platform.machine() != "x86_64" or self._gate_flag is not None:
+            return self._gate_flag is not None
+
+        @HOOK_CODE_CFUNC
+        def enter(_uc: uc_engine, address: int, size: int, _user: int) -> None:
             if self._reject_missed_redirect(address):
                 return
             callback(address, size)
 
-        self.uc.hook_add(UC_HOOK_CODE, inner)
+        # cmpb $0, 9(%rip); je +6; jmpq *9(%rip); ret; flag; pad; callback
+        code = bytes([
+            0x80, 0x3D, 0x09, 0x00, 0x00, 0x00, 0x00,
+            0x74, 0x06,
+            0xFF, 0x25, 0x09, 0x00, 0x00, 0x00,
+            0xC3,
+        ])
+        page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+        view = ctypes.c_char.from_buffer(page)
+        base = ctypes.addressof(view)
+        ctypes.memmove(base, code, len(code))
+        ctypes.c_uint64.from_address(base + 24).value = ctypes.cast(enter, ctypes.c_void_p).value
+        flag = ctypes.c_ubyte.from_address(base + 16)
+        flag.value = 0
+        handle = uc_hook_h()
+        status = uclib.uc_hook_add(
+            self.uc._uch,
+            ctypes.byref(handle),
+            UC_HOOK_CODE,
+            ctypes.c_void_p(base),
+            None,
+            ctypes.c_uint64(1),
+            ctypes.c_uint64(0),
+        )
+        if status != 0:
+            page.close()
+            return False
+        # Keep the page, the flag view, and the ctypes callback alive.
+        self._gate_page = page
+        self._gate_view = view
+        self._gate_flag = flag
+        self._gate_cb = enter
+        self._gate_handle = handle
+        return True
+
+    def set_insn_step(self, enabled: bool) -> None:
+        if self._gate_flag is None:
+            return
+        self._gate_flag.value = 1 if enabled else 0
+
+    def _bind_code_callback(self, callback) -> None:
+        if self._code_inner is not None:
+            return
+
+        def inner(_uc, address, size, _user) -> None:
+            # Alignment lives in the machine hook. Doing it here makes a
+            # stepped block pay three register reads on top of the callback.
+            # The redirect check is one pointer compare unless an entry or
+            # exception return is outstanding.
+            if self._reject_missed_redirect(address):
+                return
+            callback(address, size)
+
+        self._code_inner = inner
+
+    def set_insn_hook(self, enabled: bool) -> None:
+        """Install the per-instruction Python hook used by instruction mode.
+
+        Block mode uses ``install_fast_gate`` instead. The hook is not
+        removed: Unicorn 2.1.4 can fault if a code hook is deleted from
+        inside a running translation.
+        """
+        if not enabled or self._code_inner is None or self._code_handle is not None:
+            return
+        self._code_handle = self.uc.hook_add(UC_HOOK_CODE, self._code_inner)
+
+    def check_redirect(self, address: int) -> bool:
+        return self._reject_missed_redirect(address)
 
     def hook_block(self, callback) -> None:
         def inner(_uc, address, size, _user) -> None:
@@ -299,10 +383,27 @@ class UnicornCortexM(CpuBackend):
 
     def align_stack_pointers(self) -> None:
         """Force SP, MSP, and PSP to word alignment if a guest write left them odd."""
-        for name in ("msp", "psp", "sp"):
-            value = self.read_register(name)
-            if value & 0x3:
-                self.write_register(name, value)
+        try:
+            msp, psp, sp = self.uc.reg_read_batch(
+                (UC_ARM_REG_MSP, UC_ARM_REG_PSP, UC_ARM_REG_SP)
+            )
+        except UcError as exc:
+            raise BackendError(f"cannot read stack pointers: {exc}") from exc
+        writes: list[tuple[int, int]] = []
+        for ident, value in (
+            (UC_ARM_REG_MSP, msp),
+            (UC_ARM_REG_PSP, psp),
+            (UC_ARM_REG_SP, sp),
+        ):
+            value &= 0xFFFFFFFF
+            if value & 3:
+                writes.append((ident, value & 0xFFFFFFFC))
+        if not writes:
+            return
+        try:
+            self.uc.reg_write_batch(writes)
+        except UcError as exc:
+            raise BackendError(f"cannot align stack pointers: {exc}") from exc
 
     def hook_interrupt(self, callback) -> None:
         def inner(_uc, vector, _user) -> None:
@@ -349,8 +450,11 @@ class UnicornCortexM(CpuBackend):
         self.nvic.pend(number)
         self._sync_pending_irqs()
 
-    def service_interrupts(self, address: int, size: int) -> str:
-        effect = self.nvic.service(address, size)
+    def service_interrupts(self, address: int, size: int, *, fast: bool = False) -> str:
+        if fast:
+            effect = self.nvic.service_fast(address)
+        else:
+            effect = self.nvic.service(address, size)
         self._sync_pending_irqs()
         if self.nvic.fault:
             self.cpu_fault = self.nvic.fault
@@ -428,9 +532,12 @@ class UnicornCortexM(CpuBackend):
             self.stop()
 
     def _sync_pending_irqs(self) -> None:
-        self.pending_irqs = [
-            irq for irq, pending in enumerate(self.nvic.external_pending) if pending
-        ]
+        pending = self.nvic.external_pending
+        if pending.pending_count == 0:
+            if self.pending_irqs:
+                self.pending_irqs.clear()
+            return
+        self.pending_irqs = [irq for irq, flag in enumerate(pending) if flag]
 
     def _ident(self, name: str) -> int:
         try:

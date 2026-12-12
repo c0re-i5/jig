@@ -296,6 +296,43 @@ class _BannerWatch:
                 f"uart {self.uart.name} tx quiet for {self.idle} instructions",
             )
 
+    def consume_span(self, count: int) -> int:
+        """Apply ``count`` retirements. Returns how many ran before a stop.
+
+        Inside a fast block the UART buffer does not change between
+        instructions, so the quiet counter moves in one step. The returned
+        count is the instruction that trips the idle gap, matching one
+        ``on_retired`` call per instruction.
+        """
+        if self.reached or count <= 0:
+            return count
+        tx_len = len(self.uart.tx)
+        if tx_len != self.tx_len:
+            self.tx_len = tx_len
+            self.quiet = 0
+            self.seen = True
+            if count == 1:
+                return 1
+            return 1 + self.consume_span(count - 1)
+        if not self.seen:
+            return count
+        if self.contains and self.contains not in self.uart.tx:
+            self.quiet = 0
+            return count
+        need = self.idle - self.quiet
+        if need <= 0:
+            need = 1
+        if count < need:
+            self.quiet += count
+            return count
+        self.quiet += need
+        self.reached = True
+        self.machine.request_stop(
+            STATUS_HALTED,
+            f"uart {self.uart.name} tx quiet for {self.idle} instructions",
+        )
+        return need
+
 
 class _ExecQuiet:
     """End one UART case once RX is empty and TX has settled.
@@ -331,6 +368,39 @@ class _ExecQuiet:
                 STATUS_HALTED,
                 f"uart {self.uart.name} rx empty and tx quiet for {self.idle} instructions",
             )
+
+    def consume_span(self, count: int) -> int:
+        """Apply ``count`` retirements. Returns how many ran before a stop.
+
+        RX and TX are stable for the whole fast block: the guest has not
+        executed it yet. A non-empty RX clears the quiet counter once. An
+        empty line counts the span and stops on the instruction that reaches
+        ``idle``.
+        """
+        if count <= 0:
+            return 0
+        tx_len = len(self.uart.tx)
+        if tx_len != self.tx_len:
+            self.tx_len = tx_len
+            self.quiet = 0
+            if count == 1:
+                return 1
+            return 1 + self.consume_span(count - 1)
+        if self.uart.rx:
+            self.quiet = 0
+            return count
+        need = self.idle - self.quiet
+        if need <= 0:
+            need = 1
+        if count < need:
+            self.quiet += count
+            return count
+        self.quiet += need
+        self.machine.request_stop(
+            STATUS_HALTED,
+            f"uart {self.uart.name} rx empty and tx quiet for {self.idle} instructions",
+        )
+        return need
 
 
 class PersistentHarness:

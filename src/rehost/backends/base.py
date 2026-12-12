@@ -149,12 +149,34 @@ class CpuBackend(ABC):
         """Pend an architectural exception. The default records nothing."""
         return
 
-    def service_interrupts(self, address: int, size: int) -> str:
+    def service_interrupts(self, address: int, size: int, *, fast: bool = False) -> str:
         """Give the backend a chance to take an interrupt before ``address``.
 
-        Returns ``retire``, ``skip``, ``redirect``, or ``stop``.
+        Returns ``retire``, ``skip``, ``redirect``, or ``stop``. ``fast`` is
+        set for a straight-line block the machine will not single-step.
         """
         return "retire"
+
+    def check_redirect(self, address: int) -> bool:
+        """True when a previous PC redirect missed and the block must not run."""
+        return False
+
+    def install_fast_gate(self, callback) -> bool:
+        """Install a per-instruction gate that stays out of Python until asked.
+
+        Returns True when ``set_insn_step`` will make ``callback`` run for
+        each instruction. Returns False when this backend cannot do that;
+        the caller installs its own hook.
+        """
+        return False
+
+    def set_insn_step(self, enabled: bool) -> None:
+        """Turn the fast gate's per-instruction callback on or off.
+
+        The gate is installed before translation, so the current block sees
+        the new value. The default backend has no gate.
+        """
+        return
 
     def take_svc(self) -> None:
         """Enter SVCall after the engine reports a supervisor call."""

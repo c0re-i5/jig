@@ -147,6 +147,29 @@ class SerialFeed:
         self._tx_at_send = self.tx_len
         self._rx_at_send = len(uart.rx)
 
+    def skip_until(self, first: int, count: int) -> bool:
+        """Fold ``count`` retirements that cannot queue RX into the quiet counter.
+
+        True when every instruction in ``[first, first + count)`` would
+        return before a chunk is sent. The fast block then skips the
+        per-instruction call. A span that reaches ``after_instructions`` or
+        a settle delay returns False so each instruction is visited.
+        """
+        if count <= 0:
+            return True
+        if self._settling or self.after_instructions is None:
+            return False
+        if first + count - 1 >= self.after_instructions:
+            return False
+        tx_len = len(self.uart.tx)
+        if tx_len != self.tx_len:
+            self.tx_len = tx_len
+            self.quiet = count - 1
+            self.seen_tx = True
+        else:
+            self.quiet += count
+        return True
+
     def on_retired(self, instructions: int) -> None:
         """Called once per retired instruction with the run's instruction count."""
         tx_len = len(self.uart.tx)

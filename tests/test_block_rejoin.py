@@ -107,6 +107,38 @@ def test_rejoin_retires_the_same_instructions_and_counts_the_timer_like_instruct
     assert seen["insn"][1] == 120
 
 
+def test_rejoin_steps_only_the_sensitive_blocks():
+    """Straight-line blocks must not enter the per-instruction callback."""
+
+    class _Counting(Machine):
+        def __init__(self, config):
+            self.code_calls = 0
+            super().__init__(config)
+
+        def _on_code(self, address: int, size: int) -> None:
+            self.code_calls += 1
+            super()._on_code(address, size)
+
+    run = {
+        "execution": "block",
+        "block_rejoin": True,
+        "timeout_ms": 5000,
+        "max_instructions": 20000,
+        "halt_on_bkpt": True,
+    }
+    config = parse_config(
+        {"name": "rejoin", "arch": "cortex-m", "chip": "stm32f407", "boot": _ENTRY, "run": run}
+    )
+    machine = _Counting(config)
+    image, _labels = assemble_image(_CALLS)
+    machine.load_image(image, base=0x08000000)
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    # Fast blocks do not enter ``_on_code``. Leaving the hook installed and
+    # pointing it at that callback would step every instruction.
+    assert 0 < machine.code_calls < result.instructions
+
+
 def test_rejoin_stops_exactly_on_the_instruction_cap():
     machine = _machine("block", rejoin=True)
     machine.config.run.max_instructions = 137
