@@ -2,11 +2,13 @@
 """STM32F1 part profiles (Cortex-M3), also the shape of a GD32F10x.
 
 The F1 keeps the F4 register layout for USART, timers, SPI, I2C, EXTI and the
-watchdogs, so those windows reuse the F4 plugins. RCC, GPIO, the ADC and DMA
-are F1 plugins (``stm32f1_rcc``, ``stm32f1_gpio``, ``stm32f1_adc``,
-``stm32f1_dma``, in ``rehost.peripherals.stm32f1``). Blocks with no behavior
-yet (CAN, USB, FSMC, SDIO, flash interface) are sticky register windows, so
-firmware can configure them and read the values back.
+watchdogs, so those windows reuse the F4 plugins. USART and UART ``RXNE`` is
+level-triggered (RM0008): it stays set while unread bytes remain, so the
+windows set ``rx_level``. RCC, GPIO, the ADC and DMA are F1 plugins
+(``stm32f1_rcc``, ``stm32f1_gpio``, ``stm32f1_adc``, ``stm32f1_dma``, in
+``rehost.peripherals.stm32f1``). Blocks with no behavior yet (CAN, USB, FSMC,
+SDIO, flash interface) are sticky register windows, so firmware can configure
+them and read the values back.
 
 Part names:
 
@@ -38,11 +40,22 @@ from rehost.chips.stm32f4 import (
     _SRAM,
     Stm32F4,
     _slot,
-    _usart,
 )
+from rehost.chips.stm32f4 import _usart as _f4_usart
 from rehost.errors import ConfigError
 
 _SYSTEM_F1 = 0x1FFFF000
+
+
+def _usart(name: str, base: int, irq: int) -> dict[str, Any]:
+    """F1 USART/UART. The F4 register map, with level-triggered RXNE.
+
+    RM0008 keeps ``USART_SR.RXNE`` set until ``DR`` has been read empty. A
+    handler that takes one byte per entry is entered again while bytes remain.
+    """
+    region = _f4_usart(name, base, irq)
+    region["config"] = {**region["config"], "rx_level": True}
+    return region
 
 
 class Stm32F1(Stm32F4):
