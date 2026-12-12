@@ -7,7 +7,7 @@ board file names the profile with ``chip:`` and then only adds pins and
 external devices. ``stm32f407`` is the part this tree models in full;
 ``stm32f405`` and ``stm32f429`` reuse the same F4 behaviors with different
 windows and identity registers. ``stm32f103`` (and ``stm32f103c8``, ``gd32f103``) are Cortex-M3
-F1 parts with their own RCC and GPIO behaviors.
+F1 parts with their own RCC, GPIO, and ADC behaviors.
 """
 
 from __future__ import annotations

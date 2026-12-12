@@ -2,11 +2,11 @@
 """STM32F1 part profiles (Cortex-M3), also the shape of a GD32F10x.
 
 The F1 keeps the F4 register layout for USART, timers, SPI, I2C, EXTI and the
-watchdogs, so those windows reuse the F4 plugins. RCC and GPIO are F1 plugins
-(``stm32f1_rcc``, ``stm32f1_gpio``, in ``rehost.peripherals.stm32f1``). Blocks
-with no behavior yet (ADC, DMA, CAN, USB, FSMC, SDIO, flash interface) are
-sticky register windows, so firmware can configure them and read the values
-back.
+watchdogs, so those windows reuse the F4 plugins. RCC, GPIO and the ADC are F1
+plugins (``stm32f1_rcc``, ``stm32f1_gpio``, ``stm32f1_adc``, in
+``rehost.peripherals.stm32f1``). Blocks with no behavior yet (DMA, CAN, USB,
+FSMC, SDIO, flash interface) are sticky register windows, so firmware can
+configure them and read the values back.
 
 Part names:
 
@@ -18,7 +18,8 @@ Part names:
 
 Memory sizes, the idcode and the UID come from ``chip_config`` as for any chip.
 Not modeled: the F1 flash interface (``flash_if`` is storage), AFIO remap, DMA
-transfers, and the USB/CAN cores.
+transfers (the ADC ``DMA`` bit is stored but does not move samples), ADC
+external trigger events, and the USB/CAN cores.
 """
 
 from __future__ import annotations
@@ -135,11 +136,12 @@ class Stm32F1(Stm32F4):
         regions.append(_slot("exti", 0x40010400, "stm32_exti"))
         for index, port in enumerate("abcdefg"):
             regions.append(_slot(f"gpio{port}", 0x40010800 + index * 0x400, "stm32f1_gpio", config={"pins": []}))
-        regions.append(_slot("adc1", 0x40012400, "stm32_mmio"))
-        regions.append(_slot("adc2", 0x40012800, "stm32_mmio"))
+        # ADC1 and ADC2 share IRQ 18. ADC3 is IRQ 47 on the high-density table.
+        regions.append(_slot("adc1", 0x40012400, "stm32f1_adc", config={"irq": 18}))
+        regions.append(_slot("adc2", 0x40012800, "stm32f1_adc", config={"irq": 18}))
         regions.append(_slot("spi1", 0x40013000, "stm32_spi"))
         regions.append(_usart("usart1", 0x40013800, 37))
-        regions.append(_slot("adc3", 0x40013C00, "stm32_mmio"))
+        regions.append(_slot("adc3", 0x40013C00, "stm32f1_adc", config={"irq": 47}))
         regions.append(_slot("sdio", 0x40018000, "stm32_mmio", names={0: "POWER", 4: "CLKCR", 8: "ARG"}))
         regions.append(_slot("dma1", 0x40020000, "stm32_mmio"))
         regions.append(_slot("dma2", 0x40020400, "stm32_mmio"))
