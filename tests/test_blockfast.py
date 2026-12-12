@@ -322,6 +322,122 @@ def _scatterload_image(chunks: int) -> bytes:
     return bytes(image)
 
 
+_IRQ_REDIRECT = """
+        .word 0x20001000
+        .thumb_word reset
+        .zero 52
+        .thumb_word handler
+reset:
+        movw r0, #0xE010
+        movt r0, #0xE000
+        movs r1, #12
+        str r1, [r0, #4]
+        movs r1, #0
+        str r1, [r0, #8]
+        movs r1, #7
+        str r1, [r0, #0]
+        movw r2, #0x0000
+        movt r2, #0x2000
+        movw r3, #0x0000
+        movt r3, #0x2000
+        movs r4, #7
+        movs r7, #8
+        cmp r7, #8
+        .word 0x63DCBF0C  // ite eq; streq r4, [r3, #60]
+        .word 0xE002641C  // strne r4, [r3, #64]; b.n after
+        .zero 6
+after:
+        .word 0x5000f992  // ldrsb.w r5, [r2, #0]
+        movs r6, #3
+        bkpt #0
+handler:
+        .word 0x8000f3af  // nop.w
+        .word 0x47f0e92d  // push.w {r4-r10, lr}
+        b.n body
+body:
+        movw r4, #0x0004
+        movt r4, #0x2000
+        ldr r5, [r4]
+        adds r5, #1
+        str r5, [r4]
+        .word 0x87f0e8bd  // pop.w {r4-r10, pc}
+"""
+
+
+def test_irq_redirect_during_native_block_matches_python(monkeypatch):
+    """An IRQ taken from a Thumb-2 instruction must land, and return.
+
+    ``ldrsb.w`` is the interrupted instruction. The handler starts with the
+    straight-line prologue ``nop.w; push.w {r4-r10, lr}`` and returns with
+    ``pop.w {r4-r10, pc}`` (``EXC_RETURN``). An IT block stores to SRAM just
+    before that load. With ``block_rejoin`` the native hook used to accept
+    the redirect in C and keep going, leaving Python's redirect armed, so
+    the next block that entered the interpreter stopped with
+    ``Unicorn dropped the PC write``.
+    """
+    _require_native()
+    image, _labels = assemble_image(_IRQ_REDIRECT)
+
+    def run(native: bool) -> dict:
+        monkeypatch.setenv("JIG_NATIVE_BLOCK", "1" if native else "0")
+        config = parse_config(
+            {
+                "name": "irq-redirect",
+                "arch": "cortex-m",
+                "memory": [
+                    {"name": "flash", "base": 0, "size": 0x2000, "perms": "rx"},
+                    {"name": "sram", "base": 0x20000000, "size": 0x2000, "perms": "rw"},
+                    {
+                        "name": "systick",
+                        "base": 0xE000E010,
+                        "size": 0x10,
+                        "perms": "rw",
+                        "peripheral": "systick",
+                    },
+                ],
+                "boot": {"mode": "vector", "vector_base": 0},
+                "run": {
+                    "execution": "block",
+                    "block_rejoin": True,
+                    "timeout_ms": 2000,
+                    "max_instructions": 2000,
+                    "halt_on_bkpt": True,
+                },
+            }
+        )
+        machine = Machine(config)
+        if native:
+            assert machine._native is not None
+        else:
+            assert machine._native is None
+        machine.load_image(image)
+        machine.write_memory(0x20000000, b"\x2a")
+        machine.attach_coverage(CoverageMap())
+        result = machine.run()
+        return {
+            "status": result.status,
+            "detail": result.detail,
+            "instructions": result.instructions,
+            "r5": machine.backend.read_register("r5"),
+            "r6": machine.backend.read_register("r6"),
+            "ticks": int.from_bytes(machine.read_memory(0x20000004, 4), "little"),
+            "sram0": machine.read_memory(0x20000000, 1),
+            "coverage": machine._coverage_map.snapshot_bytes(),
+            "recent": tuple(machine._recent_edges),
+            "pc": machine.backend.read_register("pc") & ~1,
+        }
+
+    python = run(False)
+    native = run(True)
+    assert python["status"] == "halted", python["detail"]
+    assert python["ticks"] > 0
+    assert python["r6"] == 3
+    assert python["sram0"] == b"\x2a"
+    assert "dropped the PC write" not in python["detail"]
+    assert "dropped the PC write" not in native["detail"]
+    assert native == python
+
+
 def test_it_scatterload_copy_matches_python_and_is_not_slower(monkeypatch):
     _require_native()
     image = _scatterload_image(2000)

@@ -977,12 +977,19 @@ static void on_block(void *uc, uint64_t address, uint32_t size, void *user) {
         call_slow(state, address, size);
         return;
     }
+    /* Entry and exception return write PC from a hook and record the
+     * landing in redirect_pc. The next block has to be that address.
+     * A match used to clear the flag and stay here. The straight-line
+     * block that followed then published Python's still-set redirect, or
+     * the landing was a fast block that never entered Python, and the
+     * next slow block stopped with "Unicorn dropped the PC write"
+     * (handler PC versus the interrupted Thumb-2 instruction, or the
+     * return PC versus the instruction after it). Python owns the check
+     * either way: a mismatch faults, a match clears the flag and retires
+     * this one block. */
     if (state->redirect_valid) {
-        if ((addr & ~1u) != state->redirect_pc) {
-            call_slow(state, address, size);
-            return;
-        }
-        state->redirect_valid = 0;
+        call_slow(state, address, size);
+        return;
     }
     ent = lookup_block(state, addr, size);
     if (ent == NULL) {
