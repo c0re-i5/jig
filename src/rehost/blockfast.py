@@ -577,8 +577,14 @@ class BlockEngine:
         state.shadow_stale = 1
         state.shadow_live = 0
         machine = self._machine_ref()
-        if machine is not None:
-            state.use_insn = 1 if machine._use_insn else 0
+        if machine is None:
+            return
+        state.use_insn = 1 if machine._use_insn else 0
+        # A stepped instruction may have just written PC (exception entry
+        # or EXC_RETURN). The C hook only sees that landing if the flag is
+        # copied now. Copying the whole NVIC here is what made an IT loop
+        # slower than the Python block hook; the redirect is two words.
+        self._publish_redirect(machine)
 
     def before_mmio(self) -> None:
         if self.active and self.state.contents.in_fast_block:
@@ -779,13 +785,18 @@ class BlockEngine:
                 state.active[exc] = 1
         for index in range(16):
             state.shpr[index] = int(nvic.shpr.get(index, 0)) & 0xFF
-        redirect = machine.backend._redirect_pc
+        self._publish_redirect(machine)
+        state.use_insn = 1 if machine._use_insn else 0
+
+    def _publish_redirect(self, machine) -> None:
+        """Copy the backend's outstanding PC redirect into the C shadow."""
+        state = self.state.contents
+        redirect = getattr(machine.backend, "_redirect_pc", None)
         if redirect is None:
             state.redirect_valid = 0
         else:
             state.redirect_valid = 1
             state.redirect_pc = int(redirect) & ~1
-        state.use_insn = 1 if machine._use_insn else 0
 
     def _flush_cpu(self, machine) -> None:
         state = self.state.contents
@@ -920,6 +931,7 @@ class BlockEngine:
         state = self.state.contents
         state.use_insn = 1 if machine._use_insn else 0
         self._publish_devices_hot(machine)
+        self._publish_redirect(machine)
         nvic = getattr(machine.backend, "nvic", None)
         if nvic is None:
             return
@@ -927,12 +939,6 @@ class BlockEngine:
         state.it_end = int(nvic.it_end) & 0xFFFFFFFF
         state.reset_request = 1 if nvic.reset_request else 0
         state.in_handler = 1 if nvic.active else 0
-        redirect = machine.backend._redirect_pc
-        if redirect is None:
-            state.redirect_valid = 0
-        else:
-            state.redirect_valid = 1
-            state.redirect_pc = int(redirect) & ~1
 
     def _on_pend(self, kind, ident, _user) -> None:
         machine = self._machine_ref()
