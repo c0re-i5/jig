@@ -129,6 +129,10 @@ class Machine:
             if not isinstance(plugin, (SysTick, Timer, Uart))
         ]
         self._clock_rest = [plugin for plugin in self._clocked if isinstance(plugin, (SysTick, Timer, Uart))]
+        # Split once so the block hook does not isinstance() on every block.
+        self._clock_systicks = [plugin for plugin in self._clock_rest if isinstance(plugin, SysTick)]
+        self._clock_timers = [plugin for plugin in self._clock_rest if isinstance(plugin, Timer)]
+        self._clock_uarts = [plugin for plugin in self._clock_rest if isinstance(plugin, Uart)]
         self._hz_readers = [
             plugin for plugin in self._peripherals if callable(getattr(plugin, "cpu_hz", None))
         ]
@@ -442,6 +446,13 @@ class Machine:
         if self._cmplog is not None and self._cmplog.active:
             self._cmplog.begin_run()
         self.backend.prepare_run()
+        if self._execution == "block" and self.config.run.block_rejoin:
+            # Each execution starts on the fast path. A sensitive block turns
+            # the gate back on for itself.
+            self._use_insn = False
+            self.backend.set_insn_step(False)
+        elif self._execution == "block" and self._use_insn:
+            self.backend.set_insn_step(True)
         timeout_us = self.config.run.timeout_ms * 1000
         timed_out = False
         try:
@@ -636,11 +647,12 @@ class Machine:
                 raise ConfigError(
                     f"run.execution block is not available on the {self.config.arch} backend"
                 )
-            # The code hook is installed up front and returns immediately
-            # until a block needs per-instruction checks. Unicorn does not
-            # call a code hook that is added after the first start.
+            # The per-instruction gate is installed up front so every
+            # translation can see it. On x86_64 it returns in C until a
+            # block asks to be stepped. Otherwise it is the Python gate.
             self.backend.hook_block(self._on_block)
-            self.backend.hook_code(self._code_gate)
+            if not self.backend.install_fast_gate(self._on_code):
+                self.backend.hook_code(self._code_gate)
         else:
             self.backend.hook_code(self._on_code)
         self.backend.hook_interrupt(self._on_interrupt)
@@ -700,22 +712,31 @@ class Machine:
         """Retire a basic block in one hook, or hand it to the instruction hook.
 
         Straight-line blocks are counted and clocked here, then Unicorn runs
-        them with no per-instruction callback. A block that can return from
-        an exception, execute SVC or WFI, hit a halt address, or cross the
-        instruction cap switches the rest of the run to the per-instruction
-        hook. That hook is exact; the block path is the fast one.
+        them with the per-instruction gate returning in C. A block that can
+        return from an exception, execute SVC or WFI, hit a halt address, or
+        cross the instruction cap turns that gate on and is stepped. Without
+        ``block_rejoin`` that sticks for the rest of the run. With it, the
+        next straight-line block turns the gate back off.
         """
         self._fast_pcs = None
-        if self._use_insn and not self.config.run.block_rejoin:
+        # Entry and exception return write PC from a hook. The next block is
+        # the landing site. Fast blocks do not enter Python, so the check
+        # lives here as well as in the stepping callback.
+        if self.backend.check_redirect(address):
+            return
+        rejoin = self.config.run.block_rejoin
+        if self._use_insn and not rejoin:
             return
         pcs = self._decode_block(address, size)
         if self._needs_step(pcs):
-            # The code hook is already installed and will see this flag
-            # before the instructions in this block retire.
+            # The gate was installed before translation, so the instructions
+            # in this block see the new value.
             self._use_insn = True
+            self.backend.set_insn_step(True)
             return
-        # ``run.block_rejoin``: a block that needed stepping does not pin the rest of the run to the slow hook.
-        self._use_insn = False
+        if rejoin:
+            self._use_insn = False
+            self.backend.set_insn_step(False)
         self.backend.align_stack_pointers()
         self._fast_block(pcs)
 
@@ -753,7 +774,7 @@ class Machine:
         # caught up by ``_on_write`` with the number of instructions left in this block.
         self._fast_pcs = pcs
         self._clock_peripherals(1)
-        effect = self.backend.service_interrupts(address, size)
+        effect = self.backend.service_interrupts(address, size, fast=True)
         if effect == STOP or self.backend.cpu_fault:
             self._reason = STATUS_FAULT
             self._detail = self.backend.cpu_fault or "cpu fault"
@@ -770,26 +791,98 @@ class Machine:
         if len(pcs) > 1:
             self._clock_peripherals(len(pcs) - 1)
         self._touch_fpu(pcs)
-        for pc, insn_size, _insn, _rest in pcs:
-            self._instructions += 1
-            self._note_retired(pc)
-            if self.config.run.collect_coverage:
-                self._coverage.add(pc)
-            coverage_map = self._coverage_map
-            if coverage_map is not None:
-                coverage_map.on_instruction(pc)
-            cmplog = self._cmplog
-            if cmplog is not None and cmplog.active:
+        self._retire_block(pcs)
+
+    def _retire_block(self, pcs: list[tuple[int, int, int, int | None]]) -> None:
+        """Count a straight-line block and update coverage.
+
+        The fuzz hot path has no CmpLog, serial feed, or retire hook. That
+        path updates the recent-edge tail and the bitmap without a Python
+        call per instruction. Optional features keep the per-instruction
+        loop, with the lookups hoisted out of it.
+        """
+        count = len(pcs)
+        collect = self.config.run.collect_coverage
+        cmplog = self._cmplog
+        feed = self._rx_feed
+        hook = self._retire_hook
+        base = self._instructions
+        # A span that cannot queue a byte or trip a quiet-time stop is one
+        # counter update. The per-instruction call comes back when the block
+        # crosses that threshold. The hook runs first so a mid-block stop
+        # does not advance the feed past the instruction that stopped.
+        if hook is not None:
+            consume = getattr(hook, "consume_span", None)
+            if consume is not None:
+                taken = consume(count)
+                hook = None
+                if taken < count:
+                    pcs = pcs[:taken]
+                    count = taken
+        if feed is not None and count:
+            skip = getattr(feed, "skip_until", None)
+            if skip is not None and skip(base + 1, count):
+                feed = None
+        if (
+            not collect
+            and feed is None
+            and hook is None
+            and (cmplog is None or not cmplog.active)
+        ):
+            self._instructions += count
+            if count:
+                self._note_block(pcs)
+                coverage = self._coverage_map
+                if coverage is not None:
+                    coverage.record_block(pcs)
+            return
+        coverage = self._coverage_map
+        cov_add = self._coverage.add if collect else None
+        note = self._note_retired
+        cmplog_on = cmplog is not None and cmplog.active
+        for offset, (pc, insn_size, _insn, _rest) in enumerate(pcs, start=1):
+            self._instructions = base + offset
+            note(pc)
+            if cov_add is not None:
+                cov_add(pc)
+            if coverage is not None:
+                coverage.on_instruction(pc)
+            if cmplog_on:
                 cmplog.on_instruction(self, pc, insn_size)
-            feed = self._rx_feed
             if feed is not None:
                 feed.on_retired(self._instructions)
-            hook = self._retire_hook
             if hook is not None:
                 hook(self._instructions)
                 if self._reason is not None:
                     self.backend.stop()
                     return
+
+    def _note_block(self, pcs: list[tuple[int, int, int, int | None]]) -> None:
+        """Same edge tail as ``_note_retired``, for a whole block.
+
+        Only the last ``_RECENT_LIMIT`` addresses are stored. The running
+        edge hash still walks the prefix, so the tail matches a
+        per-instruction update.
+        """
+        count = len(pcs)
+        edge_prev = self._edge_prev
+        mask = MAP_SIZE - 1
+        start = 0
+        if count > _RECENT_LIMIT:
+            start = count - _RECENT_LIMIT
+            for index in range(start):
+                pc = pcs[index][0]
+                cur = ((pc >> 1) ^ (pc >> 17)) & mask
+                edge_prev = cur >> 1
+        recent_pcs = self._recent_pcs
+        recent_edges = self._recent_edges
+        for index in range(start, count):
+            pc = pcs[index][0]
+            recent_pcs.append(pc)
+            cur = ((pc >> 1) ^ (pc >> 17)) & mask
+            recent_edges.append(cur ^ edge_prev)
+            edge_prev = cur >> 1
+        self._edge_prev = edge_prev
 
     def _decode_block(self, address: int, size: int) -> list[tuple[int, int, int, int | None]]:
         try:
@@ -986,12 +1079,29 @@ class Machine:
         if steps <= 0 or self._hold_clocks():
             return
         cycles = self._cycle_count(steps)
+        inject = self.inject_irq
         for hook in self._clock_hooks:
             irq = hook(steps, cycles)
             if isinstance(irq, int):
-                self.inject_irq(irq)
-        for plugin in self._clock_rest:
-            self._clock_plugin(plugin, steps, cycles)
+                inject(irq)
+        for plugin in self._clock_systicks:
+            if plugin.consume_cpu_tick(cycles):
+                self.backend.pend_exception(EXC_SYSTICK)
+        for plugin in self._clock_timers:
+            irq = plugin.consume_cpu_tick(steps)
+            if irq is not None:
+                inject(irq)
+        for plugin in self._clock_uarts:
+            self._clock_uart(plugin, steps, cycles)
+
+    def _clock_uart(self, plugin, steps: int, cycles: int) -> None:
+        """One UART's instruction tick: RX edge, transmitter, then bus devices."""
+        irq = plugin.take_rx_irq_edge()
+        if irq is not None:
+            self.inject_irq(irq)
+        plugin.advance_tx(steps)
+        if plugin.serial_devices:
+            plugin.tick_serial(steps, cycles)
 
     def _clock_plugin(self, plugin, steps: int, cycles: int) -> None:
         """Advance one plugin by ``steps`` retired instructions (``cycles`` virtual cycles)."""
@@ -1003,14 +1113,7 @@ class Machine:
             if irq is not None:
                 self.inject_irq(irq)
         elif isinstance(plugin, Uart):
-            irq = plugin.take_rx_irq_edge()
-            if irq is not None:
-                self.inject_irq(irq)
-            # Two phases reach TC. A long block does not need more.
-            for _ in range(min(4, steps)):
-                plugin.consume_tx()
-            if plugin.serial_devices:
-                plugin.tick_serial(steps, cycles)
+            self._clock_uart(plugin, steps, cycles)
         else:
             hook = getattr(plugin, "on_instructions", None)
             if hook is None:

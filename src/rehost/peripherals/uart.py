@@ -136,6 +136,11 @@ class Uart(Peripheral):
         # High after that source's rising edge has been pended.
         self._txe_line = False
         self._tc_line = False
+        # Set after an idle ``_raise_tx_irq`` whose lines already match CR1.
+        # The next blocks skip the transmitter until a write or a phase
+        # change clears it. Guest stores have not run yet inside one block,
+        # so one check covers every instruction of that block.
+        self._tx_quiet = False
         self._inject: Callable[[int], None] | None = None
         # Byte devices on this USART (the ``uart_tmc2209`` board device kind).
         self.serial_devices: list[_SerialDevice] = _build_serial_devices(self.name, self.config)
@@ -217,6 +222,24 @@ class Uart(Peripheral):
             self._phase = _TX_IDLE
             self._tc = True
         return self._raise_tx_irq()
+
+    def advance_tx(self, steps: int) -> None:
+        """Advance the transmitter by up to ``steps`` instruction hooks.
+
+        Idle and already consistent with CR1 costs one flag check. A staged
+        byte still takes the two phase steps, TXE then TC. Further idle
+        checks in the same block would see the same CR1: the guest store
+        that changes it has not executed yet.
+        """
+        if not self._tx_model or steps <= 0 or self._tx_quiet:
+            return
+        for _ in range(min(4, steps)):
+            if self._phase == _TX_IDLE:
+                self._raise_tx_irq()
+                return
+            self.consume_tx()
+            if self._tx_quiet:
+                return
 
     def read(self, offset: int, size: int) -> int:
         if offset == self.data_offset:
@@ -327,6 +350,8 @@ class Uart(Peripheral):
             if offset not in self._controls:
                 continue
             self._controls[offset] = int(value) & 0xFFFFFFFF
+        # The next instruction hook reconciles TXE/TC edges with this image.
+        self._tx_quiet = False
         saved = state.get("serial_devices")
         if isinstance(saved, list):
             for link, link_state in zip(self.serial_devices, saved):
@@ -406,6 +431,9 @@ class Uart(Peripheral):
             pend = True
         elif not tc_req:
             self._tc_line = False
+        # Lines now match the requests. An idle transmitter can skip this
+        # until software writes CR1 or the data register.
+        self._tx_quiet = self._phase == _TX_IDLE
         if not pend or self.tx_irq is None:
             return None
         if self._inject is not None:

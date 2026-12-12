@@ -104,6 +104,33 @@ class CoverageMap:
         if slot == 0 or _CLASS[updated] != _CLASS[slot]:
             self.dirty.append(index)
 
+    def record_block(self, pcs) -> None:
+        """Record every instruction of one straight-line block.
+
+        ``pcs`` entries start with the guest PC. The edge update matches
+        ``on_instruction`` exactly, including the previous-location chain
+        and the saturated hit count, so a fast block and a stepped block
+        hash the same edges.
+        """
+        buf = self.buf
+        mask = self.mask
+        prev = self.prev
+        dirty = self.dirty
+        klass = _CLASS
+        for entry in pcs:
+            address = entry[0]
+            cur = ((address >> 1) ^ (address >> 17)) & mask
+            index = cur ^ prev
+            prev = cur >> 1
+            slot = buf[index]
+            if slot == 255:
+                continue
+            updated = slot + 1
+            buf[index] = updated
+            if slot == 0 or klass[updated] != klass[slot]:
+                dirty.append(index)
+        self.prev = prev
+
     def absorb(self, best: bytearray) -> bool:
         """Fold this run's hit classes into ``best``. True when any class grew."""
         if len(best) != len(self.buf):
