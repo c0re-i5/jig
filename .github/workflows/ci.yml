@@ -17,7 +17,7 @@ jobs:
   test:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -36,12 +36,23 @@ jobs:
         # arm-none-eabi-gcc and arm-none-eabi-objcopy.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install jigfw with dev dependencies
         run: python -m pip install -e ".[dev]"
+
+      - name: Build the Rust MMIO core
+        run: cargo build --release --manifest-path crates/jig-core/Cargo.toml
 
       - name: Run pytest
         # qemu-system-arm is an Ubuntu package, but Renode is not. Leave both
         # uninstalled so those tests skip, the same way they do on a machine
-        # that only has Unicorn. CI covers the Unicorn suite and the ARM GCC
-        # boot image.
+        # that only has Unicorn. CI covers the Unicorn suite, the ARM GCC
+        # boot image, and the Rust core (JIG_RUST_CORE defaults to on).
         run: python -m pytest -ra
+
+      - name: Run pytest with the Rust core disabled
+        # The C block hook, then the pure-Python path, must still pass when
+        # the cdylib is present but turned off.
+        run: JIG_RUST_CORE=0 python -m pytest -ra

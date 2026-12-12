@@ -1,0 +1,697 @@
+/* SPDX-License-Identifier: MIT */
+//! Native Cortex-M block hook and STM32F1/F4 MMIO for Jig.
+//!
+//! Unicorn calls the hooks below directly. Straight-line blocks update
+//! coverage, clocks, and the instruction count here. Hot peripheral
+//! accesses never enter Python. Anything this crate does not model
+//! returns to the Python callback the bridge registered.
+
+mod engine;
+
+use engine::{Engine, TraceItem};
+use std::os::raw::{c_char, c_void};
+
+type MemRead = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> u32;
+type MemWrite = unsafe extern "C" fn(*mut c_void, u64, *const c_void, usize) -> u32;
+type RegRead = unsafe extern "C" fn(*mut c_void, i32, *mut u64) -> u32;
+type RegWrite = unsafe extern "C" fn(*mut c_void, i32, *const u64) -> u32;
+// uc_hook_add is variadic. A non-variadic call leaves %al unset and the
+// callback pointer unicorn stores can be garbage.
+type HookAdd = unsafe extern "C" fn(*mut c_void, *mut u64, i32, *mut c_void, *mut c_void, u64, u64, ...) -> u32;
+type SlowFn = unsafe extern "C" fn(u64, u32, *mut c_void);
+type StepFn = unsafe extern "C" fn(u32, *mut c_void);
+type MimoFn = unsafe extern "C" fn(u32, u32, u32, u32, *mut c_void);
+type UartFn = unsafe extern "C" fn(u32, *mut c_void);
+type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
+
+#[repr(C)]
+pub struct JigBind {
+    pub uc: u64,
+    pub mem_read: u64,
+    pub mem_write: u64,
+    pub reg_read: u64,
+    pub reg_write: u64,
+    pub hook_add: u64,
+    pub emu_stop: u64,
+    pub reg_sp: u32,
+    pub reg_msp: u32,
+    pub reg_psp: u32,
+    pub reg_xpsr: u32,
+    pub reg_primask: u32,
+    pub reg_basepri: u32,
+    pub reg_faultmask: u32,
+    pub reg_pc: u32,
+    pub gate: u64,
+}
+
+#[repr(C)]
+pub struct JigConfig {
+    pub block_rejoin: u32,
+    pub virtual_us: u32,
+    pub hold: u32,
+    pub fpu: u32,
+    pub cpi: u32,
+    pub cpu_hz: u32,
+    pub denom: u32,
+    pub max_instructions: u64,
+    pub trace_limit: u32,
+}
+
+#[repr(C)]
+pub struct JigCpu {
+    pub instructions: u64,
+    pub cycle_acc: u64,
+    pub edge_prev: u32,
+    pub cov_prev: u32,
+    pub use_insn: u32,
+    pub recent_len: u32,
+    pub recent_pc: [u32; 8],
+    pub recent_edge: [u32; 8],
+    pub retire_budget: u64,
+    pub defer: u32,
+    pub clock_hot: u32,
+    pub uart_hot: u32,
+    pub in_handler: u32,
+    pub reset_request: u32,
+    pub fault: u32,
+    pub it_end: u32,
+    pub retire_consumed: u64,
+    pub fast_blocks: u64,
+    pub shadow_live: u32,
+}
+
+#[repr(C)]
+pub struct JigNvic {
+    pub prigroup: u32,
+    pub vtor: u32,
+    pub ccr: u32,
+    pub scr: u32,
+    pub shcsr: u32,
+    pub cpuid: u32,
+    pub nmi: u32,
+    pub pendsv: u32,
+    pub systick: u32,
+    pub ext_pending_count: u32,
+    pub ext_pending: [u8; 256],
+    pub ext_enabled: [u8; 256],
+    pub ext_prio: [u8; 256],
+    pub active: [u8; 272],
+    pub shpr: [u8; 16],
+}
+
+#[repr(C)]
+pub struct JigUsartInfo {
+    pub base: u32,
+    pub size: u32,
+    pub data_off: u32,
+    pub status_off: u32,
+    pub tx_empty: u32,
+    pub tx_complete: u32,
+    pub rx_ready: u32,
+    pub rx_irq: i32,
+    pub rx_level: u32,
+    pub cr1_off: i32,
+    pub txeie: u32,
+    pub tcie: u32,
+    pub tx_irq: i32,
+    pub tx_model: u32,
+}
+
+#[repr(C)]
+pub struct JigUsartState {
+    pub tx_dropped: u32,
+    pub armed: u32,
+    pub phase: u32,
+    pub txe: u32,
+    pub tc: u32,
+    pub txe_line: u32,
+    pub tc_line: u32,
+    pub quiet: u32,
+    pub nctrl: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JigCell {
+    pub off: u32,
+    pub val: u32,
+}
+
+#[repr(C)]
+pub struct JigGpioInfo {
+    pub base: u32,
+    pub size: u32,
+    pub kind: u32,
+    pub level_set: u32,
+    pub level_bits: u32,
+}
+
+#[repr(C)]
+pub struct JigRccInfo {
+    pub base: u32,
+    pub size: u32,
+    pub kind: u32,
+    pub hse: u32,
+    pub hsi: u32,
+}
+
+#[repr(C)]
+pub struct JigAdcInfo {
+    pub base: u32,
+    pub size: u32,
+    pub irq: i32,
+    pub default_sample: u32,
+    pub nchan: u32,
+}
+
+#[repr(C)]
+pub struct JigDmaInfo {
+    pub base: u32,
+    pub size: u32,
+    pub channels: u32,
+    pub irq_base: u32,
+}
+
+#[repr(C)]
+pub struct JigTimInfo {
+    pub base: u32,
+    pub size: u32,
+    pub irq: i32,
+    pub bits32: u32,
+    pub apb2: u32,
+    pub rcc_index: i32,
+}
+
+#[repr(C)]
+pub struct JigTickInfo {
+    pub base: u32,
+    pub size: u32,
+    pub calib: u32,
+}
+
+#[repr(C)]
+pub struct JigAdcState {
+    pub sr: u32,
+    pub dr: u32,
+    pub jdr0: u32,
+    pub jdr1: u32,
+    pub jdr2: u32,
+    pub jdr3: u32,
+    pub seq_len: u32,
+    pub seq_index: u32,
+    pub armed: u32,
+}
+
+#[repr(C)]
+pub struct JigSystickState {
+    pub ctrl: u32,
+    pub load: u32,
+    pub val: u32,
+    pub countflag: u32,
+    pub irq_pending: u32,
+}
+
+#[repr(C)]
+pub struct JigDwtState {
+    pub ctrl: u32,
+    pub cyccnt: u32,
+}
+
+#[repr(C)]
+pub struct JigTimState {
+    pub acc: u64,
+}
+
+fn engine<'a>(ptr: *mut Engine) -> Option<&'a mut Engine> {
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *ptr })
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_new() -> *mut Engine {
+    Box::into_raw(Box::new(Engine::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_free(eng: *mut Engine) {
+    if !eng.is_null() {
+        unsafe { drop(Box::from_raw(eng)) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_bind(eng: *mut Engine, bind: *const JigBind) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(bind) = (unsafe { bind.as_ref() }) else { return -1 };
+    eng.bind(bind);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_callbacks(
+    eng: *mut Engine,
+    slow: u64,
+    mmio: u64,
+    step: u64,
+    uart: u64,
+    user: u64,
+) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.slow = slow;
+    eng.cbs.mmio = mmio;
+    eng.cbs.step = step;
+    eng.cbs.uart = uart;
+    eng.cbs.user = user as *mut c_void;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_config(eng: *mut Engine, cfg: *const JigConfig) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(cfg) = (unsafe { cfg.as_ref() }) else { return -1 };
+    eng.configure(cfg);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_halts(eng: *mut Engine, ptr: *const u32, n: u32, many: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let slice = if many == 0 && !ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(ptr, n as usize) }
+    } else {
+        &[]
+    };
+    eng.set_halts(slice, many != 0);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_rx(eng: *mut Engine, base: u32, end: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.add_rx_range(base, end) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_ram(eng: *mut Engine, base: u32, size: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    match eng.add_ram(base, size) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_usart(eng: *mut Engine, info: *const JigUsartInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_usart(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_gpio(eng: *mut Engine, info: *const JigGpioInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_gpio(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_rcc(eng: *mut Engine, info: *const JigRccInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_rcc(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_adc(eng: *mut Engine, info: *const JigAdcInfo, chans: *const u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    let channels = if info.nchan == 0 || chans.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(chans, info.nchan as usize) }
+    };
+    eng.add_adc(info, channels) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_dma(eng: *mut Engine, info: *const JigDmaInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_dma(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_tim(eng: *mut Engine, info: *const JigTimInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_tim(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_systick(eng: *mut Engine, info: *const JigTickInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_systick(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_dwt(eng: *mut Engine, info: *const JigTickInfo) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
+    eng.add_dwt(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_hook_span(eng: *mut Engine, begin: u64, end: u64, read_type: i32, write_type: i32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.install_span(begin, end, read_type, write_type) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_hook_block(eng: *mut Engine, block_type: i32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.install_block(block_type) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_hook_dirty(eng: *mut Engine, base: u32, size: u32, write_type: i32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.install_dirty(base, size, write_type) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_coverage(eng: *mut Engine, ptr: u64, mask: u32, prev: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.set_coverage(ptr, mask, prev);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_cpu(eng: *mut Engine, cpu: *const JigCpu) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(cpu) = (unsafe { cpu.as_ref() }) else { return -1 };
+    eng.load_cpu(cpu);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_cpu(eng: *mut Engine, cpu: *mut JigCpu) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(cpu) = (unsafe { cpu.as_mut() }) else { return -1 };
+    eng.store_cpu(cpu);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_nvic(eng: *mut Engine, nvic: *const JigNvic) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(nvic) = (unsafe { nvic.as_ref() }) else { return -1 };
+    eng.load_nvic(nvic);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_nvic(eng: *mut Engine, nvic: *mut JigNvic) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(nvic) = (unsafe { nvic.as_mut() }) else { return -1 };
+    eng.store_nvic(nvic);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_redirect(eng: *mut Engine, valid: u32, pc: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.redirect_valid = valid != 0;
+    eng.redirect_pc = pc & !1;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_live(eng: *mut Engine, live: u32, delegate: u32, stale: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.shadow_live = live != 0;
+    eng.delegate = delegate != 0;
+    eng.shadow_stale = stale != 0;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_flags(eng: *mut Engine, live: *mut u32, delegate: *mut u32, stale: *mut u32, fast: *mut u32, blocks: *mut u64) {
+    let Some(eng) = engine(eng) else { return };
+    unsafe {
+        if !live.is_null() { *live = eng.shadow_live as u32; }
+        if !delegate.is_null() { *delegate = eng.delegate as u32; }
+        if !stale.is_null() { *stale = eng.shadow_stale as u32; }
+        if !fast.is_null() { *fast = eng.in_fast_block as u32; }
+        if !blocks.is_null() { *blocks = eng.fast_blocks; }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_take_consumed(eng: *mut Engine) -> u64 {
+    let Some(eng) = engine(eng) else { return 0 };
+    let value = eng.retire_consumed;
+    eng.retire_consumed = 0;
+    value
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_budget(eng: *mut Engine, budget: u64, defer: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.retire_budget = budget;
+    eng.defer = defer != 0;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_arm(eng: *mut Engine, armed: u32) {
+    let Some(eng) = engine(eng) else { return };
+    if armed != 0 {
+        eng.arm_run();
+    } else {
+        eng.armed = false;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_uart_notify(eng: *mut Engine, enabled: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.set_uart_notify(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_block_pcs(eng: *mut Engine, dst: *mut u32, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.copy_block_pcs(dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_clear_fast_blocks(eng: *mut Engine) {
+    let Some(eng) = engine(eng) else { return };
+    eng.fast_blocks = 0;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_usart_load(
+    eng: *mut Engine,
+    index: u32,
+    state: *const JigUsartState,
+    ctrls: *const JigCell,
+    tx: *const u8,
+    tx_len: u32,
+    rx: *const u8,
+    rx_len: u32,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else { return -1 };
+    let ctrl = if state.nctrl == 0 || ctrls.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ctrls, state.nctrl as usize) }
+    };
+    let txb = if tx_len == 0 || tx.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(tx, tx_len as usize) } };
+    let rxb = if rx_len == 0 || rx.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(rx, rx_len as usize) } };
+    if eng.load_usart(index, state, ctrl, txb, rxb) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_usart_store(eng: *mut Engine, index: u32, state: *mut JigUsartState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else { return -1 };
+    if eng.store_usart(index, state) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_copy_tx(eng: *mut Engine, index: u32, dst: *mut u8, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.copy_bytes(index, true, dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_copy_rx(eng: *mut Engine, index: u32, dst: *mut u8, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.copy_bytes(index, false, dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_usart_ctrls(eng: *mut Engine, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.usart_ctrls(index, dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_cells(eng: *mut Engine, index: u32, src: *const JigCell, n: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if n > 0 && src.is_null() { return -1; }
+    let cells = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(src, n as usize) } };
+    if eng.set_cells(index, cells) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_get_cells(eng: *mut Engine, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.get_cells(index, dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_adc(eng: *mut Engine, index: u32, state: *const JigAdcState, seq: *const u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else { return -1 };
+    let sequence = if state.seq_len == 0 || seq.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(seq, state.seq_len as usize) }
+    };
+    if eng.load_adc(index, state, sequence) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_adc(eng: *mut Engine, index: u32, state: *mut JigAdcState, seq: *mut u32, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else { return -1 };
+    eng.store_adc(index, state, seq, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_tim(eng: *mut Engine, index: u32, state: *const JigTimState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else { return -1 };
+    if eng.load_tim_acc(index, state.acc) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_tim(eng: *mut Engine, index: u32, state: *mut JigTimState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else { return -1 };
+    match eng.store_tim_acc(index) {
+        Some(acc) => { state.acc = acc; 0 }
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_systick(eng: *mut Engine, index: u32, state: *const JigSystickState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else { return -1 };
+    if eng.load_systick(index, state) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_systick(eng: *mut Engine, index: u32, state: *mut JigSystickState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else { return -1 };
+    if eng.store_systick(index, state) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_dwt(eng: *mut Engine, index: u32, state: *const JigDwtState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else { return -1 };
+    if eng.load_dwt(index, state) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_dwt(eng: *mut Engine, index: u32, state: *mut JigDwtState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else { return -1 };
+    if eng.store_dwt(index, state) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_gpio_levels(eng: *mut Engine, index: u32, level_set: u32, level_bits: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.load_gpio_levels(index, level_set, level_bits) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_trace_push(eng: *mut Engine, kind: *const c_char, addr: u32, size: u32, value: u32) {
+    let Some(eng) = engine(eng) else { return };
+    if kind.is_null() { return; }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(kind) }.to_bytes();
+    eng.push_trace(bytes, addr, size, value);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_trace_total(eng: *mut Engine) -> u64 {
+    engine(eng).map(|eng| eng.trace_total).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_trace_len(eng: *mut Engine) -> u32 {
+    engine(eng).map(|eng| eng.trace.len() as u32).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_trace_at(eng: *mut Engine, index: u32, kind: *mut c_char, kind_cap: u32, addr: *mut u32, size: *mut u32, value: *mut u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(item) = eng.trace.get(index as usize) else { return -1 };
+    write_trace(item, kind, kind_cap, addr, size, value);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mark_dirty(eng: *mut Engine, addr: u32, size: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.mark_dirty(addr, size);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_baseline(eng: *mut Engine, base: u32, bytes: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.set_baseline(base, bytes);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_restore_dirty(eng: *mut Engine, base: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return 0 };
+    if eng.restore_dirty(base) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_note_it_clear(eng: *mut Engine) {
+    let Some(eng) = engine(eng) else { return };
+    eng.clear_itstate();
+}
+
+fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u32, size: *mut u32, value: *mut u32) {
+    unsafe {
+        if !addr.is_null() { *addr = item.addr; }
+        if !size.is_null() { *size = item.size; }
+        if !value.is_null() { *value = item.value; }
+        if !kind.is_null() && kind_cap > 0 {
+            let n = item.kind.len().min(kind_cap as usize - 1);
+            std::ptr::copy_nonoverlapping(item.kind.as_ptr(), kind as *mut u8, n);
+            *kind.add(n) = 0;
+        }
+    }
+}
+
+// Silence unused type aliases that document the ABI. The function pointers
+// are stored as usize and transmuted at the call site.
+#[allow(dead_code)]
+fn _abi_types(
+    _: MemRead, _: MemWrite, _: RegRead, _: RegWrite, _: HookAdd, _: SlowFn, _: StepFn, _: MimoFn, _: UartFn, _: StopFn,
+) {
+}

@@ -491,6 +491,9 @@ class Machine:
 
     def snapshot(self) -> Snapshot:
         """Capture registers, savable RAM, and peripheral plugin state."""
+        prepare = getattr(self._native, "prepare_snapshot", None)
+        if prepare is not None:
+            prepare()
         memory: dict[str, bytes] = {}
         bases: dict[str, int] = {}
         for region in self.memory.savable():
@@ -662,8 +665,11 @@ class Machine:
             if not self.backend.install_fast_gate(self._on_code):
                 self.backend.hook_code(self._code_gate)
             from rehost.blockfast import BlockEngine
+            from rehost.rustcore import RustEngine
 
-            self._native = BlockEngine.try_install(self)
+            self._native = RustEngine.try_install(self)
+            if self._native is None:
+                self._native = BlockEngine.try_install(self)
             if self._native is None:
                 self.backend.hook_block(self._on_block)
             else:
@@ -675,7 +681,8 @@ class Machine:
         self.backend.hook_unmapped(self._on_unmapped)
         self.backend.hook_prot(self._on_prot)
         page = self.backend.page_size
-        hooked = {start: 0 for start in self._hook_pages}
+        owned = getattr(self._native, "owned_pages", None) or set()
+        hooked = {start: 0 for start in self._hook_pages if start not in owned}
         for start, size, _perms in _contiguous_spans(hooked, page):
             end = start + size - 1
             self.backend.hook_memory_read(self._on_read, start, end)
@@ -1424,10 +1431,14 @@ class Machine:
         return region
 
     def _record(self, kind: str, address: int, size: int, value: int) -> None:
-        self._trace_total += 1
         masked = value & 0xFFFFFFFF
         if size in (1, 2, 4):
             masked &= access_mask(size)
+        push = getattr(self._native, "push_trace", None) if self._native is not None else None
+        if push is not None and getattr(self._native, "trace_on", False):
+            push(kind, address, size, masked)
+            return
+        self._trace_total += 1
         self._trace.append(TraceEntry(kind=kind, address=address, size=size, value=masked))
 
     def _make_result(self) -> RunResult:
