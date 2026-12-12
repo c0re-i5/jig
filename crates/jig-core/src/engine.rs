@@ -1,0 +1,3389 @@
+/* SPDX-License-Identifier: MIT */
+//! Block retirement, NVIC shadow, and the STM32 peripherals the scan loop hits.
+//!
+//! Behavioral reference is the Python plugins and ``native/blockfast.c``. A
+//! modeled access stays here. ``None`` means the Python machine handles it.
+
+use super::{
+    JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo,
+    JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState,
+};
+use std::os::raw::c_void;
+
+const MAX_INSNS: usize = 160;
+const GRANULE: u32 = 256;
+const TX_CAP: usize = 1 << 20;
+const ITSTATE: u64 = (3 << 25) | (0x3F << 10);
+const UNLIM: u64 = u64::MAX;
+
+const PHASE_IDLE: u32 = 0;
+const PHASE_STAGED: u32 = 1;
+const PHASE_SHIFTING: u32 = 2;
+
+const AHB: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 7, 8, 9];
+const APB: [u32; 8] = [0, 0, 0, 0, 1, 2, 3, 4];
+
+pub struct TraceItem {
+    pub kind: String,
+    pub addr: u32,
+    pub size: u32,
+    pub value: u32,
+}
+
+pub struct Cbs {
+    pub slow: u64,
+    pub mmio: u64,
+    pub step: u64,
+    pub uart: u64,
+    pub user: *mut c_void,
+}
+
+struct Ram {
+    base: u32,
+    size: u32,
+    bits: Vec<u8>,
+    baseline: u64,
+}
+
+struct CacheEnt {
+    addr: u32,
+    size: u32,
+    hash: u32,
+    n: u16,
+    flags: u16,
+    off: [u16; MAX_INSNS],
+    len: [u16; MAX_INSNS],
+}
+
+const FLAG_SENS: u16 = 1;
+const FLAG_FP: u16 = 2;
+const FLAG_HALT: u16 = 4;
+const FLAG_IT: u16 = 8;
+
+#[derive(Clone)]
+struct Cells {
+    words: [u32; 64],
+    used: u64,
+}
+
+impl Cells {
+    fn new() -> Self {
+        Self { words: [0; 64], used: 0 }
+    }
+    fn get(&self, off: u32) -> u32 {
+        let index = (off >> 2) as usize;
+        if index < 64 { self.words[index] } else { 0 }
+    }
+    fn set(&mut self, off: u32, value: u32) {
+        let index = (off >> 2) as usize;
+        if index < 64 {
+            self.words[index] = value;
+            self.used |= 1u64 << index;
+        }
+    }
+}
+
+struct Usart {
+    base: u32,
+    size: u32,
+    data_off: u32,
+    status_off: u32,
+    tx_empty: u32,
+    tx_complete: u32,
+    rx_ready: u32,
+    rx_irq: i32,
+    rx_level: bool,
+    cr1_off: i32,
+    txeie: u32,
+    tcie: u32,
+    tx_irq: i32,
+    tx_model: bool,
+    controls: Vec<(u32, u32)>,
+    tx: Vec<u8>,
+    rx: Vec<u8>,
+    dropped: u32,
+    armed: bool,
+    phase: u32,
+    txe: bool,
+    tc: bool,
+    txe_line: bool,
+    tc_line: bool,
+    quiet: bool,
+    edge: bool,
+}
+
+struct Gpio {
+    base: u32,
+    size: u32,
+    f4: bool,
+    level_set: u16,
+    level_bits: u16,
+    cells: Cells,
+}
+
+struct Rcc {
+    base: u32,
+    size: u32,
+    f4: bool,
+    hse: u32,
+    hsi: u32,
+    cells: Cells,
+    sysclk: u32,
+    tim1: u32,
+    tim2: u32,
+}
+
+struct Adc {
+    base: u32,
+    size: u32,
+    irq: i32,
+    default_sample: u32,
+    channels: [u16; 32],
+    channel_set: u32,
+    cells: Cells,
+    sr: u32,
+    dr: u32,
+    jdr: [u32; 4],
+    sequence: Vec<u8>,
+    seq_index: u32,
+    armed: bool,
+    irq_line: bool,
+}
+
+struct Dma {
+    base: u32,
+    size: u32,
+    channels: u32,
+    irq_base: u32,
+    cells: Cells,
+    busy: bool,
+}
+
+struct Tim {
+    base: u32,
+    size: u32,
+    irq: i32,
+    bits32: bool,
+    apb2: bool,
+    rcc_index: i32,
+    cells: Cells,
+    acc: u64,
+}
+
+struct SysTickDev {
+    base: u32,
+    size: u32,
+    calib: u32,
+    ctrl: u32,
+    load: u32,
+    val: u32,
+    countflag: bool,
+    irq_pending: bool,
+}
+
+struct DwtDev {
+    base: u32,
+    size: u32,
+    ctrl: u32,
+    cyccnt: u32,
+    cells: Cells,
+}
+
+enum Dev {
+    Usart(Usart),
+    Gpio(Gpio),
+    Rcc(Rcc),
+    Adc(Adc),
+    Dma(Dma),
+    Tim(Tim),
+    SysTick(SysTickDev),
+    Dwt(DwtDev),
+}
+
+impl Dev {
+    fn base_size(&self) -> (u32, u32) {
+        match self {
+            Dev::Usart(d) => (d.base, d.size),
+            Dev::Gpio(d) => (d.base, d.size),
+            Dev::Rcc(d) => (d.base, d.size),
+            Dev::Adc(d) => (d.base, d.size),
+            Dev::Dma(d) => (d.base, d.size),
+            Dev::Tim(d) => (d.base, d.size),
+            Dev::SysTick(d) => (d.base, d.size),
+            Dev::Dwt(d) => (d.base, d.size),
+        }
+    }
+}
+
+struct ClockSnap {
+    acc: u64,
+    tims: Vec<(u64, u32, u32, u32)>,
+    systick: Vec<(u32, u32, bool, bool)>,
+    dwt: Vec<u32>,
+    uart: Vec<(u32, bool, bool, bool, bool, bool, bool, bool)>,
+    adc: Vec<(u32, u32, u32, bool, bool, Vec<u8>)>,
+    pending: [u8; 256],
+    pending_count: u32,
+    systick_nvic: bool,
+}
+
+enum Effect {
+    Done,
+    Fallback,
+    Uart(u32),
+    Dma { index: usize, channel: u32, ccr: u32 },
+}
+
+pub struct Engine {
+    pub cbs: Cbs,
+    uc: u64,
+    mem_read: u64,
+    mem_write: u64,
+    reg_read: u64,
+    reg_write: u64,
+    hook_add: u64,
+    emu_stop: u64,
+    reg_sp: u32,
+    reg_msp: u32,
+    reg_psp: u32,
+    reg_xpsr: u32,
+    reg_primask: u32,
+    reg_basepri: u32,
+    reg_faultmask: u32,
+    reg_pc: u32,
+    gate: u64,
+    pub armed: bool,
+    pub shadow_live: bool,
+    pub shadow_stale: bool,
+    pub delegate: bool,
+    pub in_fast_block: bool,
+    pub fast_blocks: u64,
+    pub instructions: u64,
+    pub retire_consumed: u64,
+    pub retire_budget: u64,
+    pub defer: bool,
+    pub clock_hot: bool,
+    pub uart_hot: bool,
+    pub many_halts: bool,
+    pub redirect_valid: bool,
+    pub redirect_pc: u32,
+    block_rejoin: bool,
+    virtual_us: bool,
+    hold: bool,
+    fpu: bool,
+    cpi: u32,
+    cfg_cpu_hz: u32,
+    denom: u32,
+    max_instructions: u64,
+    in_handler: bool,
+    pub reset_request: u32,
+    fault: bool,
+    it_end: u32,
+    cycle_acc: u64,
+    edge_prev: u32,
+    pub cov: Option<*mut u8>,
+    cov_mask: u32,
+    cov_prev: u32,
+    recent_len: u32,
+    recent_pc: [u32; 8],
+    recent_edge: [u32; 8],
+    halts: Vec<u32>,
+    rx_ranges: Vec<(u32, u32)>,
+    rams: Vec<Ram>,
+    devs: Vec<Dev>,
+    tim_index: Vec<usize>,
+    adc_index: Vec<usize>,
+    uart_index: Vec<usize>,
+    systick_index: Option<usize>,
+    dwt_index: Option<usize>,
+    rcc_index: Option<usize>,
+    cache: Vec<CacheEnt>,
+    block_n: u32,
+    block_pc: [u32; MAX_INSNS],
+    in_it: bool,
+    restoring: bool,
+    prigroup: u32,
+    vtor: u32,
+    ccr: u32,
+    scr: u32,
+    shcsr: u32,
+    cpuid: u32,
+    nmi: bool,
+    pendsv: bool,
+    systick_nvic: bool,
+    ext_pending_count: u32,
+    ext_pending: [u8; 256],
+    ext_enabled: [u8; 256],
+    ext_prio: [u8; 256],
+    active: [u8; 272],
+    shpr: [u8; 16],
+    trace_limit: usize,
+    pub trace_total: u64,
+    pub trace: std::collections::VecDeque<TraceItem>,
+    uart_notify: bool,
+    pending_uart_note: Option<u32>,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self {
+            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, user: std::ptr::null_mut() },
+            uc: 0,
+            mem_read: 0,
+            mem_write: 0,
+            reg_read: 0,
+            reg_write: 0,
+            hook_add: 0,
+            emu_stop: 0,
+            reg_sp: 0,
+            reg_msp: 0,
+            reg_psp: 0,
+            reg_xpsr: 0,
+            reg_primask: 0,
+            reg_basepri: 0,
+            reg_faultmask: 0,
+            reg_pc: 0,
+            gate: 0,
+            armed: false,
+            shadow_live: false,
+            shadow_stale: false,
+            delegate: false,
+            in_fast_block: false,
+            fast_blocks: 0,
+            instructions: 0,
+            retire_consumed: 0,
+            retire_budget: UNLIM,
+            defer: false,
+            clock_hot: false,
+            uart_hot: false,
+            many_halts: false,
+            redirect_valid: false,
+            redirect_pc: 0,
+            block_rejoin: true,
+            virtual_us: false,
+            hold: false,
+            fpu: false,
+            cpi: 1,
+            cfg_cpu_hz: 1,
+            denom: 1_000_000,
+            max_instructions: 0,
+            in_handler: false,
+            reset_request: 0,
+            fault: false,
+            it_end: 0,
+            cycle_acc: 0,
+            edge_prev: 0,
+            cov: None,
+            cov_mask: 0,
+            cov_prev: 0,
+            recent_len: 0,
+            recent_pc: [0; 8],
+            recent_edge: [0; 8],
+            halts: Vec::new(),
+            rx_ranges: Vec::new(),
+            rams: Vec::new(),
+            devs: Vec::new(),
+            tim_index: Vec::new(),
+            adc_index: Vec::new(),
+            uart_index: Vec::new(),
+            systick_index: None,
+            dwt_index: None,
+            rcc_index: None,
+            cache: (0..2048).map(|_| CacheEnt::empty()).collect(),
+            block_n: 0,
+            block_pc: [0; MAX_INSNS],
+            in_it: false,
+            restoring: false,
+            prigroup: 0,
+            vtor: 0,
+            ccr: 1 << 9,
+            scr: 0,
+            shcsr: 0,
+            cpuid: 0x410FC231,
+            nmi: false,
+            pendsv: false,
+            systick_nvic: false,
+            ext_pending_count: 0,
+            ext_pending: [0; 256],
+            ext_enabled: [0; 256],
+            ext_prio: [0; 256],
+            active: [0; 272],
+            shpr: [0; 16],
+            trace_limit: 256,
+            trace_total: 0,
+            trace: std::collections::VecDeque::new(),
+            uart_notify: false,
+            pending_uart_note: None,
+        }
+    }
+
+    pub fn bind(&mut self, bind: &JigBind) {
+        self.uc = bind.uc;
+        self.mem_read = bind.mem_read;
+        self.mem_write = bind.mem_write;
+        self.reg_read = bind.reg_read;
+        self.reg_write = bind.reg_write;
+        self.hook_add = bind.hook_add;
+        self.emu_stop = bind.emu_stop;
+        self.reg_sp = bind.reg_sp;
+        self.reg_msp = bind.reg_msp;
+        self.reg_psp = bind.reg_psp;
+        self.reg_xpsr = bind.reg_xpsr;
+        self.reg_primask = bind.reg_primask;
+        self.reg_basepri = bind.reg_basepri;
+        self.reg_faultmask = bind.reg_faultmask;
+        self.reg_pc = bind.reg_pc;
+        self.gate = bind.gate;
+    }
+
+    pub fn configure(&mut self, cfg: &JigConfig) {
+        self.block_rejoin = cfg.block_rejoin != 0;
+        self.virtual_us = cfg.virtual_us != 0;
+        self.hold = cfg.hold != 0;
+        self.fpu = cfg.fpu != 0;
+        self.cpi = cfg.cpi.max(1);
+        self.cfg_cpu_hz = cfg.cpu_hz.max(1);
+        self.denom = if cfg.denom == 0 { 1_000_000 } else { cfg.denom };
+        self.max_instructions = cfg.max_instructions;
+        self.trace_limit = cfg.trace_limit as usize;
+    }
+
+    pub fn add_ram(&mut self, base: u32, size: u32) -> Option<usize> {
+        if self.rams.len() >= 4 || size == 0 {
+            return None;
+        }
+        let ngranules = ((size + GRANULE - 1) / GRANULE) as usize;
+        self.rams.push(Ram {
+            base,
+            size,
+            bits: vec![0; (ngranules + 7) / 8],
+            baseline: 0,
+        });
+        Some(self.rams.len() - 1)
+    }
+
+    pub fn add_usart(&mut self, info: &JigUsartInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Usart(Usart {
+            base: info.base,
+            size: info.size,
+            data_off: info.data_off,
+            status_off: info.status_off,
+            tx_empty: info.tx_empty,
+            tx_complete: info.tx_complete,
+            rx_ready: info.rx_ready,
+            rx_irq: info.rx_irq,
+            rx_level: info.rx_level != 0,
+            cr1_off: info.cr1_off,
+            txeie: info.txeie,
+            tcie: info.tcie,
+            tx_irq: info.tx_irq,
+            tx_model: info.tx_model != 0,
+            controls: Vec::new(),
+            tx: Vec::new(),
+            rx: Vec::new(),
+            dropped: 0,
+            armed: false,
+            phase: PHASE_IDLE,
+            txe: true,
+            tc: true,
+            txe_line: false,
+            tc_line: false,
+            quiet: false,
+            edge: false,
+        }));
+        self.uart_index.push(index);
+        index
+    }
+
+    pub fn add_gpio(&mut self, info: &JigGpioInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Gpio(Gpio {
+            base: info.base,
+            size: info.size,
+            f4: info.kind == 1,
+            level_set: info.level_set as u16,
+            level_bits: info.level_bits as u16,
+            cells: Cells::new(),
+        }));
+        index
+    }
+
+    pub fn add_rcc(&mut self, info: &JigRccInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Rcc(Rcc {
+            base: info.base,
+            size: info.size,
+            f4: info.kind == 1,
+            hse: info.hse,
+            hsi: info.hsi,
+            cells: Cells::new(),
+            sysclk: info.hsi.max(1),
+            tim1: info.hsi.max(1),
+            tim2: info.hsi.max(1),
+        }));
+        if self.rcc_index.is_none() {
+            self.rcc_index = Some(index);
+        }
+        index
+    }
+
+    pub fn add_adc(&mut self, info: &JigAdcInfo, chans: &[u32]) -> usize {
+        let index = self.devs.len();
+        let mut channels = [0u16; 32];
+        let mut channel_set = 0u32;
+        for pair in chans {
+            let channel = (pair >> 16) & 31;
+            channels[channel as usize] = (pair & 0xFFF) as u16;
+            channel_set |= 1 << channel;
+        }
+        self.devs.push(Dev::Adc(Adc {
+            base: info.base,
+            size: info.size,
+            irq: info.irq,
+            default_sample: info.default_sample & 0xFFF,
+            channels,
+            channel_set,
+            cells: Cells::new(),
+            sr: 0,
+            dr: 0,
+            jdr: [0; 4],
+            sequence: Vec::new(),
+            seq_index: 0,
+            armed: false,
+            irq_line: false,
+        }));
+        self.adc_index.push(index);
+        index
+    }
+
+    pub fn add_dma(&mut self, info: &JigDmaInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Dma(Dma {
+            base: info.base,
+            size: info.size,
+            channels: info.channels.clamp(1, 7),
+            irq_base: info.irq_base,
+            cells: Cells::new(),
+            busy: false,
+        }));
+        index
+    }
+
+    pub fn add_tim(&mut self, info: &JigTimInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Tim(Tim {
+            base: info.base,
+            size: info.size,
+            irq: info.irq,
+            bits32: info.bits32 != 0,
+            apb2: info.apb2 != 0,
+            rcc_index: info.rcc_index,
+            cells: Cells::new(),
+            acc: 0,
+        }));
+        self.tim_index.push(index);
+        index
+    }
+
+    pub fn add_systick(&mut self, info: &JigTickInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::SysTick(SysTickDev {
+            base: info.base,
+            size: info.size,
+            calib: info.calib,
+            ctrl: 0,
+            load: 0,
+            val: 0,
+            countflag: false,
+            irq_pending: false,
+        }));
+        if self.systick_index.is_none() {
+            self.systick_index = Some(index);
+        }
+        index
+    }
+
+    pub fn add_dwt(&mut self, info: &JigTickInfo) -> usize {
+        let index = self.devs.len();
+        self.devs.push(Dev::Dwt(DwtDev {
+            base: info.base,
+            size: info.size,
+            ctrl: 0,
+            cyccnt: 0,
+            cells: Cells::new(),
+        }));
+        if self.dwt_index.is_none() {
+            self.dwt_index = Some(index);
+        }
+        index
+    }
+
+    pub fn install_block(&mut self, hook_type: i32) -> bool {
+        self.hook(hook_type, on_block as *mut c_void, 1, 0)
+    }
+
+    pub fn install_span(&mut self, begin: u64, end: u64, read_type: i32, write_type: i32) -> bool {
+        self.hook(read_type, on_read as *mut c_void, begin, end)
+            && self.hook(write_type, on_write as *mut c_void, begin, end)
+    }
+
+    pub fn install_dirty(&mut self, base: u32, size: u32, write_type: i32) -> bool {
+        if size == 0 {
+            return false;
+        }
+        self.hook(write_type, on_ram as *mut c_void, base as u64, base as u64 + size as u64 - 1)
+    }
+
+    fn hook(&self, kind: i32, cb: *mut c_void, begin: u64, end: u64) -> bool {
+        if self.hook_add == 0 || self.uc == 0 {
+            return false;
+        }
+        let add: super::HookAdd = unsafe { std::mem::transmute(self.hook_add) };
+        let mut handle = 0u64;
+        let status = unsafe {
+            add(self.uc as *mut c_void, &mut handle, kind, cb, self as *const Engine as *mut c_void, begin, end)
+        };
+        status == 0
+    }
+
+    pub fn load_cpu(&mut self, cpu: &JigCpu) {
+        self.instructions = cpu.instructions;
+        self.cycle_acc = cpu.cycle_acc;
+        self.edge_prev = cpu.edge_prev;
+        self.cov_prev = cpu.cov_prev;
+        self.use_insn_set(cpu.use_insn != 0);
+        self.recent_len = cpu.recent_len.min(8);
+        self.recent_pc = cpu.recent_pc;
+        self.recent_edge = cpu.recent_edge;
+        self.retire_budget = cpu.retire_budget;
+        self.defer = cpu.defer != 0;
+        self.clock_hot = cpu.clock_hot != 0;
+        self.uart_hot = cpu.uart_hot != 0;
+        self.in_handler = cpu.in_handler != 0;
+        self.reset_request = cpu.reset_request;
+        self.fault = cpu.fault != 0;
+        self.it_end = cpu.it_end;
+    }
+
+    pub fn set_uart_notify(&mut self, enabled: bool) {
+        self.uart_notify = enabled;
+    }
+
+    pub fn set_halts(&mut self, halts: &[u32], many: bool) {
+        self.many_halts = many;
+        self.halts.clear();
+        if !many {
+            self.halts.extend_from_slice(halts);
+        }
+    }
+
+    pub fn add_rx_range(&mut self, base: u32, end: u32) -> bool {
+        if self.rx_ranges.len() >= 8 {
+            return false;
+        }
+        self.rx_ranges.push((base, end));
+        true
+    }
+
+    pub fn set_coverage(&mut self, ptr: u64, mask: u32, prev: u32) {
+        self.cov = if ptr == 0 { None } else { Some(ptr as *mut u8) };
+        self.cov_mask = mask;
+        self.cov_prev = prev;
+    }
+
+    pub fn arm_run(&mut self) {
+        self.armed = true;
+        self.instructions = 0;
+        self.fast_blocks = 0;
+        self.retire_consumed = 0;
+        self.recent_len = 0;
+        self.edge_prev = 0;
+        self.cov_prev = 0;
+        self.in_fast_block = false;
+        self.block_n = 0;
+        self.shadow_stale = false;
+        self.trace_total = 0;
+        self.trace.clear();
+    }
+
+    pub fn copy_block_pcs(&self, dst: *mut u32, cap: u32) -> i32 {
+        if dst.is_null() {
+            return self.block_n as i32;
+        }
+        let n = self.block_n.min(cap);
+        for index in 0..n as usize {
+            unsafe { *dst.add(index) = self.block_pc[index]; }
+        }
+        n as i32
+    }
+
+    pub fn take_uart_note(&mut self) -> Option<u32> {
+        self.pending_uart_note.take()
+    }
+
+    pub fn store_cpu(&self, cpu: &mut JigCpu) {
+        cpu.instructions = self.instructions;
+        cpu.cycle_acc = self.cycle_acc;
+        cpu.edge_prev = self.edge_prev;
+        cpu.cov_prev = self.cov_prev;
+        cpu.use_insn = self.use_insn() as u32;
+        cpu.recent_len = self.recent_len;
+        cpu.recent_pc = self.recent_pc;
+        cpu.recent_edge = self.recent_edge;
+        cpu.retire_budget = self.retire_budget;
+        cpu.defer = self.defer as u32;
+        cpu.clock_hot = self.clock_hot as u32;
+        cpu.uart_hot = self.uart_hot as u32;
+        cpu.in_handler = self.in_handler as u32;
+        cpu.reset_request = self.reset_request;
+        cpu.fault = self.fault as u32;
+        cpu.it_end = self.it_end;
+        cpu.retire_consumed = self.retire_consumed;
+        cpu.fast_blocks = self.fast_blocks;
+        cpu.shadow_live = self.shadow_live as u32;
+    }
+
+    pub fn load_nvic(&mut self, nvic: &JigNvic) {
+        self.prigroup = nvic.prigroup & 7;
+        self.vtor = nvic.vtor & 0xFFFFFF80;
+        self.ccr = nvic.ccr;
+        self.scr = nvic.scr;
+        self.shcsr = nvic.shcsr;
+        self.cpuid = nvic.cpuid;
+        self.nmi = nvic.nmi != 0;
+        self.pendsv = nvic.pendsv != 0;
+        self.systick_nvic = nvic.systick != 0;
+        self.ext_pending = nvic.ext_pending;
+        self.ext_enabled = nvic.ext_enabled;
+        self.ext_prio = nvic.ext_prio;
+        self.active = nvic.active;
+        self.shpr = nvic.shpr;
+        self.ext_pending_count = self.ext_pending.iter().filter(|b| **b != 0).count() as u32;
+        self.in_handler = self.active.iter().any(|b| *b != 0);
+    }
+
+    pub fn store_nvic(&self, nvic: &mut JigNvic) {
+        nvic.prigroup = self.prigroup;
+        nvic.vtor = self.vtor;
+        nvic.ccr = self.ccr;
+        nvic.scr = self.scr;
+        nvic.shcsr = self.shcsr;
+        nvic.cpuid = self.cpuid;
+        nvic.nmi = self.nmi as u32;
+        nvic.pendsv = self.pendsv as u32;
+        nvic.systick = self.systick_nvic as u32;
+        nvic.ext_pending_count = self.ext_pending_count;
+        nvic.ext_pending = self.ext_pending;
+        nvic.ext_enabled = self.ext_enabled;
+        nvic.ext_prio = self.ext_prio;
+        nvic.active = self.active;
+        nvic.shpr = self.shpr;
+    }
+
+    pub fn load_usart(&mut self, index: u32, state: &JigUsartState, ctrl: &[JigCell], tx: &[u8], rx: &[u8]) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get_mut(index as usize) else { return false };
+        uart.dropped = state.tx_dropped;
+        uart.armed = state.armed != 0;
+        uart.phase = state.phase;
+        uart.txe = state.txe != 0;
+        uart.tc = state.tc != 0;
+        uart.txe_line = state.txe_line != 0;
+        uart.tc_line = state.tc_line != 0;
+        uart.quiet = state.quiet != 0;
+        uart.controls = ctrl.iter().map(|cell| (cell.off, cell.val)).collect();
+        uart.tx = tx.to_vec();
+        uart.rx = rx.to_vec();
+        uart.edge = false;
+        true
+    }
+
+    pub fn store_usart(&self, index: u32, state: &mut JigUsartState) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get(index as usize) else { return false };
+        state.tx_dropped = uart.dropped;
+        state.armed = uart.armed as u32;
+        state.phase = uart.phase;
+        state.txe = uart.txe as u32;
+        state.tc = uart.tc as u32;
+        state.txe_line = uart.txe_line as u32;
+        state.tc_line = uart.tc_line as u32;
+        state.quiet = uart.quiet as u32;
+        state.nctrl = uart.controls.len() as u32;
+        true
+    }
+
+    pub fn copy_bytes(&self, index: u32, tx: bool, dst: *mut u8, cap: u32) -> i32 {
+        let Some(Dev::Usart(uart)) = self.devs.get(index as usize) else { return -1 };
+        let src = if tx { &uart.tx } else { &uart.rx };
+        if dst.is_null() {
+            return src.len() as i32;
+        }
+        let n = src.len().min(cap as usize);
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+        n as i32
+    }
+
+    pub fn usart_ctrls(&self, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
+        let Some(Dev::Usart(uart)) = self.devs.get(index as usize) else { return -1 };
+        if dst.is_null() {
+            return uart.controls.len() as i32;
+        }
+        let n = uart.controls.len().min(cap as usize);
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        for (slot, (off, val)) in out.iter_mut().zip(uart.controls.iter()) {
+            slot.off = *off;
+            slot.val = *val;
+        }
+        n as i32
+    }
+
+    pub fn set_cells(&mut self, index: u32, cells: &[JigCell]) -> bool {
+        let Some(dev) = self.devs.get(index as usize) else { return false };
+        let filtered: Vec<JigCell> = cells.iter().copied().filter(|cell| {
+            let word = cell.off & !3;
+            match dev {
+                Dev::Gpio(d) => d.modeled(word),
+                Dev::Rcc(d) => d.modeled(word),
+                Dev::Adc(d) => d.modeled(word),
+                Dev::Dma(d) => d.modeled(word),
+                Dev::Tim(d) => d.modeled(word),
+                Dev::Dwt(_) => true,
+                _ => false,
+            }
+        }).collect();
+        let Some(dev) = self.devs.get_mut(index as usize) else { return false };
+        match dev {
+            Dev::Gpio(d) => d.cells.load(&filtered),
+            Dev::Rcc(d) => {
+                d.cells.load(&filtered);
+                d.recompute();
+            }
+            Dev::Adc(d) => d.cells.load(&filtered),
+            Dev::Dma(d) => d.cells.load(&filtered),
+            Dev::Tim(d) => d.cells.load(&filtered),
+            Dev::Dwt(d) => {
+                d.cells.load(&filtered);
+                d.ctrl = d.cells.get(0);
+                d.cyccnt = d.cells.get(4);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn get_cells(&self, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
+        let Some(dev) = self.devs.get(index as usize) else { return -1 };
+        let cells = match dev {
+            Dev::Gpio(d) => &d.cells,
+            Dev::Rcc(d) => &d.cells,
+            Dev::Adc(d) => &d.cells,
+            Dev::Dma(d) => &d.cells,
+            Dev::Tim(d) => &d.cells,
+            Dev::Dwt(d) => &d.cells,
+            _ => return -1,
+        };
+        if dst.is_null() {
+            return cells.used.count_ones() as i32;
+        }
+        let mut n = 0u32;
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+        for index in 0..64 {
+            if cells.used & (1u64 << index) == 0 {
+                continue;
+            }
+            if (n as usize) >= out.len() {
+                break;
+            }
+            out[n as usize] = JigCell { off: (index as u32) << 2, val: cells.words[index] };
+            n += 1;
+        }
+        n as i32
+    }
+
+    pub fn load_adc(&mut self, index: u32, state: &JigAdcState, seq: &[u32]) -> bool {
+        let Some(Dev::Adc(adc)) = self.devs.get_mut(index as usize) else { return false };
+        adc.sr = state.sr;
+        adc.dr = state.dr;
+        adc.jdr = [state.jdr0, state.jdr1, state.jdr2, state.jdr3];
+        adc.sequence = seq.iter().map(|item| (*item & 31) as u8).collect();
+        adc.seq_index = state.seq_index;
+        adc.armed = state.armed != 0;
+        adc.sync_irq();
+        true
+    }
+
+    pub fn store_adc(&self, index: u32, state: &mut JigAdcState, seq: *mut u32, cap: u32) -> i32 {
+        let Some(Dev::Adc(adc)) = self.devs.get(index as usize) else { return -1 };
+        state.sr = adc.sr;
+        state.dr = adc.dr;
+        state.jdr0 = adc.jdr[0];
+        state.jdr1 = adc.jdr[1];
+        state.jdr2 = adc.jdr[2];
+        state.jdr3 = adc.jdr[3];
+        state.seq_len = adc.sequence.len() as u32;
+        state.seq_index = adc.seq_index;
+        state.armed = adc.armed as u32;
+        if !seq.is_null() {
+            let n = adc.sequence.len().min(cap as usize);
+            let out = unsafe { std::slice::from_raw_parts_mut(seq, n) };
+            for (slot, item) in out.iter_mut().zip(adc.sequence.iter()) {
+                *slot = *item as u32;
+            }
+        }
+        0
+    }
+
+    pub fn load_tim_acc(&mut self, index: u32, acc: u64) -> bool {
+        let Some(Dev::Tim(tim)) = self.devs.get_mut(index as usize) else { return false };
+        tim.acc = acc;
+        true
+    }
+
+    pub fn store_tim_acc(&self, index: u32) -> Option<u64> {
+        match self.devs.get(index as usize) {
+            Some(Dev::Tim(tim)) => Some(tim.acc),
+            _ => None,
+        }
+    }
+
+    pub fn load_systick(&mut self, index: u32, state: &JigSystickState) -> bool {
+        let Some(Dev::SysTick(st)) = self.devs.get_mut(index as usize) else { return false };
+        st.ctrl = state.ctrl & 7;
+        st.load = state.load & 0xFFFFFF;
+        st.val = state.val & 0xFFFFFF;
+        st.countflag = state.countflag != 0;
+        st.irq_pending = state.irq_pending != 0;
+        true
+    }
+
+    pub fn store_systick(&self, index: u32, state: &mut JigSystickState) -> bool {
+        let Some(Dev::SysTick(st)) = self.devs.get(index as usize) else { return false };
+        state.ctrl = st.ctrl;
+        state.load = st.load;
+        state.val = st.val;
+        state.countflag = st.countflag as u32;
+        state.irq_pending = st.irq_pending as u32;
+        true
+    }
+
+    pub fn load_dwt(&mut self, index: u32, state: &JigDwtState) -> bool {
+        let Some(Dev::Dwt(dwt)) = self.devs.get_mut(index as usize) else { return false };
+        dwt.ctrl = state.ctrl;
+        dwt.cyccnt = state.cyccnt;
+        dwt.cells.set(0, state.ctrl);
+        dwt.cells.set(4, state.cyccnt);
+        true
+    }
+
+    pub fn store_dwt(&self, index: u32, state: &mut JigDwtState) -> bool {
+        let Some(Dev::Dwt(dwt)) = self.devs.get(index as usize) else { return false };
+        state.ctrl = dwt.ctrl;
+        state.cyccnt = dwt.cyccnt;
+        true
+    }
+
+    pub fn load_gpio_levels(&mut self, index: u32, level_set: u32, level_bits: u32) -> bool {
+        let Some(Dev::Gpio(gpio)) = self.devs.get_mut(index as usize) else { return false };
+        gpio.level_set = level_set as u16;
+        gpio.level_bits = level_bits as u16;
+        true
+    }
+
+    pub fn push_trace(&mut self, kind: &[u8], addr: u32, size: u32, value: u32) {
+        self.trace_total = self.trace_total.wrapping_add(1);
+        if self.trace_limit == 0 {
+            return;
+        }
+        if self.trace.len() >= self.trace_limit {
+            self.trace.pop_front();
+        }
+        let text = String::from_utf8_lossy(kind).into_owned();
+        self.trace.push_back(TraceItem { kind: text, addr, size, value });
+    }
+
+    pub fn mark_dirty(&mut self, addr: u32, size: u32) {
+        if self.restoring || size == 0 {
+            return;
+        }
+        let end = addr.wrapping_add(size);
+        for ram in &mut self.rams {
+            if end <= ram.base || addr >= ram.base.wrapping_add(ram.size) {
+                continue;
+            }
+            let start = addr.max(ram.base);
+            let stop = end.min(ram.base.wrapping_add(ram.size));
+            let from = (start - ram.base) / GRANULE;
+            let to = (stop - 1 - ram.base) / GRANULE;
+            let ngranules = ((ram.size + GRANULE - 1) / GRANULE) as usize;
+            for granule in from..=to {
+                let granule = granule as usize;
+                if granule >= ngranules {
+                    break;
+                }
+                ram.bits[granule >> 3] |= 1 << (granule & 7);
+            }
+        }
+        if self.in_it {
+            self.clear_itstate();
+        }
+    }
+
+    pub fn set_baseline(&mut self, base: u32, bytes: u64) {
+        for ram in &mut self.rams {
+            if ram.base == base {
+                ram.baseline = bytes;
+                ram.bits.fill(0);
+            }
+        }
+    }
+
+    pub fn restore_dirty(&mut self, base: u32) -> bool {
+        let Some(index) = self.rams.iter().position(|ram| ram.base == base && ram.baseline != 0) else {
+            return false;
+        };
+        self.restoring = true;
+        let ram_base = self.rams[index].base;
+        let ram_size = self.rams[index].size;
+        let baseline = self.rams[index].baseline as *const u8;
+        let ngranules = ((ram_size + GRANULE - 1) / GRANULE) as usize;
+        let mut granule = 0usize;
+        let mut ok = true;
+        while granule < ngranules {
+            if self.rams[index].bits[granule >> 3] & (1 << (granule & 7)) == 0 {
+                granule += 1;
+                continue;
+            }
+            let start = granule;
+            while granule < ngranules && self.rams[index].bits[granule >> 3] & (1 << (granule & 7)) != 0 {
+                granule += 1;
+            }
+            let offset = (start as u32) * GRANULE;
+            if offset >= ram_size {
+                break;
+            }
+            let mut length = ((granule - start) as u32) * GRANULE;
+            if offset + length > ram_size {
+                length = ram_size - offset;
+            }
+            let src = unsafe { baseline.add(offset as usize) };
+            if !self.mem_write(ram_base as u64 + offset as u64, src as *const c_void, length as usize) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            self.rams[index].bits.fill(0);
+        }
+        self.restoring = false;
+        ok
+    }
+
+    pub fn clear_itstate(&mut self) {
+        let Some(mut xpsr) = self.reg_read(self.reg_xpsr) else { return };
+        if xpsr & ITSTATE == 0 {
+            return;
+        }
+        xpsr &= !ITSTATE;
+        self.reg_write(self.reg_xpsr, xpsr);
+    }
+
+    /// True when the Python slow path must run this block.
+    pub fn consider_block(&mut self, addr: u32, size: u32) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.in_fast_block = false;
+        self.note_it(addr, size);
+        if self.use_insn() && !self.block_rejoin {
+            return false;
+        }
+        if self.many_halts || self.clock_hot || self.uart_hot || self.defer || self.fault || self.it_end != 0 || self.reset_request != 0 {
+            return true;
+        }
+        if self.redirect_valid {
+            return true;
+        }
+        let Some(ent) = self.lookup_block(addr, size) else { return true };
+        let (n, flags, offs) = {
+            let n = ent.n as u32;
+            let flags = ent.flags;
+            let mut offs = [0u32; MAX_INSNS];
+            for i in 0..ent.n as usize {
+                offs[i] = addr + ent.off[i] as u32;
+            }
+            (n, flags, offs)
+        };
+        let mut needs = flags & (FLAG_SENS | FLAG_HALT) != 0 || (self.fpu && flags & FLAG_FP != 0);
+        if self.shadow_stale && !needs {
+            // Caller publishes Python into the shadow, then calls again.
+            return true;
+        }
+        if self.max_instructions != 0 && self.instructions + n as u64 > self.max_instructions {
+            needs = true;
+        }
+        if self.retire_budget != UNLIM && n as u64 >= self.retire_budget {
+            needs = true;
+        }
+        if self.many_halts || self.clock_hot || self.uart_hot || self.defer || self.fault || self.it_end != 0 || self.reset_request != 0 {
+            needs = true;
+        }
+        if needs {
+            return true;
+        }
+        if self.would_take() {
+            return true;
+        }
+        let snap = self.snap_clocks();
+        let cycles1 = self.take_cycles(1);
+        self.clock_chunk(1, cycles1);
+        if self.would_take() {
+            self.restore_clocks(snap);
+            return true;
+        }
+        if n > 1 {
+            let rest = self.take_cycles(n - 1);
+            self.clock_chunk(n - 1, rest);
+        }
+        self.align_stacks();
+        self.clear_step();
+        self.retire(n, &offs);
+        false
+    }
+
+    pub fn on_mmio_read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if self.delegate {
+            return None;
+        }
+        self.dev_read(addr, size)
+    }
+
+    fn on_mmio_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
+        if self.delegate {
+            return Effect::Fallback;
+        }
+        let mut effect = self.dev_write(addr, size, value);
+        let mut guard = 0;
+        while let Effect::Dma { index, channel, ccr } = effect {
+            guard += 1;
+            if guard > 4 {
+                return Effect::Fallback;
+            }
+            effect = self.run_dma(index, channel, ccr);
+        }
+        effect
+    }
+
+    fn retire(&mut self, n: u32, pcs: &[u32; MAX_INSNS]) {
+        self.block_n = n;
+        for i in 0..n as usize {
+            let pc = pcs[i];
+            self.block_pc[i] = pc;
+            self.note_retired(pc);
+        }
+        self.instructions += n as u64;
+        if self.retire_budget != UNLIM {
+            self.retire_budget = self.retire_budget.saturating_sub(n as u64);
+            self.retire_consumed += n as u64;
+        }
+        self.fast_blocks += 1;
+        self.in_fast_block = true;
+        self.shadow_live = true;
+        self.shadow_stale = false;
+    }
+
+    fn note_retired(&mut self, pc: u32) {
+        let cur = ((pc >> 1) ^ (pc >> 17)) & 65535;
+        let index = cur ^ self.edge_prev;
+        self.edge_prev = cur >> 1;
+        if let Some(map) = self.cov {
+            let loc = ((pc >> 1) ^ (pc >> 17)) & self.cov_mask;
+            let cov_index = loc ^ self.cov_prev;
+            self.cov_prev = loc >> 1;
+            unsafe {
+                let slot = *map.add(cov_index as usize);
+                if slot != 255 {
+                    *map.add(cov_index as usize) = slot.wrapping_add(1);
+                }
+            }
+        }
+        if self.recent_len < 8 {
+            let slot = self.recent_len as usize;
+            self.recent_pc[slot] = pc;
+            self.recent_edge[slot] = index;
+            self.recent_len += 1;
+            return;
+        }
+        self.recent_pc.copy_within(1..8, 0);
+        self.recent_edge.copy_within(1..8, 0);
+        self.recent_pc[7] = pc;
+        self.recent_edge[7] = index;
+    }
+
+    fn note_it(&mut self, addr: u32, size: u32) {
+        self.in_it = self.lookup_block(addr, size).map(|ent| ent.flags & FLAG_IT != 0).unwrap_or(false);
+    }
+
+    fn clear_step(&mut self) {
+        if !self.use_insn() {
+            return;
+        }
+        self.use_insn_set(false);
+        if self.gate != 0 {
+            unsafe { *(self.gate as *mut u8) = 0 };
+        }
+        self.call_step(0);
+    }
+
+    fn use_insn(&self) -> bool {
+        if self.gate != 0 {
+            return unsafe { *(self.gate as *const u8) } != 0;
+        }
+        false
+    }
+
+    fn use_insn_set(&mut self, enabled: bool) {
+        if self.gate != 0 {
+            unsafe { *(self.gate as *mut u8) = enabled as u8 };
+        }
+    }
+
+    fn call_step(&self, enabled: u32) {
+        if self.cbs.step == 0 {
+            return;
+        }
+        let step: super::StepFn = unsafe { std::mem::transmute(self.cbs.step) };
+        unsafe { step(enabled, self.cbs.user) };
+    }
+
+    pub fn call_mmio(&self, addr: u32, size: u32, value: u32, is_write: u32) {
+        if self.cbs.mmio == 0 {
+            return;
+        }
+        let mmio: super::MimoFn = unsafe { std::mem::transmute(self.cbs.mmio) };
+        unsafe { mmio(addr, size, value, is_write, self.cbs.user) };
+    }
+
+    pub fn call_uart(&self, index: u32) {
+        if self.cbs.uart == 0 {
+            return;
+        }
+        let uart: super::UartFn = unsafe { std::mem::transmute(self.cbs.uart) };
+        unsafe { uart(index, self.cbs.user) };
+    }
+
+    fn lookup_block(&mut self, addr: u32, size: u32) -> Option<&CacheEnt> {
+        if size < 2 || size > 1024 {
+            return None;
+        }
+        let slot = ((addr >> 1) as usize) & (self.cache.len() - 1);
+        let immutable = self.in_rx(addr, size);
+        if self.cache[slot].n != 0 && self.cache[slot].addr == addr && self.cache[slot].size == size && immutable {
+            return Some(&self.cache[slot]);
+        }
+        let mut buf = [0u8; 1024];
+        let ok = self.mem_read(addr as u64, buf.as_mut_ptr() as *mut c_void, size as usize);
+        if ok {
+            let hash = fnv(&buf[..size as usize]);
+            if self.cache[slot].n != 0 && self.cache[slot].addr == addr && self.cache[slot].size == size && self.cache[slot].hash == hash {
+                return Some(&self.cache[slot]);
+            }
+            if !decode_into(&mut self.cache[slot], addr, size, &buf[..size as usize], hash, &self.halts) {
+                self.cache[slot].n = 0;
+                return None;
+            }
+        } else if !decode_into(&mut self.cache[slot], addr, size, &[], 0, &self.halts) {
+            self.cache[slot].n = 0;
+            return None;
+        }
+        Some(&self.cache[slot])
+    }
+
+    fn in_rx(&self, addr: u32, size: u32) -> bool {
+        let end = addr.wrapping_add(size);
+        self.rx_ranges.iter().any(|(base, stop)| addr >= *base && end <= *stop)
+    }
+
+    fn would_take(&mut self) -> bool {
+        if !self.any_actionable() {
+            return false;
+        }
+        let Some(primask) = self.reg_read(self.reg_primask) else { return true };
+        let Some(basepri) = self.reg_read(self.reg_basepri) else { return true };
+        let Some(faultmask) = self.reg_read(self.reg_faultmask) else { return true };
+        let Some(xpsr) = self.reg_read(self.reg_xpsr) else { return true };
+        let mut priority = 256i32;
+        if self.active.iter().any(|b| *b != 0) {
+            for exc in 0..272 {
+                if self.active[exc] == 0 {
+                    continue;
+                }
+                let group = self.group_priority(exc as i32);
+                if group < priority {
+                    priority = group;
+                }
+            }
+        }
+        let ipsr = (xpsr & 0x1FF) as i32;
+        if ipsr != 0 && (ipsr >= 272 || self.active[ipsr as usize] == 0) {
+            let group = self.group_priority(ipsr);
+            if group < priority {
+                priority = group;
+            }
+        }
+        if faultmask & 1 != 0 {
+            if -1 < priority { priority = -1; }
+        } else if primask & 1 != 0 && 0 < priority {
+            priority = 0;
+        }
+        let boosted = self.basepri_group(basepri as u32);
+        if boosted >= 0 && boosted < priority {
+            priority = boosted;
+        }
+        let mut best_exc = -1i32;
+        let mut best_group = 0i32;
+        let mut best_sub = 0i32;
+        if self.nmi && self.active[2] == 0 && -2 < priority {
+            best_exc = 2;
+            best_group = -2;
+        }
+        self.consider_exc(14, self.pendsv, priority, &mut best_exc, &mut best_group, &mut best_sub);
+        self.consider_exc(15, self.systick_nvic, priority, &mut best_exc, &mut best_group, &mut best_sub);
+        for irq in 0..256 {
+            if self.ext_pending[irq] == 0 || self.ext_enabled[irq] == 0 {
+                continue;
+            }
+            let number = 16 + irq as i32;
+            if self.active[number as usize] != 0 {
+                continue;
+            }
+            let group = self.group_priority(number);
+            if group >= priority {
+                continue;
+            }
+            let sub = self.subpriority(number);
+            if best_exc < 0 || group < best_group || (group == best_group && (sub < best_sub || (sub == best_sub && number < best_exc))) {
+                best_exc = number;
+                best_group = group;
+                best_sub = sub;
+            }
+        }
+        best_exc >= 0
+    }
+
+    fn consider_exc(&self, exc: i32, pending: bool, priority: i32, best_exc: &mut i32, best_group: &mut i32, best_sub: &mut i32) {
+        if !pending || self.active[exc as usize] != 0 {
+            return;
+        }
+        let group = self.group_priority(exc);
+        let sub = self.subpriority(exc);
+        if group < priority && (*best_exc < 0 || group < *best_group || (group == *best_group && (sub < *best_sub || (sub == *best_sub && exc < *best_exc)))) {
+            *best_exc = exc;
+            *best_group = group;
+            *best_sub = sub;
+        }
+    }
+
+    fn any_actionable(&self) -> bool {
+        if self.nmi && self.active[2] == 0 {
+            return true;
+        }
+        if self.pendsv && self.active[14] == 0 {
+            return true;
+        }
+        if self.systick_nvic && self.active[15] == 0 {
+            return true;
+        }
+        if self.ext_pending_count == 0 {
+            return false;
+        }
+        for irq in 0..256 {
+            if self.ext_pending[irq] != 0 && self.ext_enabled[irq] != 0 && self.active[16 + irq] == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn group_priority(&self, exc: i32) -> i32 {
+        if exc == 2 { return -2; }
+        if exc == 3 { return -1; }
+        let raw = if exc >= 16 { self.ext_prio[(exc - 16) as usize] as i32 } else { self.shpr[(exc & 15) as usize] as i32 };
+        let shift = self.prigroup as i32 + 1;
+        if shift >= 8 { 0 } else { raw >> shift }
+    }
+
+    fn subpriority(&self, exc: i32) -> i32 {
+        if exc == 2 || exc == 3 { return 0; }
+        let raw = if exc >= 16 { self.ext_prio[(exc - 16) as usize] as i32 } else { self.shpr[(exc & 15) as usize] as i32 };
+        let shift = self.prigroup as i32 + 1;
+        if shift >= 8 { raw } else { raw & ((1 << shift) - 1) }
+    }
+
+    fn basepri_group(&self, basepri: u32) -> i32 {
+        if basepri == 0 { return -1; }
+        let shift = self.prigroup as i32 + 1;
+        if shift >= 8 { return -1; }
+        let group = ((basepri & 0xFF) as i32) >> shift;
+        if group == 0 { -1 } else { group }
+    }
+
+    fn take_cycles(&mut self, steps: u32) -> u32 {
+        if steps == 0 { return 0; }
+        if !self.virtual_us { return self.cpi.wrapping_mul(steps); }
+        let denom = if self.denom == 0 { 1_000_000u64 } else { self.denom as u64 };
+        self.cycle_acc = self.cycle_acc.wrapping_add(steps as u64 * self.cpu_hz() as u64);
+        let cycles = (self.cycle_acc / denom) as u32;
+        self.cycle_acc %= denom;
+        cycles
+    }
+
+    fn peek_cycles(&self, steps: u32) -> u32 {
+        if steps == 0 { return 0; }
+        if !self.virtual_us { return self.cpi.wrapping_mul(steps); }
+        let denom = if self.denom == 0 { 1_000_000u64 } else { self.denom as u64 };
+        let acc = self.cycle_acc.wrapping_add(steps as u64 * self.cpu_hz() as u64);
+        (acc / denom) as u32
+    }
+
+    fn cpu_hz(&self) -> u32 {
+        if let Some(index) = self.rcc_index {
+            if let Dev::Rcc(rcc) = &self.devs[index] {
+                return rcc.sysclk.max(1);
+            }
+        }
+        self.cfg_cpu_hz.max(1)
+    }
+
+    fn tim_hz(&self, apb2: bool, rcc_index: i32) -> (u32, u32) {
+        let index = if rcc_index >= 0 { Some(rcc_index as usize) } else { self.rcc_index };
+        if let Some(index) = index {
+            if let Some(Dev::Rcc(rcc)) = self.devs.get(index) {
+                let tim = if apb2 { rcc.tim2 } else { rcc.tim1 };
+                return (rcc.sysclk.max(1), tim.max(1));
+            }
+        }
+        (1, 1)
+    }
+
+    fn clock_chunk(&mut self, steps: u32, cycles: u32) {
+        if steps == 0 || (self.hold && self.in_handler) {
+            return;
+        }
+        let tims = self.tim_index.clone();
+        for index in tims {
+            self.tim_chunk(index, steps, cycles);
+        }
+        let adcs = self.adc_index.clone();
+        for index in adcs {
+            self.adc_chunk(index, steps);
+        }
+        if let Some(index) = self.dwt_index {
+            self.dwt_chunk(index, steps, cycles);
+        }
+        if let Some(index) = self.systick_index {
+            self.systick_chunk(index, cycles);
+        }
+        let uarts = self.uart_index.clone();
+        for index in uarts {
+            self.uart_chunk(index, steps);
+        }
+    }
+
+    fn tim_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
+        let (cpu_hz, tim_hz, bits32, irq, acc, cen, psc, arr, cnt, sr, dier) = {
+            let Dev::Tim(tim) = &self.devs[index] else { return };
+            let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
+            (
+                cpu_hz,
+                tim_hz,
+                tim.bits32,
+                tim.irq,
+                tim.acc,
+                tim.cells.get(0) & 1,
+                tim.cells.get(0x28),
+                tim.cells.get(0x2C),
+                tim.cells.get(0x24),
+                tim.cells.get(0x10),
+                tim.cells.get(0x0C),
+            )
+        };
+        if steps == 0 || cen == 0 { return; }
+        let div = (psc & 0xFFFF) + 1;
+        let mut quantum = cpu_hz as u64 * div as u64;
+        if quantum == 0 { quantum = 1; }
+        let acc = acc + cycles as u64 * tim_hz as u64;
+        let ticks = acc / quantum;
+        let acc = acc % quantum;
+        if let Dev::Tim(tim) = &mut self.devs[index] { tim.acc = acc; }
+        if ticks == 0 { return; }
+        let mask = if bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let arr = arr & mask;
+        let period = arr as u64 + 1;
+        let mut pos = (cnt & mask) as u64;
+        if pos > arr as u64 { pos = 0; }
+        let total = pos + ticks;
+        let wraps = total / period;
+        let cnt = (total % period) as u32;
+        if let Dev::Tim(tim) = &mut self.devs[index] { tim.cells.set(0x24, cnt); }
+        if wraps == 0 { return; }
+        let already = sr & 1;
+        let sr = sr | 1;
+        if let Dev::Tim(tim) = &mut self.devs[index] { tim.cells.set(0x10, sr); }
+        if already == 0 && dier & 1 != 0 && irq >= 0 {
+            self.pend_irq(irq);
+        }
+    }
+
+    fn systick_chunk(&mut self, index: usize, cycles: u32) {
+        let Dev::SysTick(st) = &mut self.devs[index] else { return };
+        if cycles == 0 || st.ctrl & 1 == 0 { return; }
+        let tickint = st.ctrl & 2;
+        let mut remaining = cycles;
+        let mut fired = false;
+        while remaining > 0 {
+            if st.val == 0 {
+                st.val = st.load & 0xFFFFFF;
+                st.countflag = true;
+                if tickint != 0 {
+                    st.irq_pending = true;
+                    fired = true;
+                }
+                remaining -= 1;
+                if st.val == 0 { break; }
+                continue;
+            }
+            if st.val > remaining {
+                st.val -= remaining;
+                break;
+            }
+            remaining -= st.val;
+            st.val = 0;
+        }
+        if fired {
+            self.systick_nvic = true;
+        }
+    }
+
+    fn dwt_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
+        let Dev::Dwt(dwt) = &mut self.devs[index] else { return };
+        if steps == 0 || dwt.ctrl & 1 == 0 { return; }
+        dwt.cyccnt = dwt.cyccnt.wrapping_add(cycles);
+        dwt.cells.set(4, dwt.cyccnt);
+    }
+
+    fn adc_chunk(&mut self, index: usize, steps: u32) {
+        if steps == 0 { return; }
+        let (armed, eoc, irq_line, irq) = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            (adc.armed, adc.sr & 2 == 0, adc.irq_line, adc.irq)
+        };
+        if !armed && !irq_line { return; }
+        if armed && eoc {
+            self.adc_advance(index);
+            return;
+        }
+        if irq_line && irq >= 0 {
+            self.pend_irq(irq);
+        }
+    }
+
+    fn uart_chunk(&mut self, index: usize, steps: u32) {
+        if steps == 0 { return; }
+        let irq = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return };
+            let rx = uart.take_rx();
+            uart.advance_tx(steps);
+            rx
+        };
+        if let Some(irq) = irq {
+            self.pend_irq(irq as i32);
+        }
+        // TX edges raised inside advance_tx need the engine. Re-run raise by
+        // reading the lines that advance already updated and pending below.
+        let tx_irq = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return };
+            uart.pending_tx()
+        };
+        if let Some(irq) = tx_irq {
+            self.pend_irq(irq);
+        }
+    }
+
+    fn snap_clocks(&self) -> ClockSnap {
+        let mut snap = ClockSnap {
+            acc: self.cycle_acc,
+            tims: Vec::new(),
+            systick: Vec::new(),
+            dwt: Vec::new(),
+            uart: Vec::new(),
+            adc: Vec::new(),
+            pending: self.ext_pending,
+            pending_count: self.ext_pending_count,
+            systick_nvic: self.systick_nvic,
+        };
+        for index in &self.tim_index {
+            if let Dev::Tim(tim) = &self.devs[*index] {
+                snap.tims.push((tim.acc, tim.cells.get(0x24), tim.cells.get(0x10), tim.cells.get(0)));
+            }
+        }
+        for index in &self.uart_index {
+            if let Dev::Usart(uart) = &self.devs[*index] {
+                snap.uart.push((uart.phase, uart.txe, uart.tc, uart.txe_line, uart.tc_line, uart.quiet, uart.armed, uart.edge));
+            }
+        }
+        for index in &self.adc_index {
+            if let Dev::Adc(adc) = &self.devs[*index] {
+                snap.adc.push((adc.sr, adc.dr, adc.seq_index, adc.armed, adc.irq_line, adc.sequence.clone()));
+            }
+        }
+        if let Some(index) = self.systick_index {
+            if let Dev::SysTick(st) = &self.devs[index] {
+                snap.systick.push((st.ctrl, st.val, st.countflag, st.irq_pending));
+            }
+        }
+        if let Some(index) = self.dwt_index {
+            if let Dev::Dwt(dwt) = &self.devs[index] {
+                snap.dwt.push(dwt.cyccnt);
+            }
+        }
+        snap
+    }
+
+    fn restore_clocks(&mut self, snap: ClockSnap) {
+        self.cycle_acc = snap.acc;
+        self.ext_pending = snap.pending;
+        self.ext_pending_count = snap.pending_count;
+        self.systick_nvic = snap.systick_nvic;
+        for (index, (acc, cnt, sr, _cr)) in self.tim_index.iter().copied().zip(snap.tims) {
+            if let Dev::Tim(tim) = &mut self.devs[index] {
+                tim.acc = acc;
+                tim.cells.set(0x24, cnt);
+                tim.cells.set(0x10, sr);
+            }
+        }
+        for (index, (phase, txe, tc, txe_line, tc_line, quiet, armed, edge)) in self.uart_index.iter().copied().zip(snap.uart) {
+            if let Dev::Usart(uart) = &mut self.devs[index] {
+                uart.phase = phase;
+                uart.txe = txe;
+                uart.tc = tc;
+                uart.txe_line = txe_line;
+                uart.tc_line = tc_line;
+                uart.quiet = quiet;
+                uart.armed = armed;
+                uart.edge = edge;
+            }
+        }
+        for (index, (sr, dr, seq_index, armed, irq_line, sequence)) in self.adc_index.iter().copied().zip(snap.adc) {
+            if let Dev::Adc(adc) = &mut self.devs[index] {
+                adc.sr = sr;
+                adc.cells.set(0, sr);
+                adc.dr = dr;
+                adc.seq_index = seq_index;
+                adc.armed = armed;
+                adc.irq_line = irq_line;
+                adc.sequence = sequence;
+            }
+        }
+        if let (Some(index), Some((ctrl, val, countflag, irq_pending))) = (self.systick_index, snap.systick.first()) {
+            if let Dev::SysTick(st) = &mut self.devs[index] {
+                st.ctrl = *ctrl;
+                st.val = *val;
+                st.countflag = *countflag;
+                st.irq_pending = *irq_pending;
+            }
+        }
+        if let (Some(index), Some(cyccnt)) = (self.dwt_index, snap.dwt.first()) {
+            if let Dev::Dwt(dwt) = &mut self.devs[index] {
+                dwt.cyccnt = *cyccnt;
+                dwt.cells.set(4, *cyccnt);
+            }
+        }
+    }
+
+    fn pend_irq(&mut self, irq: i32) {
+        if !(0..256).contains(&irq) { return; }
+        self.set_ext_pending(irq as usize, true);
+    }
+
+    fn set_ext_pending(&mut self, irq: usize, value: bool) {
+        if irq >= 256 { return; }
+        let current = self.ext_pending[irq] != 0;
+        if current == value { return; }
+        self.ext_pending[irq] = value as u8;
+        if value {
+            self.ext_pending_count += 1;
+        } else if self.ext_pending_count > 0 {
+            self.ext_pending_count -= 1;
+        }
+    }
+
+    fn dev_read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if !(1..=4).contains(&size) { return None; }
+        if let Some(index) = self.find_dev(addr) {
+            let offset = addr - self.devs[index].base_size().0;
+            return self.read_index(index, offset, size);
+        }
+        if (0xE000_E000..0xE000_F000).contains(&addr) {
+            return self.scs_read(addr, size);
+        }
+        None
+    }
+
+    fn dev_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
+        if !(1..=4).contains(&size) { return Effect::Fallback; }
+        if let Some(index) = self.find_dev(addr) {
+            let offset = addr - self.devs[index].base_size().0;
+            return self.write_index(index, offset, size, value & mask(size));
+        }
+        if (0xE000_E000..0xE000_F000).contains(&addr) {
+            return if self.scs_write(addr, size, value & mask(size)) { Effect::Done } else { Effect::Fallback };
+        }
+        Effect::Fallback
+    }
+
+    fn find_dev(&self, addr: u32) -> Option<usize> {
+        self.devs.iter().position(|dev| {
+            let (base, size) = dev.base_size();
+            addr >= base && addr < base.wrapping_add(size)
+        })
+    }
+
+    fn read_index(&mut self, index: usize, offset: u32, size: u32) -> Option<u32> {
+        let notify = self.uart_notify;
+        let usart_before = match &self.devs[index] {
+            Dev::Usart(uart) => Some((uart.data_off, uart.rx.len())),
+            _ => None,
+        };
+        let value = match &mut self.devs[index] {
+            Dev::Usart(uart) => uart.read(offset, size),
+            Dev::Gpio(gpio) => gpio.read(offset, size),
+            Dev::Rcc(rcc) => rcc.read(offset, size),
+            Dev::Adc(adc) => {
+                let value = adc.read(offset, size)?;
+                let irq = if adc.irq_line { adc.irq } else { -1 };
+                if irq >= 0 { self.pend_irq(irq); }
+                Some(value)
+            }
+            Dev::Dma(dma) => dma.read(offset, size),
+            Dev::Tim(tim) => tim.read(offset, size),
+            Dev::SysTick(st) => st.read(offset, size),
+            Dev::Dwt(dwt) => dwt.read(offset, size),
+        };
+        if let Some((data_off, before)) = usart_before {
+            let shrunk = match &self.devs[index] {
+                Dev::Usart(uart) => notify && offset == data_off && uart.rx.len() != before,
+                _ => false,
+            };
+            if shrunk {
+                self.pending_uart_note = Some(index as u32);
+            }
+        }
+        value
+    }
+
+    fn write_index(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let kind = match &self.devs[index] {
+            Dev::Usart(_) => 0,
+            Dev::Gpio(_) => 1,
+            Dev::Rcc(_) => 2,
+            Dev::Adc(_) => 3,
+            Dev::Dma(_) => 4,
+            Dev::Tim(_) => 5,
+            Dev::SysTick(_) => 6,
+            Dev::Dwt(_) => 7,
+        };
+        match kind {
+            0 => self.write_usart(index, offset, size, value),
+            1 => self.write_simple(index, offset, size, value),
+            2 => {
+                let was = self.cpu_hz();
+                let effect = self.write_simple(index, offset, size, value);
+                if let Dev::Rcc(rcc) = &mut self.devs[index] { rcc.recompute(); }
+                let _ = was;
+                effect
+            }
+            3 => {
+                let effect = self.write_simple(index, offset, size, value);
+                if let Dev::Adc(adc) = &self.devs[index] {
+                    if adc.irq_line && adc.irq >= 0 { self.pend_irq(adc.irq); }
+                }
+                effect
+            }
+            4 => self.write_dma(index, offset, size, value),
+            5 => self.write_tim(index, offset, size, value),
+            6 => self.write_systick(index, offset, size, value),
+            _ => self.write_simple(index, offset, size, value),
+        }
+    }
+
+    fn write_simple(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let ok = match &mut self.devs[index] {
+            Dev::Gpio(gpio) => gpio.write(offset, size, value),
+            Dev::Rcc(rcc) => rcc.write(offset, size, value),
+            Dev::Adc(adc) => adc.write(offset, size, value),
+            Dev::Dwt(dwt) => dwt.write(offset, size, value),
+            _ => false,
+        };
+        if ok { Effect::Done } else { Effect::Fallback }
+    }
+
+    fn write_usart(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let outcome = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return Effect::Fallback };
+            uart.write(offset, size, value)
+        };
+        match outcome {
+            UsartWrite::Fallback => Effect::Fallback,
+            UsartWrite::Done => Effect::Done,
+            UsartWrite::Data => {
+                let irq = {
+                    let Dev::Usart(uart) = &mut self.devs[index] else { return Effect::Done };
+                    uart.pending_tx()
+                };
+                if let Some(irq) = irq { self.pend_irq(irq); }
+                if self.uart_notify { Effect::Uart(index as u32) } else { Effect::Done }
+            }
+            UsartWrite::Control => {
+                let irq = {
+                    let Dev::Usart(uart) = &mut self.devs[index] else { return Effect::Done };
+                    uart.pending_tx()
+                };
+                if let Some(irq) = irq { self.pend_irq(irq); }
+                Effect::Done
+            }
+        }
+    }
+
+    fn write_tim(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let was = {
+            let Dev::Tim(tim) = &self.devs[index] else { return Effect::Fallback };
+            tim.cells.get(0) & 1 != 0
+        };
+        let ok = {
+            let Dev::Tim(tim) = &mut self.devs[index] else { return Effect::Fallback };
+            tim.write(offset, size, value)
+        };
+        if !ok { return Effect::Fallback; }
+        let now = {
+            let Dev::Tim(tim) = &self.devs[index] else { return Effect::Done };
+            tim.cells.get(0) & 1 != 0
+        };
+        if self.in_fast_block && !was && now {
+            self.catch_up_tim(index);
+        }
+        Effect::Done
+    }
+
+    fn write_systick(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let was = {
+            let Dev::SysTick(st) = &self.devs[index] else { return Effect::Fallback };
+            st.ctrl & 1 != 0
+        };
+        let ok = {
+            let Dev::SysTick(st) = &mut self.devs[index] else { return Effect::Fallback };
+            st.write(offset, size, value)
+        };
+        if !ok { return Effect::Fallback; }
+        let now = {
+            let Dev::SysTick(st) = &self.devs[index] else { return Effect::Done };
+            st.ctrl & 1 != 0
+        };
+        if self.in_fast_block && !was && now && !(self.hold && self.in_handler) {
+            self.catch_up_systick(index);
+        }
+        Effect::Done
+    }
+
+    fn write_dma(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let started = {
+            let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Fallback };
+            dma.write_prep(offset, size, value)
+        };
+        match started {
+            DmaPrep::Fallback => Effect::Fallback,
+            DmaPrep::Stored => Effect::Done,
+            DmaPrep::Start { channel, ccr } => Effect::Dma { index, channel, ccr },
+        }
+    }
+
+    fn catch_up_tim(&mut self, index: usize) {
+        let Some(pc) = self.reg_read(self.reg_pc) else { return };
+        let pc = (pc as u32) & !1;
+        let Some(at) = (0..self.block_n as usize).find(|i| self.block_pc[*i] == pc) else { return };
+        let remaining = self.block_n as usize - at - 1;
+        if remaining == 0 { return; }
+        let cycles = self.peek_cycles(remaining as u32);
+        self.tim_chunk(index, remaining as u32, cycles);
+    }
+
+    fn catch_up_systick(&mut self, index: usize) {
+        let Some(pc) = self.reg_read(self.reg_pc) else { return };
+        let pc = (pc as u32) & !1;
+        let Some(at) = (0..self.block_n as usize).find(|i| self.block_pc[*i] == pc) else { return };
+        let remaining = self.block_n as usize - at - 1;
+        if remaining == 0 { return; }
+        let cycles = self.peek_cycles(remaining as u32);
+        self.systick_chunk(index, cycles);
+    }
+
+    fn run_dma(&mut self, index: usize, channel: u32, ccr: u32) -> Effect {
+        let busy_hit = {
+            let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+            if dma.busy {
+                dma.raise_flag(channel, 3);
+                let pend = dma.want_pend(channel, ccr, false, false, true);
+                let irq = (dma.irq_base + channel - 1) as i32;
+                dma.finish_en(channel, ccr & !1);
+                Some((pend, irq))
+            } else {
+                dma.busy = true;
+                None
+            }
+        };
+        if let Some((pend, irq)) = busy_hit {
+            if pend { self.pend_irq(irq); }
+            return Effect::Done;
+        }
+        let mut error = false;
+        let mut moved = 0u32;
+        let mut saw_ht = false;
+        let (count, periph, mem, pwidth, mwidth, to_periph, pinc, minc, half) = {
+            let Dev::Dma(dma) = &self.devs[index] else { return Effect::Done };
+            let base = dma.channel_base(channel);
+            let count = dma.cells.get(base + 4) & 0xFFFF;
+            let periph_w = width_code((ccr >> 8) & 3);
+            let mem_w = width_code((ccr >> 10) & 3);
+            (
+                count,
+                dma.cells.get(base + 8),
+                dma.cells.get(base + 12),
+                periph_w,
+                mem_w,
+                ccr & (1 << 4) != 0,
+                ccr & (1 << 6) != 0,
+                ccr & (1 << 7) != 0,
+                count / 2,
+            )
+        };
+        let (Some(pwidth), Some(mwidth)) = (pwidth, mwidth) else {
+            self.dma_fail(index, channel, ccr, moved, saw_ht);
+            return Effect::Done;
+        };
+        if count == 0 {
+            let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+            dma.busy = false;
+            dma.finish_en(channel, ccr & !1);
+            return Effect::Done;
+        }
+        let mut periph = periph;
+        let mut mem = mem;
+        for _ in 0..count {
+            let (src, sw, dst, dw) = if to_periph { (mem, mwidth, periph, pwidth) } else { (periph, pwidth, mem, mwidth) };
+            if src & (sw - 1) != 0 || dst & (dw - 1) != 0 {
+                error = true;
+                break;
+            }
+            let Some(value) = self.port_read(src, sw) else { error = true; break };
+            if self.port_write_value(dst, dw, value).is_err() {
+                error = true;
+                break;
+            }
+            if pinc { periph = periph.wrapping_add(pwidth); }
+            if minc { mem = mem.wrapping_add(mwidth); }
+            moved += 1;
+            if half != 0 && moved == half {
+                saw_ht = true;
+                if let Dev::Dma(dma) = &mut self.devs[index] { dma.raise_flag(channel, 2); }
+            }
+        }
+        let (pend, irq) = {
+            let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+            dma.busy = false;
+            let irq = (dma.irq_base + channel - 1) as i32;
+            if error {
+                let base = dma.channel_base(channel);
+                dma.cells.set(base + 4, (count - moved) & 0xFFFF);
+                dma.raise_flag(channel, 3);
+                let pend = dma.want_pend(channel, ccr, saw_ht, false, true);
+                dma.finish_en(channel, ccr & !1);
+                (pend, irq)
+            } else {
+                let circular = ccr & (1 << 5) != 0 && ccr & (1 << 14) == 0;
+                let base = dma.channel_base(channel);
+                dma.cells.set(base + 4, if circular { count } else { 0 });
+                dma.raise_flag(channel, 1);
+                let pend = dma.want_pend(channel, ccr, saw_ht, true, false);
+                let stored = if circular { ccr } else { ccr & !1 };
+                dma.finish_en(channel, stored);
+                (pend, irq)
+            }
+        };
+        if pend { self.pend_irq(irq); }
+        Effect::Done
+    }
+
+    fn dma_fail(&mut self, index: usize, channel: u32, ccr: u32, moved: u32, saw_ht: bool) {
+        let (pend, irq) = {
+            let Dev::Dma(dma) = &mut self.devs[index] else { return };
+            dma.busy = false;
+            let irq = (dma.irq_base + channel - 1) as i32;
+            let base = dma.channel_base(channel);
+            let count = dma.cells.get(base + 4) & 0xFFFF;
+            dma.cells.set(base + 4, count.saturating_sub(moved) & 0xFFFF);
+            dma.raise_flag(channel, 3);
+            let pend = dma.want_pend(channel, ccr, saw_ht, false, true);
+            dma.finish_en(channel, ccr & !1);
+            (pend, irq)
+        };
+        if pend { self.pend_irq(irq); }
+    }
+
+    fn port_read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if let Some(value) = self.dev_read(addr, size) {
+            self.mem_store_value(addr, size, value);
+            return Some(value);
+        }
+        if self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr) {
+            return None;
+        }
+        let mut buf = [0u8; 4];
+        if !self.mem_read(addr as u64, buf.as_mut_ptr() as *mut c_void, size as usize) {
+            return None;
+        }
+        Some(u32::from_le_bytes(buf) & mask(size))
+    }
+
+    fn port_write_value(&mut self, addr: u32, size: u32, value: u32) -> Result<(), ()> {
+        let value = value & mask(size);
+        if self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr) {
+            let effect = self.dev_write(addr, size, value);
+            if matches!(effect, Effect::Fallback) {
+                return Err(());
+            }
+            self.trace_rw(true, addr, size, value);
+            let _ = effect;
+            return Ok(());
+        }
+        let bytes = value.to_le_bytes();
+        if self.mem_write(addr as u64, bytes.as_ptr() as *const c_void, size as usize) {
+            self.mark_dirty(addr, size);
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn trace_rw(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        let kind = if write { "write" } else { "read" };
+        self.push_trace(kind.as_bytes(), addr, size, value & mask(size));
+    }
+
+    fn mem_store_value(&mut self, addr: u32, size: u32, value: u32) {
+        let bytes = (value & mask(size)).to_le_bytes();
+        let _ = self.mem_write(addr as u64, bytes.as_ptr() as *const c_void, size as usize);
+    }
+
+    fn scs_read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if addr < 0xE000_E020 && addr + size > 0xE000_E010 {
+            return None;
+        }
+        let owner = scs_owner(addr, self.fpu)?;
+        if is_fpu_owner(owner) {
+            return None;
+        }
+        if is_word_owner(owner) {
+            let word = self.scs_word(owner);
+            return Some(extract(word, addr, size, addr & !3));
+        }
+        let mut value = 0u32;
+        for byte in 0..size {
+            let Some(owner) = scs_owner(addr + byte, self.fpu) else { return None };
+            value |= (self.scs_byte(addr + byte, owner) as u32) << (8 * byte);
+        }
+        Some(value)
+    }
+
+    fn scs_write(&mut self, addr: u32, size: u32, value: u32) -> bool {
+        if addr < 0xE000_E020 && addr + size > 0xE000_E010 {
+            return false;
+        }
+        let Some(owner) = scs_owner(addr, self.fpu) else { return false };
+        if is_fpu_owner(owner) {
+            return false;
+        }
+        if is_word_owner(owner) {
+            // A sub-word access must stay inside the word.
+            if addr + size > (addr & !3) + 4 { return false; }
+            self.scs_write_word(owner, addr, size, value);
+            return true;
+        }
+        for byte in 0..size {
+            let Some(owner) = scs_owner(addr + byte, self.fpu) else { return false };
+            self.scs_write_byte(addr + byte, owner, ((value >> (8 * byte)) & 0xFF) as u8);
+        }
+        true
+    }
+
+    fn scs_word(&self, owner: &str) -> u32 {
+        match owner {
+            "ictr" => (256 / 32) - 1,
+            "cpuid" => self.cpuid,
+            "icsr" => self.icsr(),
+            "vtor" => self.vtor,
+            "aircr" => 0xFA05_0000 | ((self.prigroup & 7) << 8),
+            "scr" => self.scr & ((1 << 4) | (1 << 2) | (1 << 1)),
+            "ccr" => self.ccr & ((1 << 9) | (1 << 8) | (1 << 4) | (1 << 3) | (1 << 1) | 1),
+            "shpr1" => self.shpr_word(&[4, 5, 6, 0]),
+            "shpr2" => self.shpr_word(&[0, 0, 0, 11]),
+            "shpr3" => self.shpr_word(&[12, 0, 14, 15]),
+            "shcsr" => self.shcsr_read(),
+            "stir" => 0,
+            _ => 0,
+        }
+    }
+
+    fn shpr_word(&self, exc: &[i32; 4]) -> u32 {
+        let mut word = 0u32;
+        for (index, exc) in exc.iter().enumerate() {
+            if *exc != 0 {
+                word |= (self.shpr[*exc as usize] as u32) << (8 * index);
+            }
+        }
+        word
+    }
+
+    fn icsr(&self) -> u32 {
+        let ipsr = self.reg_read(self.reg_xpsr).unwrap_or(0) & 0x1FF;
+        let mut value = ipsr as u32;
+        if self.nmi { value |= 1 << 31; }
+        if self.pendsv { value |= 1 << 28; }
+        if self.systick_nvic { value |= 1 << 26; }
+        if self.ext_pending_count != 0 { value |= 1 << 22; }
+        value |= (self.vectpending() as u32 & 0x1FF) << 12;
+        let active_n = self.active.iter().filter(|b| **b != 0).count();
+        if ipsr != 0 && active_n <= 1 { value |= 1 << 11; }
+        value
+    }
+
+    fn vectpending(&self) -> i32 {
+        let mut best: Option<(i32, i32, i32)> = None;
+        let mut consider = |exc: i32, pending: bool| {
+            if !pending { return; }
+            if exc >= 16 && self.ext_enabled[(exc - 16) as usize] == 0 { return; }
+            let key = (self.group_priority(exc), self.subpriority(exc), exc);
+            if best.map(|cur| key < cur).unwrap_or(true) { best = Some(key); }
+        };
+        consider(2, self.nmi);
+        consider(14, self.pendsv);
+        consider(15, self.systick_nvic);
+        for irq in 0..256 {
+            if self.ext_pending[irq] != 0 && self.ext_enabled[irq] != 0 {
+                consider(16 + irq as i32, true);
+            }
+        }
+        best.map(|(_, _, exc)| exc).unwrap_or(0)
+    }
+
+    fn shcsr_read(&self) -> u32 {
+        let mut value = self.shcsr & ((1 << 18) | (1 << 17) | (1 << 16));
+        let bits = [(15, 11), (14, 10), (12, 8), (11, 7), (6, 3), (5, 1), (4, 0)];
+        for (exc, bit) in bits {
+            if self.active[exc] != 0 { value |= 1 << bit; }
+        }
+        value
+    }
+
+    fn scs_write_word(&mut self, owner: &str, addr: u32, size: u32, value: u32) {
+        let base = match owner {
+            "stir" => 0xE000_EF00,
+            "icsr" => 0xE000_ED04,
+            "vtor" => 0xE000_ED08,
+            "aircr" => 0xE000_ED0C,
+            "scr" => 0xE000_ED10,
+            "ccr" => 0xE000_ED14,
+            "shcsr" => 0xE000_ED24,
+            "shpr1" => 0xE000_ED18,
+            "shpr2" => 0xE000_ED1C,
+            "shpr3" => 0xE000_ED20,
+            _ => return,
+        };
+        if owner == "aircr" {
+            if addr == base && size == 4 && ((value >> 16) & 0xFFFF) == 0x05FA {
+                self.prigroup = (value >> 8) & 7;
+                if value & (1 << 2) != 0 { self.reset_request = 1; }
+                else if value & 1 != 0 { self.reset_request = 2; }
+            }
+            return;
+        }
+        let shift = 8 * (addr - base);
+        let field = mask(size) << shift;
+        let bits = (value & mask(size)) << shift;
+        match owner {
+            "stir" => {
+                let irq = (bits & 0x1FF) as i32;
+                if field & 0x1FF != 0 { self.pend_irq(irq); }
+            }
+            "icsr" => {
+                if field & (1 << 31) != 0 && bits & (1 << 31) != 0 { self.nmi = true; }
+                if field & (1 << 28) != 0 && bits & (1 << 28) != 0 { self.pendsv = true; }
+                else if field & (1 << 27) != 0 && bits & (1 << 27) != 0 { self.pendsv = false; }
+                if field & (1 << 26) != 0 && bits & (1 << 26) != 0 { self.systick_nvic = true; }
+                else if field & (1 << 25) != 0 && bits & (1 << 25) != 0 { self.systick_nvic = false; }
+            }
+            "vtor" => {
+                let writable = field & 0xFFFFFF80;
+                self.vtor = (self.vtor & !writable) | (bits & writable);
+            }
+            "scr" => {
+                let writable = field & ((1 << 4) | (1 << 2) | (1 << 1));
+                self.scr = (self.scr & !writable) | (bits & writable);
+            }
+            "ccr" => {
+                let writable = field & ((1 << 9) | (1 << 8) | (1 << 4) | (1 << 3) | (1 << 1) | 1);
+                self.ccr = (self.ccr & !writable) | (bits & writable);
+            }
+            "shcsr" => {
+                let writable = field & ((1 << 18) | (1 << 17) | (1 << 16));
+                self.shcsr = (self.shcsr & !writable) | (bits & writable);
+            }
+            "shpr1" => self.write_shpr(&[4, 5, 6, 0], bits, field),
+            "shpr2" => self.write_shpr(&[0, 0, 0, 11], bits, field),
+            "shpr3" => self.write_shpr(&[12, 0, 14, 15], bits, field),
+            _ => {}
+        }
+    }
+
+    fn write_shpr(&mut self, exc: &[i32; 4], bits: u32, field: u32) {
+        for (index, exc) in exc.iter().enumerate() {
+            if *exc == 0 || field & (0xFF << (8 * index)) == 0 { continue; }
+            self.shpr[*exc as usize] = ((bits >> (8 * index)) & 0xFF) as u8;
+        }
+    }
+
+    fn scs_byte(&self, addr: u32, owner: &str) -> u8 {
+        match owner {
+            "ipr" => self.ext_prio[(addr - 0xE000_E400) as usize],
+            "iser" => self.flag_byte(addr - 0xE000_E100, true, false),
+            "icer" => self.flag_byte(addr - 0xE000_E180, true, false),
+            "ispr" => self.flag_byte(addr - 0xE000_E200, false, false),
+            "icpr" => self.flag_byte(addr - 0xE000_E280, false, false),
+            "iabr" => self.flag_byte(addr - 0xE000_E300, false, true),
+            _ => 0,
+        }
+    }
+
+    fn flag_byte(&self, delta: u32, enable: bool, active: bool) -> u8 {
+        let irq = delta * 8;
+        let mut value = 0u8;
+        for bit in 0..8 {
+            let number = irq + bit;
+            if number >= 256 { break; }
+            let on = if active {
+                self.active[16 + number as usize] != 0
+            } else if enable {
+                self.ext_enabled[number as usize] != 0
+            } else {
+                self.ext_pending[number as usize] != 0
+            };
+            if on { value |= 1 << bit; }
+        }
+        value
+    }
+
+    fn scs_write_byte(&mut self, addr: u32, owner: &str, byte: u8) {
+        match owner {
+            "ipr" => {
+                let index = (addr - 0xE000_E400) as usize;
+                if index < 256 { self.ext_prio[index] = byte; }
+            }
+            "iabr" => {}
+            "iser" | "icer" | "ispr" | "icpr" => {
+                let origin = match owner {
+                    "iser" => 0xE000_E100,
+                    "icer" => 0xE000_E180,
+                    "ispr" => 0xE000_E200,
+                    _ => 0xE000_E280,
+                };
+                let irq = (addr - origin) * 8;
+                for bit in 0..8 {
+                    if byte & (1 << bit) == 0 { continue; }
+                    let number = irq + bit;
+                    if number >= 256 { break; }
+                    match owner {
+                        "iser" => self.ext_enabled[number as usize] = 1,
+                        "icer" => self.ext_enabled[number as usize] = 0,
+                        "ispr" => self.set_ext_pending(number as usize, true),
+                        _ => self.set_ext_pending(number as usize, false),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn align_stacks(&mut self) {
+        for reg in [self.reg_msp, self.reg_psp, self.reg_sp] {
+            if let Some(value) = self.reg_read(reg) {
+                if value & 3 != 0 {
+                    self.reg_write(reg, value & !3);
+                }
+            }
+        }
+    }
+
+    fn reg_read(&self, reg: u32) -> Option<u64> {
+        if self.reg_read == 0 || reg == 0 { return None; }
+        let read: super::RegRead = unsafe { std::mem::transmute(self.reg_read) };
+        let mut value = 0u64;
+        let status = unsafe { read(self.uc as *mut c_void, reg as i32, &mut value) };
+        if status == 0 { Some(value) } else { None }
+    }
+
+    fn reg_write(&self, reg: u32, value: u64) -> bool {
+        if self.reg_write == 0 || reg == 0 { return false; }
+        let write: super::RegWrite = unsafe { std::mem::transmute(self.reg_write) };
+        unsafe { write(self.uc as *mut c_void, reg as i32, &value) == 0 }
+    }
+
+    fn mem_read(&self, addr: u64, buf: *mut c_void, size: usize) -> bool {
+        if self.mem_read == 0 { return false; }
+        let read: super::MemRead = unsafe { std::mem::transmute(self.mem_read) };
+        unsafe { read(self.uc as *mut c_void, addr, buf, size) == 0 }
+    }
+
+    fn mem_write(&self, addr: u64, buf: *const c_void, size: usize) -> bool {
+        if self.mem_write == 0 { return false; }
+        let write: super::MemWrite = unsafe { std::mem::transmute(self.mem_write) };
+        unsafe { write(self.uc as *mut c_void, addr, buf, size) == 0 }
+    }
+
+    fn adc_advance(&mut self, index: usize) {
+        let cont = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            adc.cells.get(0x08) & 1 != 0
+        };
+        if !cont {
+            if let Dev::Adc(adc) = &mut self.devs[index] { adc.armed = false; }
+            return;
+        }
+        let more = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            (adc.seq_index as usize) < adc.sequence.len()
+        };
+        if more {
+            self.adc_push(index);
+            return;
+        }
+        let restart = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            adc.cells.get(0x08) & 2 != 0
+        };
+        if restart {
+            self.adc_start(index);
+        } else if let Dev::Adc(adc) = &mut self.devs[index] {
+            adc.armed = false;
+        }
+    }
+
+    fn adc_start(&mut self, index: usize) {
+        let sequence = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            adc.regular_channels()
+        };
+        if let Dev::Adc(adc) = &mut self.devs[index] {
+            adc.sequence = sequence;
+            adc.seq_index = 0;
+            adc.armed = true;
+            adc.set_sr(adc.sr | (1 << 4));
+        }
+        self.adc_push(index);
+    }
+
+    fn adc_push(&mut self, index: usize) {
+        let (channel, sample_ready) = {
+            let Dev::Adc(adc) = &self.devs[index] else { return };
+            if adc.seq_index as usize >= adc.sequence.len() { return; }
+            let channel = adc.sequence[adc.seq_index as usize];
+            (channel, true)
+        };
+        if !sample_ready { return; }
+        if let Dev::Adc(adc) = &mut self.devs[index] {
+            adc.seq_index += 1;
+            let sample = adc.sample(channel as u32);
+            adc.dr = adc.align_regular(sample);
+            adc.set_sr(adc.sr | 2);
+        }
+        if let Dev::Adc(adc) = &self.devs[index] {
+            if adc.irq_line && adc.irq >= 0 { self.pend_irq(adc.irq); }
+        }
+    }
+}
+
+impl Cells {
+    fn load(&mut self, cells: &[JigCell]) {
+        self.words = [0; 64];
+        self.used = 0;
+        for cell in cells {
+            self.set(cell.off, cell.val);
+        }
+    }
+}
+
+impl CacheEnt {
+    fn empty() -> Self {
+        Self { addr: 0, size: 0, hash: 0, n: 0, flags: 0, off: [0; MAX_INSNS], len: [0; MAX_INSNS] }
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u32 {
+    let mut hash = 2166136261u32;
+    for byte in bytes {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    hash
+}
+
+fn mask(size: u32) -> u32 {
+    if size >= 4 { 0xFFFF_FFFF } else { (1u32 << (8 * size)) - 1 }
+}
+
+fn extract(word: u32, offset: u32, size: u32, word_off: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    (word >> shift) & mask(size)
+}
+
+fn insert(word: u32, offset: u32, size: u32, word_off: u32, value: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    let field = mask(size) << shift;
+    (word & !field) | ((value & mask(size)) << shift)
+}
+
+fn word_of(offset: u32, size: u32, limit: u32) -> Option<u32> {
+    if size != 1 && size != 2 && size != 4 { return None; }
+    if offset.wrapping_add(size) > limit { return None; }
+    let word = offset & !3;
+    if offset + size > word + 4 { return None; }
+    Some(word)
+}
+
+fn width_code(code: u32) -> Option<u32> {
+    if code > 2 { None } else { Some(1 << code) }
+}
+
+fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, halts: &[u32]) -> bool {
+    ent.addr = addr;
+    ent.size = size;
+    ent.hash = hash;
+    ent.flags = 0;
+    ent.n = 0;
+    if buf.len() < 2 {
+        ent.n = 1;
+        ent.off[0] = 0;
+        ent.len[0] = if size < 2 { 2 } else { size as u16 };
+        return true;
+    }
+    let mut offset = 0usize;
+    while offset + 1 < buf.len() {
+        let first = u16::from_le_bytes([buf[offset], buf[offset + 1]]);
+        let mut length = if (first >> 11) >= 0x1D { 4 } else { 2 };
+        let mut second = 0u16;
+        let mut has_second = false;
+        if length == 4 && offset + 4 <= buf.len() {
+            second = u16::from_le_bytes([buf[offset + 2], buf[offset + 3]]);
+            has_second = true;
+        } else if length == 4 {
+            length = 2;
+        }
+        if ent.n as usize >= MAX_INSNS { return false; }
+        let pc = addr + offset as u32;
+        if halts.binary_search(&pc).is_ok() { ent.flags |= FLAG_HALT; }
+        if sensitive(first, has_second, second) { ent.flags |= FLAG_SENS; }
+        if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { ent.flags |= FLAG_IT; }
+        if length == 4 && first & 0xFC00 == 0xEC00 { ent.flags |= FLAG_FP; }
+        let n = ent.n as usize;
+        ent.off[n] = offset as u16;
+        ent.len[n] = length as u16;
+        ent.n += 1;
+        offset += length as usize;
+    }
+    if ent.n == 0 {
+        ent.n = 1;
+        ent.off[0] = 0;
+        ent.len[0] = 2;
+    }
+    true
+}
+
+fn sensitive(first: u16, has_second: bool, second: u16) -> bool {
+    if first == 0xBF20 || first == 0xBF30 || first & 0xFF00 == 0xDF00 { return true; }
+    if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { return true; }
+    if first & 0xFF87 == 0x4700 || first & 0xFF87 == 0x4780 || first & 0xFF00 == 0xBD00 { return true; }
+    if first & 0xFF87 == 0x4687 { return true; }
+    has_second && first & 0xFFD0 == 0xE890 && second & (1 << 15) != 0
+}
+
+fn scs_owner(addr: u32, fpu: bool) -> Option<&'static str> {
+    if (0xE000_E100..0xE000_E120).contains(&addr) { return Some("iser"); }
+    if (0xE000_E180..0xE000_E1A0).contains(&addr) { return Some("icer"); }
+    if (0xE000_E200..0xE000_E220).contains(&addr) { return Some("ispr"); }
+    if (0xE000_E280..0xE000_E2A0).contains(&addr) { return Some("icpr"); }
+    if (0xE000_E300..0xE000_E320).contains(&addr) { return Some("iabr"); }
+    if (0xE000_E400..0xE000_E500).contains(&addr) { return Some("ipr"); }
+    if (0xE000_E004..0xE000_E008).contains(&addr) { return Some("ictr"); }
+    if (0xE000_ED00..0xE000_ED04).contains(&addr) { return Some("cpuid"); }
+    if (0xE000_ED04..0xE000_ED08).contains(&addr) { return Some("icsr"); }
+    if (0xE000_ED08..0xE000_ED0C).contains(&addr) { return Some("vtor"); }
+    if (0xE000_ED0C..0xE000_ED10).contains(&addr) { return Some("aircr"); }
+    if (0xE000_ED10..0xE000_ED14).contains(&addr) { return Some("scr"); }
+    if (0xE000_ED14..0xE000_ED18).contains(&addr) { return Some("ccr"); }
+    if (0xE000_ED18..0xE000_ED1C).contains(&addr) { return Some("shpr1"); }
+    if (0xE000_ED1C..0xE000_ED20).contains(&addr) { return Some("shpr2"); }
+    if (0xE000_ED20..0xE000_ED24).contains(&addr) { return Some("shpr3"); }
+    if (0xE000_ED24..0xE000_ED28).contains(&addr) { return Some("shcsr"); }
+    if (0xE000_EF00..0xE000_EF04).contains(&addr) { return Some("stir"); }
+    if fpu {
+        if (0xE000_ED88..0xE000_ED8C).contains(&addr) { return Some("cpacr"); }
+        if (0xE000_EF34..0xE000_EF38).contains(&addr) { return Some("fpccr"); }
+        if (0xE000_EF38..0xE000_EF3C).contains(&addr) { return Some("fpcar"); }
+        if (0xE000_EF3C..0xE000_EF40).contains(&addr) { return Some("fpdscr"); }
+        if (0xE000_EF40..0xE000_EF44).contains(&addr) { return Some("mvfr0"); }
+        if (0xE000_EF44..0xE000_EF48).contains(&addr) { return Some("mvfr1"); }
+    }
+    None
+}
+
+fn is_fpu_owner(owner: &str) -> bool {
+    matches!(owner, "cpacr" | "fpccr" | "fpcar" | "fpdscr" | "mvfr0" | "mvfr1")
+}
+
+fn is_word_owner(owner: &str) -> bool {
+    matches!(owner, "ictr" | "cpuid" | "icsr" | "vtor" | "aircr" | "scr" | "ccr" | "shpr1" | "shpr2" | "shpr3" | "shcsr" | "stir" | "cpacr" | "fpccr" | "fpcar" | "fpdscr" | "mvfr0" | "mvfr1")
+}
+
+enum UsartWrite { Done, Data, Control, Fallback }
+
+impl Usart {
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        if offset == self.data_off {
+            if self.rx.is_empty() { return Some(0); }
+            let byte = self.rx.remove(0) as u32;
+            if self.rx.is_empty() || self.rx_level { self.armed = false; }
+            return Some(byte & mask(size));
+        }
+        if offset == self.status_off {
+            return Some(self.status_flags() & mask(size));
+        }
+        if let Some(index) = self.control_index(offset, size) {
+            let (base, word) = self.controls[index];
+            return Some(extract(word, offset, size, base));
+        }
+        None
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> UsartWrite {
+        if offset == self.data_off {
+            let byte = (value & 0xFF) as u8;
+            if self.tx.len() < TX_CAP { self.tx.push(byte); } else { self.dropped += 1; }
+            if self.tx_model {
+                self.txe = false;
+                self.tc = false;
+                self.phase = PHASE_STAGED;
+                self.quiet = false;
+                self.note_tx_edges();
+            }
+            return UsartWrite::Data;
+        }
+        if offset == self.status_off {
+            self.write_status(size, value);
+            return UsartWrite::Control;
+        }
+        if let Some(index) = self.control_index(offset, size) {
+            let base = self.controls[index].0;
+            let merged = insert(self.controls[index].1, offset, size, base, value);
+            self.controls[index].1 = merged;
+            if self.cr1_off >= 0 && base == self.cr1_off as u32 {
+                self.note_tx_edges();
+                return UsartWrite::Control;
+            }
+            return UsartWrite::Done;
+        }
+        UsartWrite::Fallback
+    }
+
+    fn status_flags(&self) -> u32 {
+        let mut flags = if self.tx_model {
+            let mut bits = if self.txe { self.tx_empty } else { 0 };
+            if self.tc { bits |= self.tx_complete; }
+            bits
+        } else {
+            self.tx_empty
+        };
+        if !self.rx.is_empty() { flags |= self.rx_ready; }
+        flags
+    }
+
+    fn write_status(&mut self, size: u32, value: u32) {
+        if self.tx_complete == 0 { return; }
+        let covered = mask(size);
+        if self.tx_complete & covered != 0 && value & self.tx_complete == 0 {
+            self.tc = false;
+            self.note_tx_edges();
+        }
+    }
+
+    fn control_index(&self, offset: u32, size: u32) -> Option<usize> {
+        if size != 1 && size != 2 && size != 4 { return None; }
+        self.controls.iter().position(|(base, _)| *base <= offset && offset + size <= base + 4)
+    }
+
+    fn cr1(&self) -> u32 {
+        if self.cr1_off < 0 { return 0; }
+        self.controls.iter().find(|(off, _)| *off == self.cr1_off as u32).map(|(_, val)| *val).unwrap_or(0)
+    }
+
+    fn note_tx_edges(&mut self) {
+        let _ = self.raise();
+    }
+
+    fn raise(&mut self) -> bool {
+        if !self.tx_model { return false; }
+        let txe_req = self.tx_irq >= 0 && self.txeie != 0 && self.txe && self.cr1() & self.txeie != 0;
+        let tc_req = self.tx_irq >= 0 && self.tcie != 0 && self.tc && self.cr1() & self.tcie != 0;
+        let mut pend = false;
+        if txe_req && !self.txe_line { self.txe_line = true; pend = true; }
+        else if !txe_req { self.txe_line = false; }
+        if tc_req && !self.tc_line { self.tc_line = true; pend = true; }
+        else if !tc_req { self.tc_line = false; }
+        self.quiet = self.phase == PHASE_IDLE;
+        if pend && self.tx_irq >= 0 {
+            self.edge = true;
+            return true;
+        }
+        false
+    }
+
+    fn pending_tx(&mut self) -> Option<i32> {
+        if self.edge {
+            self.edge = false;
+            if self.tx_irq >= 0 { return Some(self.tx_irq); }
+        }
+        None
+    }
+
+    fn take_rx(&mut self) -> Option<u32> {
+        if self.rx_irq < 0 { return None; }
+        if self.rx.is_empty() {
+            self.armed = false;
+            return None;
+        }
+        if self.armed { return None; }
+        self.armed = true;
+        Some(self.rx_irq as u32)
+    }
+
+    fn advance_tx(&mut self, steps: u32) {
+        if !self.tx_model || steps == 0 || self.quiet { return; }
+        for _ in 0..steps.min(4) {
+            if self.phase == PHASE_IDLE {
+                let _ = self.raise();
+                return;
+            }
+            if self.phase == PHASE_STAGED {
+                self.phase = PHASE_SHIFTING;
+                self.txe = true;
+            } else if self.phase == PHASE_SHIFTING {
+                self.phase = PHASE_IDLE;
+                self.tc = true;
+            }
+            let _ = self.raise();
+            if self.quiet { return; }
+        }
+    }
+}
+
+// pending_tx is replaced: raise() returns whether a new edge fired, and the
+// caller pends. advance_tx currently drops that. Fix by returning the irq
+// from advance and data writes. The methods above keep the edge inside
+// raise(); callers that need the irq use `raise_irq`.
+
+impl Gpio {
+    fn modeled(&self, word: u32) -> bool {
+        if self.f4 {
+            matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x18 | 0x1C | 0x20 | 0x24)
+        } else {
+            matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x18)
+        }
+    }
+
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if !self.modeled(word) { return None; }
+        let stored = self.cells.get(word);
+        let shown = if self.f4 {
+            if word == 0x10 { self.idr() } else if word == 0x18 { 0 } else { stored }
+        } else if word == 0x08 {
+            self.idr()
+        } else if word == 0x10 || word == 0x14 {
+            0
+        } else {
+            stored
+        };
+        Some(extract(shown, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if !self.modeled(word) { return false; }
+        let old = self.cells.get(word);
+        let new = insert(old, offset, size, word, value);
+        let stored = if self.f4 { self.write_f4(word, old, new) } else { self.write_f1(word, old, new) };
+        self.cells.set(word, stored);
+        true
+    }
+
+    fn write_f1(&mut self, word: u32, old: u32, new: u32) -> u32 {
+        if word == 0x10 {
+            let odr = self.cells.get(0x0C);
+            let odr = (odr | (new & 0xFFFF)) & !((new >> 16) & 0xFFFF);
+            self.cells.set(0x0C, odr & 0xFFFF);
+            return 0;
+        }
+        if word == 0x14 {
+            self.cells.set(0x0C, self.cells.get(0x0C) & !(new & 0xFFFF) & 0xFFFF);
+            return 0;
+        }
+        if word == 0x08 { return old; }
+        if word == 0x0C { return new & 0xFFFF; }
+        new
+    }
+
+    fn write_f4(&mut self, word: u32, old: u32, new: u32) -> u32 {
+        if word == 0x18 {
+            let sets = new & 0xFFFF;
+            let clears = (new >> 16) & 0xFFFF;
+            let mut odr = self.cells.get(0x14);
+            odr = (odr | sets) & !clears;
+            odr = (odr & !clears) | (sets & !clears);
+            self.cells.set(0x14, odr & 0xFFFF);
+            return 0;
+        }
+        if word == 0x10 { return old; }
+        if word == 0x14 { return new & 0xFFFF; }
+        new
+    }
+
+    fn idr(&self) -> u32 {
+        if self.f4 { self.idr_f4() } else { self.idr_f1() }
+    }
+
+    fn idr_f1(&self) -> u32 {
+        let odr = self.cells.get(0x0C) & 0xFFFF;
+        let mut value = 0u32;
+        for pin in 0..16 {
+            let nibble = self.nibble(pin);
+            let bit = if nibble & 3 != 0 {
+                (odr >> pin) & 1
+            } else if self.level_set & (1u16 << pin) != 0 {
+                ((self.level_bits as u32) >> pin) & 1
+            } else if (nibble >> 2) == 2 {
+                (odr >> pin) & 1
+            } else {
+                0
+            };
+            value |= bit << pin;
+        }
+        value
+    }
+
+    fn idr_f4(&self) -> u32 {
+        let moder = self.cells.get(0);
+        let pupdr = self.cells.get(0x0C);
+        let odr = self.cells.get(0x14) & 0xFFFF;
+        let mut value = 0u32;
+        for pin in 0..16u32 {
+            let mode = (moder >> (2 * pin)) & 3;
+            let bit = if mode == 1 || mode == 2 {
+                (odr >> pin) & 1
+            } else if self.level_set & (1u16 << pin) != 0 {
+                ((self.level_bits as u32) >> pin) & 1
+            } else {
+                let pull = (pupdr >> (2 * pin)) & 3;
+                if pull == 1 { 1 } else { 0 }
+            };
+            value |= bit << pin;
+        }
+        value
+    }
+
+    fn nibble(&self, pin: u32) -> u32 {
+        let reg = if pin < 8 { self.cells.get(0) } else { self.cells.get(4) };
+        (reg >> (4 * (pin % 8))) & 0xF
+    }
+}
+
+impl Rcc {
+    fn modeled(&self, word: u32) -> bool {
+        if self.f4 {
+            matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74)
+        } else {
+            matches!(word, 0x00 | 0x04 | 0x20 | 0x24)
+        }
+    }
+
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if !self.modeled(word) { return None; }
+        let stored = self.cells.get(word);
+        let shown = self.transform(word, stored);
+        Some(extract(shown, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if !self.modeled(word) { return false; }
+        let old = self.cells.get(word);
+        let new = insert(old, offset, size, word, value);
+        self.cells.set(word, new);
+        self.recompute();
+        true
+    }
+
+    fn transform(&self, word: u32, stored: u32) -> u32 {
+        if self.f4 {
+            if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27)]); }
+            if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+            if word == 0x70 || word == 0x74 { return follow(stored, &[(0, 1)]); }
+            return stored;
+        }
+        if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
+        if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
+        if word == 0x20 || word == 0x24 { return follow(stored, &[(0, 1)]); }
+        stored
+    }
+
+    fn recompute(&mut self) {
+        if self.f4 {
+            let clocks = clocks_f4(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi);
+            self.sysclk = clocks.0;
+            self.tim1 = clocks.1;
+            self.tim2 = clocks.2;
+        } else {
+            let clocks = clocks_f1(self.cells.get(0), self.cells.get(4), self.hse, self.hsi);
+            self.sysclk = clocks.0;
+            self.tim1 = clocks.1;
+            self.tim2 = clocks.2;
+        }
+    }
+}
+
+fn follow(stored: u32, pairs: &[(u32, u32)]) -> u32 {
+    let mut value = stored;
+    for (src, dst) in pairs {
+        let bit = (stored >> src) & 1;
+        value = (value & !(1 << dst)) | (bit << dst);
+    }
+    value
+}
+
+fn clocks_f1(cr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u32) {
+    let _ = cr;
+    let hse = if hse > 0 { hse } else { hsi };
+    let hsi = if hsi > 0 { hsi } else { 8_000_000 };
+    let mul_code = (cfgr >> 18) & 0xF;
+    let mul = if mul_code == 14 || mul_code == 15 { 16 } else { mul_code + 2 };
+    let src = if cfgr & (1 << 16) != 0 {
+        if cfgr & (1 << 17) != 0 { hse / 2 } else { hse }
+    } else {
+        hsi / 2
+    };
+    let pll = src.saturating_mul(mul);
+    let sw = cfgr & 3;
+    let sysclk = if sw == 1 { hse } else if sw == 2 { pll } else { hsi };
+    let hclk = sysclk >> AHB[((cfgr >> 4) & 0xF) as usize];
+    let ppre1 = APB[((cfgr >> 8) & 7) as usize];
+    let ppre2 = APB[((cfgr >> 11) & 7) as usize];
+    let pclk1 = hclk >> ppre1;
+    let pclk2 = hclk >> ppre2;
+    let tim1 = if ppre1 == 0 { pclk1 } else { pclk1.saturating_mul(2) };
+    let tim2 = if ppre2 == 0 { pclk2 } else { pclk2.saturating_mul(2) };
+    (sysclk.max(1), tim1.max(1), tim2.max(1))
+}
+
+fn clocks_f4(cr: u32, pllcfgr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u32) {
+    let _ = cr;
+    let hse = if hse > 0 { hse } else { hsi };
+    let hsi = if hsi > 0 { hsi } else { 16_000_000 };
+    let pllm = (pllcfgr & 0x3F).max(1);
+    let plln = (pllcfgr >> 6) & 0x1FF;
+    let pllp = ((((pllcfgr >> 16) & 3) + 1) * 2).max(1);
+    let src = if pllcfgr & (1 << 22) != 0 { hse } else { hsi };
+    let vco = src / pllm * plln;
+    let pll = vco / pllp;
+    let sw = cfgr & 3;
+    let sysclk = if sw == 1 { hse } else if sw == 2 { if pll == 0 { hsi } else { pll } } else { hsi };
+    let hclk = sysclk >> AHB[((cfgr >> 4) & 0xF) as usize];
+    let ppre1 = APB[((cfgr >> 10) & 7) as usize];
+    let ppre2 = APB[((cfgr >> 13) & 7) as usize];
+    let pclk1 = hclk >> ppre1;
+    let pclk2 = hclk >> ppre2;
+    let tim1 = if ppre1 == 0 { pclk1 } else { pclk1.saturating_mul(2) };
+    let tim2 = if ppre2 == 0 { pclk2 } else { pclk2.saturating_mul(2) };
+    (sysclk.max(1), tim1.max(1), tim2.max(1))
+}
+
+const ADC_CR1_MASK: u32 = 0x00CFFFFF;
+const ADC_CR2_STICKY: u32 = (1 << 0) | (1 << 1) | (1 << 8) | (1 << 11) | (7 << 12) | (1 << 15) | (7 << 17) | (1 << 20) | (1 << 23);
+const ADC_CR2_IMPLEMENTED: u32 = ADC_CR2_STICKY | (1 << 2) | (1 << 3) | (1 << 21) | (1 << 22);
+const ADC_FIELD: [(u32, u32); 12] = [
+    (0x0C, 0x00FFFFFF), (0x10, 0x3FFFFFFF), (0x14, 0xFFF), (0x18, 0xFFF), (0x1C, 0xFFF), (0x20, 0xFFF),
+    (0x24, 0xFFF), (0x28, 0xFFF), (0x2C, 0x00FFFFFF), (0x30, 0x3FFFFFFF), (0x34, 0x3FFFFFFF), (0x38, 0x003FFFFF),
+];
+
+impl Adc {
+    fn modeled(&self, word: u32) -> bool {
+        matches!(
+            word,
+            0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x18 | 0x1C | 0x20 | 0x24 | 0x28 | 0x2C | 0x30 | 0x34 | 0x38 | 0x3C | 0x40 | 0x44 | 0x48 | 0x4C
+        )
+    }
+
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if !self.modeled(word) { return None; }
+        let stored = self.cells.get(word);
+        let shown = if word == 0 {
+            self.sr
+        } else if word == 0x08 {
+            stored & ADC_CR2_STICKY
+        } else if word == 0x4C {
+            self.set_sr(self.sr & !2);
+            self.dr
+        } else if (0x3C..=0x48).contains(&word) {
+            self.jdr[((word - 0x3C) / 4) as usize]
+        } else {
+            stored
+        };
+        let irq_after = self.irq_line;
+        let _ = irq_after;
+        Some(extract(shown, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if !self.modeled(word) { return false; }
+        let old = self.cells.get(word);
+        let new = insert(old, offset, size, word, value);
+        if word == 0 {
+            self.set_sr(self.sr & new);
+            return true;
+        }
+        if word == 0x04 {
+            let stored = new & ADC_CR1_MASK;
+            self.cells.set(0x04, stored);
+            self.sync_irq();
+            return true;
+        }
+        if word == 0x08 {
+            self.write_cr2(old, new);
+            return true;
+        }
+        if word == 0x4C || (0x3C..=0x48).contains(&word) {
+            return true;
+        }
+        if let Some((_, field)) = ADC_FIELD.iter().find(|(off, _)| *off == word) {
+            self.cells.set(word, new & field);
+            return true;
+        }
+        self.cells.set(word, new);
+        true
+    }
+
+    fn write_cr2(&mut self, old: u32, new: u32) {
+        let stored = new & ADC_CR2_STICKY;
+        self.cells.set(0x08, stored);
+        if stored & 1 == 0 {
+            self.armed = false;
+            return;
+        }
+        let mut start_regular = new & (1 << 22) != 0;
+        let start_injected = new & (1 << 21) != 0;
+        if !start_regular && !start_injected && new & ((1 << 2) | (1 << 3)) == 0 {
+            let changed = (new ^ old) & ADC_CR2_IMPLEMENTED & !1;
+            if old & 1 != 0 && changed == 0 { start_regular = true; }
+        }
+        if start_regular { self.start_regular(); }
+        if start_injected { self.convert_injected(); }
+    }
+
+    fn start_regular(&mut self) {
+        self.sequence = self.regular_channels();
+        self.seq_index = 0;
+        self.armed = true;
+        self.set_sr(self.sr | (1 << 4));
+        self.push_regular();
+    }
+
+    fn push_regular(&mut self) {
+        if self.seq_index as usize >= self.sequence.len() { return; }
+        let channel = self.sequence[self.seq_index as usize];
+        self.seq_index += 1;
+        self.dr = self.align_regular(self.sample(channel as u32));
+        self.set_sr(self.sr | 2);
+    }
+
+    fn regular_channels(&self) -> Vec<u8> {
+        let sqr1 = self.cells.get(0x2C);
+        let sqr2 = self.cells.get(0x30);
+        let sqr3 = self.cells.get(0x34);
+        let mut length = ((sqr1 >> 20) & 0xF) + 1;
+        if self.cells.get(0x04) & (1 << 8) == 0 { length = 1; }
+        let mut channels = Vec::new();
+        for index in 0..length {
+            let (word, shift) = if index < 6 { (sqr3, 5 * index) } else if index < 12 { (sqr2, 5 * (index - 6)) } else { (sqr1, 5 * (index - 12)) };
+            channels.push(((word >> shift) & 0x1F) as u8);
+        }
+        channels
+    }
+
+    fn convert_injected(&mut self) {
+        let jsqr = self.cells.get(0x38);
+        let length = ((jsqr >> 20) & 3) + 1;
+        let start = 4 - length;
+        for index in 0..length {
+            let slot = start + index;
+            let channel = (jsqr >> (5 * slot)) & 0x1F;
+            let raw = self.sample(channel);
+            let offset = self.cells.get(0x14 + 4 * index) & 0xFFF;
+            let delta = raw.wrapping_sub(offset) & 0xFFFF;
+            self.jdr[index as usize] = self.align_injected(delta);
+        }
+        self.set_sr(self.sr | (1 << 3) | (1 << 2));
+    }
+
+    fn sample(&self, channel: u32) -> u32 {
+        let channel = channel & 31;
+        if self.channel_set & (1 << channel) != 0 { self.channels[channel as usize] as u32 } else { self.default_sample }
+    }
+
+    fn align_regular(&self, sample: u32) -> u32 {
+        let sample = sample & 0xFFF;
+        if self.cells.get(0x08) & (1 << 11) != 0 { (sample << 4) & 0xFFFF } else { sample }
+    }
+
+    fn align_injected(&self, delta: u32) -> u32 {
+        if self.cells.get(0x08) & (1 << 11) != 0 { ((delta & 0xFFF) << 4) & 0xFFFF } else { delta & 0xFFFF }
+    }
+
+    fn set_sr(&mut self, value: u32) {
+        self.sr = value & 0x1F;
+        self.cells.set(0, self.sr);
+        self.sync_irq();
+    }
+
+    fn sync_irq(&mut self) {
+        let cr1 = self.cells.get(0x04);
+        self.irq_line = (cr1 & (1 << 5) != 0 && self.sr & 2 != 0) || (cr1 & (1 << 7) != 0 && self.sr & 4 != 0);
+    }
+}
+
+const DMA_CCR_MASK: u32 = 0x7FFF;
+
+enum DmaPrep { Stored, Start { channel: u32, ccr: u32 }, Fallback }
+
+impl Dma {
+    fn modeled(&self, word: u32) -> bool {
+        word == 0 || word == 4 || self.decode(word).is_some()
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if !self.modeled(word) { return None; }
+        let stored = self.cells.get(word);
+        let shown = if word == 4 {
+            0
+        } else if word == 0 {
+            stored & self.isr_mask()
+        } else if let Some((channel, index)) = self.decode(word) {
+            let _ = channel;
+            if index == 4 { stored & 0xFFFF } else if index == 0 { stored & DMA_CCR_MASK } else { stored }
+        } else {
+            stored
+        };
+        Some(extract(shown, offset, size, word))
+    }
+
+    fn write_prep(&mut self, offset: u32, size: u32, value: u32) -> DmaPrep {
+        let Some(word) = word_of(offset, size, self.size) else { return DmaPrep::Fallback };
+        if !self.modeled(word) { return DmaPrep::Fallback; }
+        let old = self.cells.get(word);
+        let new = insert(old, offset, size, word, value);
+        if word == 0 {
+            return DmaPrep::Stored;
+        }
+        if word == 4 {
+            self.clear_flags(new);
+            self.cells.set(4, 0);
+            return DmaPrep::Stored;
+        }
+        let Some((channel, index)) = self.decode(word) else {
+            self.cells.set(word, new);
+            return DmaPrep::Stored;
+        };
+        if index == 4 {
+            if self.enabled(channel) { return DmaPrep::Stored; }
+            self.cells.set(word, new & 0xFFFF);
+            return DmaPrep::Stored;
+        }
+        if index == 8 || index == 12 {
+            if self.enabled(channel) { return DmaPrep::Stored; }
+            self.cells.set(word, new);
+            return DmaPrep::Stored;
+        }
+        let merged = new & DMA_CCR_MASK;
+        if old & 1 != 0 {
+            if merged & 1 != 0 { return DmaPrep::Stored; }
+            self.cells.set(word, (old & DMA_CCR_MASK) & !1);
+            return DmaPrep::Stored;
+        }
+        if merged & 1 == 0 {
+            self.cells.set(word, merged);
+            return DmaPrep::Stored;
+        }
+        if self.busy {
+            self.raise_flag(channel, 3);
+            self.cells.set(word, merged & !1);
+            let irq = self.irq_base + channel - 1;
+            let _ = irq;
+            return DmaPrep::Start { channel, ccr: merged };
+        }
+        DmaPrep::Start { channel, ccr: merged }
+    }
+
+    fn channel_base(&self, channel: u32) -> u32 { 0x08 + 0x14 * (channel - 1) }
+
+    fn decode(&self, offset: u32) -> Option<(u32, u32)> {
+        if offset < 0x08 { return None; }
+        let channel = (offset - 0x08) / 0x14 + 1;
+        let index = (offset - 0x08) % 0x14;
+        if channel > self.channels || (index != 0 && index != 4 && index != 8 && index != 12) { return None; }
+        Some((channel, index))
+    }
+
+    fn enabled(&self, channel: u32) -> bool { self.cells.get(self.channel_base(channel)) & 1 != 0 }
+
+    fn isr_mask(&self) -> u32 { (1u32 << (4 * self.channels)) - 1 }
+
+    fn raise_flag(&mut self, channel: u32, bit: u32) {
+        let shift = 4 * (channel - 1);
+        let isr = self.cells.get(0) | (1 << shift) | (1 << (shift + bit));
+        self.cells.set(0, isr & self.isr_mask());
+    }
+
+    fn clear_flags(&mut self, value: u32) {
+        let mut isr = self.cells.get(0);
+        for channel in 1..=self.channels {
+            let shift = 4 * (channel - 1);
+            let bits = (value >> shift) & 0xF;
+            if bits == 0 { continue; }
+            if bits & 1 != 0 {
+                isr &= !(0xF << shift);
+                continue;
+            }
+            if bits & 2 != 0 { isr &= !(1 << (shift + 1)); }
+            if bits & 4 != 0 { isr &= !(1 << (shift + 2)); }
+            if bits & 8 != 0 { isr &= !(1 << (shift + 3)); }
+            if isr & (0xE << shift) == 0 { isr &= !(1 << shift); }
+        }
+        self.cells.set(0, isr & self.isr_mask());
+    }
+
+    fn want_pend(&self, _channel: u32, ccr: u32, ht: bool, tc: bool, te: bool) -> bool {
+        (ht && ccr & (1 << 2) != 0) || (tc && ccr & (1 << 1) != 0) || (te && ccr & (1 << 3) != 0)
+    }
+
+    fn finish_en(&mut self, channel: u32, ccr: u32) {
+        self.cells.set(self.channel_base(channel), ccr & DMA_CCR_MASK);
+    }
+}
+
+impl Tim {
+    fn modeled(&self, word: u32) -> bool {
+        matches!(word, 0x00 | 0x0C | 0x10 | 0x24 | 0x28 | 0x2C)
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if !self.modeled(word) { return None; }
+        let mut stored = self.cells.get(word);
+        if word == 0x24 || word == 0x28 || word == 0x2C {
+            let mask = if self.bits32 { 0xFFFF_FFFF } else { 0xFFFF };
+            stored &= mask;
+        }
+        Some(extract(stored, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if !self.modeled(word) { return false; }
+        let old = self.cells.get(word);
+        let new = insert(old, offset, size, word, value);
+        let stored = if word == 0x10 {
+            old & new
+        } else if word == 0x24 {
+            self.acc = 0;
+            new
+        } else {
+            new
+        };
+        self.cells.set(word, stored);
+        true
+    }
+}
+
+impl SysTickDev {
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        let value = match word {
+            0 => {
+                let mut value = self.ctrl;
+                if self.countflag { value |= 1 << 16; self.countflag = false; }
+                value
+            }
+            4 => self.load,
+            8 => self.val,
+            12 => self.calib,
+            _ => return None,
+        };
+        Some(extract(value, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        match word {
+            0 => {
+                let merged = insert(self.ctrl, offset, size, 0, value);
+                self.ctrl = merged & 7;
+            }
+            4 => {
+                let merged = insert(self.load, offset, size, 4, value);
+                self.load = merged & 0xFFFFFF;
+            }
+            8 => self.val = 0,
+            12 => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl DwtDev {
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        let stored = if word == 0 { self.ctrl } else if word == 4 { self.cyccnt } else { self.cells.get(word) };
+        Some(extract(stored, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if word == 0 {
+            let merged = insert(self.ctrl, offset, size, 0, value);
+            self.ctrl = merged;
+            self.cells.set(0, merged);
+            return true;
+        }
+        if word == 4 {
+            let merged = insert(self.cyccnt, offset, size, 4, value);
+            self.cyccnt = merged;
+            self.cells.set(4, merged);
+            return true;
+        }
+        let old = self.cells.get(word);
+        let merged = insert(old, offset, size, word, value);
+        self.cells.set(word, merged);
+        true
+    }
+}
+
+extern "C" fn on_block(_uc: *mut c_void, address: u64, size: u32, user: *mut c_void) {
+    if user.is_null() { return; }
+    let eng = user as *mut Engine;
+    let slow = unsafe { (*eng).consider_block(address as u32, size) };
+    // A stale shadow asks consider_block to return true so Python can
+    // publish and the same block can be retried. The bridge treats every
+    // true as the slow path, which publishes and re-enters via the block
+    // hook on the next guest block. Stale straight blocks therefore take
+    // one Python publish and then stay native.
+    if slow {
+        unsafe {
+            let cb = (*eng).cbs.slow;
+            let user = (*eng).cbs.user;
+            if cb != 0 {
+                let slow_fn: super::SlowFn = std::mem::transmute(cb);
+                slow_fn(address, size, user);
+            }
+        }
+    }
+}
+
+extern "C" fn on_read(_uc: *mut c_void, _access: i32, address: u64, size: i32, _value: i64, user: *mut c_void) {
+    if user.is_null() || size <= 0 { return; }
+    let eng = user as *mut Engine;
+    let addr = address as u32;
+    let size = size as u32;
+    let (handled, note) = unsafe {
+        let value = (*eng).on_mmio_read(addr, size);
+        let note = (*eng).take_uart_note();
+        (value, note)
+    };
+    if let Some(value) = handled {
+        unsafe {
+            (*eng).trace_rw(false, addr, size, value);
+            (*eng).mem_store_value(addr, size, value);
+        }
+        if let Some(index) = note {
+            unsafe { (*eng).call_uart(index) };
+        }
+        return;
+    }
+    unsafe {
+        let cb = (*eng).cbs.mmio;
+        let user = (*eng).cbs.user;
+        if cb != 0 {
+            let mmio: super::MimoFn = std::mem::transmute(cb);
+            mmio(addr, size, 0, 0, user);
+        }
+    }
+}
+
+extern "C" fn on_write(_uc: *mut c_void, _access: i32, address: u64, size: i32, value: i64, user: *mut c_void) {
+    if user.is_null() || size <= 0 { return; }
+    let eng = user as *mut Engine;
+    let addr = address as u32;
+    let size = size as u32;
+    let value = (value as u32) & mask(size);
+    let effect = unsafe { (*eng).on_mmio_write(addr, size, value) };
+    match effect {
+        Effect::Done | Effect::Dma { .. } => unsafe { (*eng).trace_rw(true, addr, size, value) },
+        Effect::Uart(index) => {
+            unsafe {
+                (*eng).trace_rw(true, addr, size, value);
+                (*eng).call_uart(index);
+            }
+        }
+        Effect::Fallback => unsafe {
+            let cb = (*eng).cbs.mmio;
+            let user = (*eng).cbs.user;
+            if cb != 0 {
+                let mmio: super::MimoFn = std::mem::transmute(cb);
+                mmio(addr, size, value, 1, user);
+            }
+        },
+    }
+}
+
+extern "C" fn on_ram(_uc: *mut c_void, _access: i32, address: u64, size: i32, _value: i64, user: *mut c_void) {
+    if user.is_null() || size <= 0 { return; }
+    let eng = user as *mut Engine;
+    unsafe { (*eng).mark_dirty(address as u32, size as u32) };
+}

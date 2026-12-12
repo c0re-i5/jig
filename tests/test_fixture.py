@@ -17,6 +17,7 @@ _SKIP_DIRS = {
     ".eggs",
     "dist",
     "build",
+    "target",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",

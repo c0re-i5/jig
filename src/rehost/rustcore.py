@@ -1,0 +1,1295 @@
+# SPDX-License-Identifier: MIT
+"""Rust Cortex-M block, clock, and MMIO core.
+
+``crates/jig-core`` is loaded as a cdylib. Unicorn's block hook, coverage
+bitmap, dirty-granule SRAM restore, NVIC/SysTick/TIM/DWT/USART clocks, and
+the hot STM32F1/GD32F1 (and shared F4) MMIO path stay in that library.
+``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0`` skips it as well and
+keeps the pure-Python block hook. A missing toolchain or a failed build
+falls back to the C block hook, then to Python.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import shutil
+import subprocess
+import weakref
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+_UNLIM = (1 << 64) - 1
+_SCS = 0xE000E000
+_PHASE = {"idle": 0, "staged": 1, "shifting": 2}
+_PHASE_NAME = {0: "idle", 1: "staged", 2: "shifting"}
+_LIB = None
+_LIB_TRIED = False
+
+
+class _Bind(ctypes.Structure):
+    _fields_ = [
+        ("uc", ctypes.c_uint64),
+        ("mem_read", ctypes.c_uint64),
+        ("mem_write", ctypes.c_uint64),
+        ("reg_read", ctypes.c_uint64),
+        ("reg_write", ctypes.c_uint64),
+        ("hook_add", ctypes.c_uint64),
+        ("emu_stop", ctypes.c_uint64),
+        ("reg_sp", ctypes.c_uint32),
+        ("reg_msp", ctypes.c_uint32),
+        ("reg_psp", ctypes.c_uint32),
+        ("reg_xpsr", ctypes.c_uint32),
+        ("reg_primask", ctypes.c_uint32),
+        ("reg_basepri", ctypes.c_uint32),
+        ("reg_faultmask", ctypes.c_uint32),
+        ("reg_pc", ctypes.c_uint32),
+        ("gate", ctypes.c_uint64),
+    ]
+
+
+class _Config(ctypes.Structure):
+    _fields_ = [
+        ("block_rejoin", ctypes.c_uint32),
+        ("virtual_us", ctypes.c_uint32),
+        ("hold", ctypes.c_uint32),
+        ("fpu", ctypes.c_uint32),
+        ("cpi", ctypes.c_uint32),
+        ("cpu_hz", ctypes.c_uint32),
+        ("denom", ctypes.c_uint32),
+        ("max_instructions", ctypes.c_uint64),
+        ("trace_limit", ctypes.c_uint32),
+    ]
+
+
+class _Cpu(ctypes.Structure):
+    _fields_ = [
+        ("instructions", ctypes.c_uint64),
+        ("cycle_acc", ctypes.c_uint64),
+        ("edge_prev", ctypes.c_uint32),
+        ("cov_prev", ctypes.c_uint32),
+        ("use_insn", ctypes.c_uint32),
+        ("recent_len", ctypes.c_uint32),
+        ("recent_pc", ctypes.c_uint32 * 8),
+        ("recent_edge", ctypes.c_uint32 * 8),
+        ("retire_budget", ctypes.c_uint64),
+        ("defer", ctypes.c_uint32),
+        ("clock_hot", ctypes.c_uint32),
+        ("uart_hot", ctypes.c_uint32),
+        ("in_handler", ctypes.c_uint32),
+        ("reset_request", ctypes.c_uint32),
+        ("fault", ctypes.c_uint32),
+        ("it_end", ctypes.c_uint32),
+        ("retire_consumed", ctypes.c_uint64),
+        ("fast_blocks", ctypes.c_uint64),
+        ("shadow_live", ctypes.c_uint32),
+    ]
+
+
+class _Nvic(ctypes.Structure):
+    _fields_ = [
+        ("prigroup", ctypes.c_uint32),
+        ("vtor", ctypes.c_uint32),
+        ("ccr", ctypes.c_uint32),
+        ("scr", ctypes.c_uint32),
+        ("shcsr", ctypes.c_uint32),
+        ("cpuid", ctypes.c_uint32),
+        ("nmi", ctypes.c_uint32),
+        ("pendsv", ctypes.c_uint32),
+        ("systick", ctypes.c_uint32),
+        ("ext_pending_count", ctypes.c_uint32),
+        ("ext_pending", ctypes.c_uint8 * 256),
+        ("ext_enabled", ctypes.c_uint8 * 256),
+        ("ext_prio", ctypes.c_uint8 * 256),
+        ("active", ctypes.c_uint8 * 272),
+        ("shpr", ctypes.c_uint8 * 16),
+    ]
+
+
+class _Cell(ctypes.Structure):
+    _fields_ = [("off", ctypes.c_uint32), ("val", ctypes.c_uint32)]
+
+
+class _UsartInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("data_off", ctypes.c_uint32),
+        ("status_off", ctypes.c_uint32),
+        ("tx_empty", ctypes.c_uint32),
+        ("tx_complete", ctypes.c_uint32),
+        ("rx_ready", ctypes.c_uint32),
+        ("rx_irq", ctypes.c_int32),
+        ("rx_level", ctypes.c_uint32),
+        ("cr1_off", ctypes.c_int32),
+        ("txeie", ctypes.c_uint32),
+        ("tcie", ctypes.c_uint32),
+        ("tx_irq", ctypes.c_int32),
+        ("tx_model", ctypes.c_uint32),
+    ]
+
+
+class _UsartState(ctypes.Structure):
+    _fields_ = [
+        ("tx_dropped", ctypes.c_uint32),
+        ("armed", ctypes.c_uint32),
+        ("phase", ctypes.c_uint32),
+        ("txe", ctypes.c_uint32),
+        ("tc", ctypes.c_uint32),
+        ("txe_line", ctypes.c_uint32),
+        ("tc_line", ctypes.c_uint32),
+        ("quiet", ctypes.c_uint32),
+        ("nctrl", ctypes.c_uint32),
+    ]
+
+
+class _GpioInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("level_set", ctypes.c_uint32),
+        ("level_bits", ctypes.c_uint32),
+    ]
+
+
+class _RccInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("hse", ctypes.c_uint32),
+        ("hsi", ctypes.c_uint32),
+    ]
+
+
+class _AdcInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("irq", ctypes.c_int32),
+        ("default_sample", ctypes.c_uint32),
+        ("nchan", ctypes.c_uint32),
+    ]
+
+
+class _AdcState(ctypes.Structure):
+    _fields_ = [
+        ("sr", ctypes.c_uint32),
+        ("dr", ctypes.c_uint32),
+        ("jdr0", ctypes.c_uint32),
+        ("jdr1", ctypes.c_uint32),
+        ("jdr2", ctypes.c_uint32),
+        ("jdr3", ctypes.c_uint32),
+        ("seq_len", ctypes.c_uint32),
+        ("seq_index", ctypes.c_uint32),
+        ("armed", ctypes.c_uint32),
+    ]
+
+
+class _DmaInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("channels", ctypes.c_uint32),
+        ("irq_base", ctypes.c_uint32),
+    ]
+
+
+class _TimInfo(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("irq", ctypes.c_int32),
+        ("bits32", ctypes.c_uint32),
+        ("apb2", ctypes.c_uint32),
+        ("rcc_index", ctypes.c_int32),
+    ]
+
+
+class _TimState(ctypes.Structure):
+    _fields_ = [("acc", ctypes.c_uint64)]
+
+
+class _TickInfo(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_uint32), ("size", ctypes.c_uint32), ("calib", ctypes.c_uint32)]
+
+
+class _SystickState(ctypes.Structure):
+    _fields_ = [
+        ("ctrl", ctypes.c_uint32),
+        ("load", ctypes.c_uint32),
+        ("val", ctypes.c_uint32),
+        ("countflag", ctypes.c_uint32),
+        ("irq_pending", ctypes.c_uint32),
+    ]
+
+
+class _DwtState(ctypes.Structure):
+    _fields_ = [("ctrl", ctypes.c_uint32), ("cyccnt", ctypes.c_uint32)]
+
+
+def _crate_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "crates" / "jig-core"
+
+
+def _so_path() -> Path:
+    override = os.environ.get("JIG_RUST_CORE_LIB")
+    if override:
+        return Path(override)
+    return _crate_dir() / "target" / "release" / "libjig_core.so"
+
+
+def _build_so() -> bool:
+    so = _so_path()
+    src = _crate_dir() / "src"
+    if so.exists() and src.is_dir():
+        newest = max((path.stat().st_mtime for path in src.glob("*.rs")), default=0)
+        cargo_toml = _crate_dir() / "Cargo.toml"
+        if cargo_toml.exists():
+            newest = max(newest, cargo_toml.stat().st_mtime)
+        if so.stat().st_mtime >= newest:
+            return True
+    cargo = shutil.which("cargo")
+    if cargo is None or not (_crate_dir() / "Cargo.toml").exists():
+        return so.exists()
+    logger.info("building jig-core with cargo")
+    try:
+        subprocess.run(
+            [cargo, "build", "--release", "--manifest-path", str(_crate_dir() / "Cargo.toml")],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or exc
+        logger.info("jig-core was not built: %s", detail)
+        return so.exists()
+    return so.exists()
+
+
+def load_library():
+    """Return the cdylib, or None when the core is disabled or unavailable."""
+    global _LIB, _LIB_TRIED
+    if os.environ.get("JIG_RUST_CORE", "1") == "0":
+        return None
+    if _LIB is not None:
+        return _LIB
+    if _LIB_TRIED:
+        return None
+    _LIB_TRIED = True
+    if not _build_so():
+        return None
+    try:
+        lib = ctypes.CDLL(str(_so_path()))
+    except OSError as exc:
+        logger.info("jig-core did not load: %s", exc)
+        return None
+    lib.jig_core_new.restype = ctypes.c_void_p
+    void_p = ctypes.c_void_p
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    i32 = ctypes.c_int32
+    for name, args, rest in (
+        ("jig_core_free", [void_p], None),
+        ("jig_core_bind", [void_p, ctypes.POINTER(_Bind)], i32),
+        ("jig_core_set_callbacks", [void_p, u64, u64, u64, u64, u64], None),
+        ("jig_core_config", [void_p, ctypes.POINTER(_Config)], i32),
+        ("jig_core_set_halts", [void_p, ctypes.POINTER(u32), u32, u32], i32),
+        ("jig_core_add_rx", [void_p, u32, u32], i32),
+        ("jig_core_add_ram", [void_p, u32, u32], i32),
+        ("jig_core_add_usart", [void_p, ctypes.POINTER(_UsartInfo)], i32),
+        ("jig_core_add_gpio", [void_p, ctypes.POINTER(_GpioInfo)], i32),
+        ("jig_core_add_rcc", [void_p, ctypes.POINTER(_RccInfo)], i32),
+        ("jig_core_add_adc", [void_p, ctypes.POINTER(_AdcInfo), ctypes.POINTER(u32)], i32),
+        ("jig_core_add_dma", [void_p, ctypes.POINTER(_DmaInfo)], i32),
+        ("jig_core_add_tim", [void_p, ctypes.POINTER(_TimInfo)], i32),
+        ("jig_core_add_systick", [void_p, ctypes.POINTER(_TickInfo)], i32),
+        ("jig_core_add_dwt", [void_p, ctypes.POINTER(_TickInfo)], i32),
+        ("jig_core_hook_span", [void_p, u64, u64, i32, i32], i32),
+        ("jig_core_hook_block", [void_p, i32], i32),
+        ("jig_core_hook_dirty", [void_p, u32, u32, i32], i32),
+        ("jig_core_set_coverage", [void_p, u64, u32, u32], None),
+        ("jig_core_load_cpu", [void_p, ctypes.POINTER(_Cpu)], i32),
+        ("jig_core_store_cpu", [void_p, ctypes.POINTER(_Cpu)], i32),
+        ("jig_core_load_nvic", [void_p, ctypes.POINTER(_Nvic)], i32),
+        ("jig_core_store_nvic", [void_p, ctypes.POINTER(_Nvic)], i32),
+        ("jig_core_set_redirect", [void_p, u32, u32], None),
+        ("jig_core_set_live", [void_p, u32, u32, u32], None),
+        ("jig_core_flags", [void_p, ctypes.POINTER(u32), ctypes.POINTER(u32), ctypes.POINTER(u32), ctypes.POINTER(u32), ctypes.POINTER(u64)], None),
+        ("jig_core_take_consumed", [void_p], u64),
+        ("jig_core_set_budget", [void_p, u64, u32], None),
+        ("jig_core_arm", [void_p, u32], None),
+        ("jig_core_set_uart_notify", [void_p, u32], None),
+        ("jig_core_clear_fast_blocks", [void_p], None),
+        ("jig_core_block_pcs", [void_p, ctypes.POINTER(u32), u32], i32),
+        ("jig_core_usart_load", [void_p, u32, ctypes.POINTER(_UsartState), ctypes.POINTER(_Cell), ctypes.POINTER(ctypes.c_uint8), u32, ctypes.POINTER(ctypes.c_uint8), u32], i32),
+        ("jig_core_usart_store", [void_p, u32, ctypes.POINTER(_UsartState)], i32),
+        ("jig_core_copy_tx", [void_p, u32, ctypes.POINTER(ctypes.c_uint8), u32], i32),
+        ("jig_core_copy_rx", [void_p, u32, ctypes.POINTER(ctypes.c_uint8), u32], i32),
+        ("jig_core_usart_ctrls", [void_p, u32, ctypes.POINTER(_Cell), u32], i32),
+        ("jig_core_set_cells", [void_p, u32, ctypes.POINTER(_Cell), u32], i32),
+        ("jig_core_get_cells", [void_p, u32, ctypes.POINTER(_Cell), u32], i32),
+        ("jig_core_load_adc", [void_p, u32, ctypes.POINTER(_AdcState), ctypes.POINTER(u32)], i32),
+        ("jig_core_store_adc", [void_p, u32, ctypes.POINTER(_AdcState), ctypes.POINTER(u32), u32], i32),
+        ("jig_core_load_tim", [void_p, u32, ctypes.POINTER(_TimState)], i32),
+        ("jig_core_store_tim", [void_p, u32, ctypes.POINTER(_TimState)], i32),
+        ("jig_core_load_systick", [void_p, u32, ctypes.POINTER(_SystickState)], i32),
+        ("jig_core_store_systick", [void_p, u32, ctypes.POINTER(_SystickState)], i32),
+        ("jig_core_load_dwt", [void_p, u32, ctypes.POINTER(_DwtState)], i32),
+        ("jig_core_store_dwt", [void_p, u32, ctypes.POINTER(_DwtState)], i32),
+        ("jig_core_load_gpio_levels", [void_p, u32, u32, u32], i32),
+        ("jig_core_trace_push", [void_p, ctypes.c_char_p, u32, u32, u32], None),
+        ("jig_core_trace_total", [void_p], u64),
+        ("jig_core_trace_len", [void_p], u32),
+        ("jig_core_trace_at", [void_p, u32, ctypes.c_char_p, u32, ctypes.POINTER(u32), ctypes.POINTER(u32), ctypes.POINTER(u32)], i32),
+        ("jig_core_mark_dirty", [void_p, u32, u32], None),
+        ("jig_core_set_baseline", [void_p, u32, u64], None),
+        ("jig_core_restore_dirty", [void_p, u32], i32),
+    ):
+        fn = getattr(lib, name)
+        fn.argtypes = args
+        if rest is not None:
+            fn.restype = rest
+    _LIB = lib
+    return lib
+
+
+def rust_available() -> bool:
+    return load_library() is not None
+
+
+class _Contents:
+    def __init__(self, engine: RustEngine) -> None:
+        self._engine = engine
+
+    @property
+    def fast_blocks(self) -> int:
+        if self._engine._fast_cleared:
+            return 0
+        return self._engine._flags()[4]
+
+    @property
+    def in_fast_block(self) -> int:
+        return self._engine._flags()[3]
+
+
+class _State:
+    def __init__(self, engine: RustEngine) -> None:
+        self.contents = _Contents(engine)
+
+
+class RustEngine:
+    """One machine's Rust block hook, MMIO, and dirty-granule restore."""
+
+    def __init__(self, machine, handle, lib) -> None:
+        self._machine_ref = weakref.ref(machine)
+        self.handle = handle
+        self.lib = lib
+        self.state = _State(self)
+        self.owned_pages: set[int] = set()
+        self.owns_scs = False
+        self.active = False
+        self.trace_on = False
+        self._fast_cleared = False
+        self._devices: list[tuple[str, object, int]] = []
+        self._by_plugin: dict[int, int] = {}
+        self._callbacks: list = []
+        self._cov_view = None
+        self._buffers: dict[int, bytearray] = {}
+        self._buffer_views: dict[int, ctypes.Array] = {}
+        self._blobs: dict[int, bytes] = {}
+        self._install(machine)
+
+    @classmethod
+    def try_install(cls, machine) -> RustEngine | None:
+        if os.environ.get("JIG_RUST_CORE", "1") == "0":
+            return None
+        if os.environ.get("JIG_NATIVE_BLOCK", "1") == "0":
+            return None
+        backend = machine.backend
+        if not getattr(backend, "supports_block", False) or not hasattr(backend, "uc"):
+            return None
+        lib = load_library()
+        if lib is None:
+            return None
+        handle = lib.jig_core_new()
+        if not handle:
+            return None
+        try:
+            return cls(machine, handle, lib)
+        except Exception:
+            logger.info("rust core was not installed", exc_info=True)
+            machine.backend.rust_owns_scs = False
+            lib.jig_core_free(handle)
+            return None
+
+    def _machine(self):
+        return self._machine_ref()
+
+    def _install(self, machine) -> None:
+        from unicorn import UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+        from unicorn.arm_const import (
+            UC_ARM_REG_BASEPRI,
+            UC_ARM_REG_FAULTMASK,
+            UC_ARM_REG_MSP,
+            UC_ARM_REG_PC,
+            UC_ARM_REG_PRIMASK,
+            UC_ARM_REG_PSP,
+            UC_ARM_REG_SP,
+            UC_ARM_REG_XPSR,
+        )
+        from unicorn.unicorn_py3.unicorn import uclib
+
+        from rehost.memory import PERM_EXEC, PERM_WRITE, pages_touched
+
+        uc = machine.backend.uc
+        bind = _Bind()
+        bind.uc = ctypes.cast(uc._uch, ctypes.c_void_p).value or 0
+        bind.mem_read = ctypes.cast(uclib.uc_mem_read, ctypes.c_void_p).value or 0
+        bind.mem_write = ctypes.cast(uclib.uc_mem_write, ctypes.c_void_p).value or 0
+        bind.reg_read = ctypes.cast(uclib.uc_reg_read, ctypes.c_void_p).value or 0
+        bind.reg_write = ctypes.cast(uclib.uc_reg_write, ctypes.c_void_p).value or 0
+        bind.hook_add = ctypes.cast(uclib.uc_hook_add, ctypes.c_void_p).value or 0
+        bind.emu_stop = ctypes.cast(uclib.uc_emu_stop, ctypes.c_void_p).value or 0
+        bind.reg_sp = UC_ARM_REG_SP
+        bind.reg_msp = UC_ARM_REG_MSP
+        bind.reg_psp = UC_ARM_REG_PSP
+        bind.reg_xpsr = UC_ARM_REG_XPSR
+        bind.reg_primask = UC_ARM_REG_PRIMASK
+        bind.reg_basepri = UC_ARM_REG_BASEPRI
+        bind.reg_faultmask = UC_ARM_REG_FAULTMASK
+        bind.reg_pc = UC_ARM_REG_PC
+        gate = getattr(machine.backend, "_gate_flag", None)
+        bind.gate = ctypes.addressof(gate) if gate is not None else 0
+        if self.lib.jig_core_bind(self.handle, ctypes.byref(bind)) != 0:
+            raise RuntimeError("jig_core_bind failed")
+        self._configure(machine)
+        self._publish_halts(machine)
+        self._publish_rx(machine)
+        self._claim(machine)
+        slow_t = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p)
+        mmio_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+        step_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
+        uart_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
+        slow = slow_t(self._on_slow)
+        mmio = mmio_t(self._on_mmio)
+        step = step_t(self._on_step)
+        uart = uart_t(self._on_uart)
+        self._callbacks.extend((slow, mmio, step, uart))
+        self.lib.jig_core_set_callbacks(
+            self.handle,
+            ctypes.cast(slow, ctypes.c_void_p).value or 0,
+            ctypes.cast(mmio, ctypes.c_void_p).value or 0,
+            ctypes.cast(step, ctypes.c_void_p).value or 0,
+            ctypes.cast(uart, ctypes.c_void_p).value or 0,
+            0,
+        )
+        if self.lib.jig_core_hook_block(self.handle, UC_HOOK_BLOCK) != 0:
+            raise RuntimeError("uc_hook_add rejected the rust block hook")
+        page = machine.backend.page_size
+        pages: set[int] = set()
+        for _kind, plugin, _index in self._devices:
+            for start in pages_touched(plugin.base, plugin.size, page):
+                pages.add(start)
+        if getattr(machine.backend, "nvic", None) is not None:
+            self.owns_scs = True
+            pages.add(_SCS)
+        self.owned_pages = pages
+        for start, size in _merge_pages(sorted(pages), page):
+            if self.lib.jig_core_hook_span(self.handle, start, start + size - 1, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE) != 0:
+                raise RuntimeError(f"uc_hook_add rejected MMIO span {start:#x}")
+        for region in machine.memory.savable():
+            if region.size <= 0 or region.size > 4 * 1024 * 1024:
+                continue
+            if self.lib.jig_core_add_ram(self.handle, region.base, region.size) < 0:
+                continue
+            if self.lib.jig_core_hook_dirty(self.handle, region.base, region.size, UC_HOOK_MEM_WRITE) != 0:
+                raise RuntimeError(f"uc_hook_add rejected dirty window {region.base:#x}")
+        machine.backend.on_host_write = self.mark_dirty
+        if self.owns_scs:
+            machine.backend.rust_owns_scs = True
+
+    def _configure(self, machine) -> None:
+        clock = machine.config.clock
+        run = machine.config.run
+        hold = clock.virtual_us if clock.hold_in_handler is None else clock.hold_in_handler
+        nvic = getattr(machine.backend, "nvic", None)
+        cfg = _Config()
+        cfg.block_rejoin = 1 if run.block_rejoin else 0
+        cfg.virtual_us = 1 if clock.virtual_us else 0
+        cfg.hold = 1 if hold else 0
+        cfg.fpu = 1 if nvic is not None and getattr(nvic, "fpu", False) else 0
+        cfg.cpi = clock.cycles_per_instruction & 0xFFFFFFFF
+        cfg.cpu_hz = machine._cpu_hz() & 0xFFFFFFFF
+        cfg.denom = (1_000_000 * clock.instructions_per_us) & 0xFFFFFFFF
+        cfg.max_instructions = run.max_instructions or 0
+        cfg.trace_limit = run.trace_limit & 0xFFFFFFFF
+        self.lib.jig_core_config(self.handle, ctypes.byref(cfg))
+
+    def _publish_halts(self, machine) -> None:
+        halts = sorted(machine._halt_addresses)
+        if len(halts) > 64:
+            self.lib.jig_core_set_halts(self.handle, None, 0, 1)
+            return
+        arr = (ctypes.c_uint32 * len(halts))(*(pc & ~1 for pc in halts))
+        self.lib.jig_core_set_halts(self.handle, arr, len(halts), 0)
+
+    def _publish_rx(self, machine) -> None:
+        from rehost.memory import PERM_EXEC, PERM_WRITE
+
+        for region in machine.memory.regions:
+            if region.perms & PERM_EXEC and not (region.perms & PERM_WRITE) and region.peripheral is None:
+                if self.lib.jig_core_add_rx(self.handle, region.base, region.base + region.size) != 0:
+                    break
+
+    def _claim(self, machine) -> None:
+        rcc_at: dict[int, int] = {}
+        for region in machine.memory.regions:
+            plugin = region.peripheral
+            if plugin is None:
+                continue
+            kind = _claim_kind(plugin)
+            if kind is None:
+                continue
+            index = self._add_device(kind, plugin, rcc_at)
+            if index < 0:
+                continue
+            self._devices.append((kind, plugin, index))
+            self._by_plugin[id(plugin)] = index
+            if kind == "rcc":
+                rcc_at[id(plugin)] = index
+
+    def _add_device(self, kind: str, plugin, rcc_at: dict[int, int]) -> int:
+        if kind == "usart":
+            info = _UsartInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.data_off = plugin.data_offset
+            info.status_off = plugin.status_offset
+            info.tx_empty = plugin.tx_empty_mask
+            info.tx_complete = plugin.tx_complete_mask
+            info.rx_ready = plugin.rx_ready_mask
+            info.rx_irq = -1 if plugin.rx_irq is None else int(plugin.rx_irq)
+            info.rx_level = 1 if plugin.rx_level else 0
+            info.cr1_off = -1 if plugin.cr1_offset is None else int(plugin.cr1_offset)
+            info.txeie = plugin.txeie_mask
+            info.tcie = plugin.tcie_mask
+            info.tx_irq = -1 if plugin.tx_irq is None else int(plugin.tx_irq)
+            info.tx_model = 1 if plugin._tx_model else 0
+            return int(self.lib.jig_core_add_usart(self.handle, ctypes.byref(info)))
+        if kind == "gpio":
+            info = _GpioInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.kind = 0 if type(plugin).__name__ == "GpioF1" else 1
+            level_set, level_bits = _levels(plugin)
+            info.level_set = level_set
+            info.level_bits = level_bits
+            return int(self.lib.jig_core_add_gpio(self.handle, ctypes.byref(info)))
+        if kind == "rcc":
+            info = _RccInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.kind = 1 if type(plugin).__name__ == "Rcc" else 0
+            info.hse = int(plugin.hse_hz) & 0xFFFFFFFF
+            info.hsi = int(plugin.hsi_hz) & 0xFFFFFFFF
+            return int(self.lib.jig_core_add_rcc(self.handle, ctypes.byref(info)))
+        if kind == "adc":
+            info = _AdcInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.irq = -1 if plugin.irq is None else int(plugin.irq)
+            info.default_sample = int(plugin.default_sample) & 0xFFF
+            pairs = [(int(ch) << 16) | (int(sample) & 0xFFF) for ch, sample in sorted(plugin.channels.items())]
+            info.nchan = len(pairs)
+            arr = (ctypes.c_uint32 * len(pairs))(*pairs) if pairs else None
+            return int(self.lib.jig_core_add_adc(self.handle, ctypes.byref(info), arr))
+        if kind == "dma":
+            info = _DmaInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.channels = int(plugin.channels)
+            info.irq_base = int(plugin.irq_base)
+            return int(self.lib.jig_core_add_dma(self.handle, ctypes.byref(info)))
+        if kind == "tim":
+            info = _TimInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.irq = -1 if plugin.irq is None else int(plugin.irq)
+            info.bits32 = 1 if plugin.bits == 32 else 0
+            info.apb2 = 1 if plugin.apb2 else 0
+            rcc = getattr(plugin, "_rcc", None)
+            info.rcc_index = -1 if rcc is None else rcc_at.get(id(rcc), -1)
+            return int(self.lib.jig_core_add_tim(self.handle, ctypes.byref(info)))
+        if kind == "systick":
+            info = _TickInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.calib = int(plugin.calib)
+            return int(self.lib.jig_core_add_systick(self.handle, ctypes.byref(info)))
+        if kind == "dwt":
+            info = _TickInfo()
+            info.base = plugin.base
+            info.size = plugin.size
+            info.calib = 0
+            return int(self.lib.jig_core_add_dwt(self.handle, ctypes.byref(info)))
+        return -1
+
+    def begin_run(self) -> None:
+        machine = self._machine()
+        if machine is None:
+            return
+        self.active = True
+        self.trace_on = True
+        self._fast_cleared = False
+        self.lib.jig_core_arm(self.handle, 1)
+        self._configure(machine)
+        self._set_coverage(machine)
+        self._load_cpu(machine)
+        self._load_nvic(machine)
+        self._load_devices()
+        hot, uart_hot = self._compute_hot(machine)
+        cpu = self._pull_cpu()
+        cpu.clock_hot = 1 if hot else 0
+        cpu.uart_hot = 1 if uart_hot else 0
+        cpu.defer, cpu.retire_budget = self._budget(machine)
+        self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
+        self.lib.jig_core_set_uart_notify(self.handle, 1 if machine._retire_hook is not None else 0)
+        self.lib.jig_core_set_live(self.handle, 1, 0, 0)
+
+    def end_run(self) -> None:
+        machine = self._machine()
+        if machine is None:
+            self.active = False
+            self.trace_on = False
+            self.lib.jig_core_arm(self.handle, 0)
+            return
+        cpu = self._pull_cpu()
+        if cpu.shadow_live:
+            self._flush_devices()
+            self._flush_nvic(machine)
+            self._flush_cpu(machine, cpu)
+        added = int(cpu.fast_blocks)
+        machine._fast_block_count += added
+        self.lib.jig_core_clear_fast_blocks(self.handle)
+        self._fast_cleared = True
+        coverage = machine._coverage_map
+        if coverage is not None and added:
+            coverage.rebuild_dirty()
+        if self.trace_on:
+            self._drain_trace(machine)
+        self.trace_on = False
+        self.lib.jig_core_arm(self.handle, 0)
+        self.active = False
+
+    def prepare_snapshot(self) -> None:
+        machine = self._machine()
+        if machine is None or not self._flags()[0]:
+            return
+        self._flush_devices()
+        self._flush_nvic(machine)
+        cpu = self._pull_cpu()
+        machine._cycle_acc = int(cpu.cycle_acc)
+
+    def remember_snapshot(self, snap) -> None:
+        for name, blob in snap.memory.items():
+            base = snap.memory_base.get(name)
+            if base is None:
+                continue
+            buf = bytearray(blob)
+            view = ctypes.c_char.from_buffer(buf)
+            self._buffers[base] = buf
+            self._buffer_views[base] = view
+            self._blobs[base] = blob
+            self.lib.jig_core_set_baseline(self.handle, base, ctypes.addressof(view))
+
+    def restore_region(self, base: int, blob: bytes) -> bool:
+        if self._blobs.get(base) is not blob or base not in self._buffers:
+            return False
+        return bool(self.lib.jig_core_restore_dirty(self.handle, base))
+
+    def mark_dirty(self, address: int, size: int) -> None:
+        if size <= 0:
+            return
+        self.lib.jig_core_mark_dirty(self.handle, address & 0xFFFFFFFF, size & 0xFFFFFFFF)
+
+    def before_mmio(self) -> None:
+        machine = self._machine()
+        if machine is None or not self.active or not self._flags()[3]:
+            return
+        self._flush_devices()
+        self._flush_nvic(machine)
+
+    def after_mmio(self) -> None:
+        machine = self._machine()
+        if machine is None or not self.active or not self._flags()[3]:
+            return
+        self._load_devices()
+        self._load_nvic(machine)
+        self._refresh_retire(machine)
+        hot, uart_hot = self._compute_hot(machine)
+        cpu = self._pull_cpu()
+        cpu.clock_hot = 1 if hot else 0
+        cpu.uart_hot = 1 if uart_hot else 0
+        self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
+
+    def fast_pcs(self):
+        count = int(self.lib.jig_core_block_pcs(self.handle, None, 0))
+        if count <= 0:
+            return []
+        pcs = (ctypes.c_uint32 * count)()
+        got = int(self.lib.jig_core_block_pcs(self.handle, pcs, count))
+        return [(int(pcs[index]),) for index in range(max(got, 0))]
+
+    def sync_from_step(self) -> None:
+        self.lib.jig_core_set_live(self.handle, 0, 1, 1)
+        machine = self._machine()
+        if machine is not None:
+            self._publish_redirect(machine)
+
+    def push_trace(self, kind: str, address: int, size: int, value: int) -> None:
+        self.lib.jig_core_trace_push(self.handle, kind.encode(), address & 0xFFFFFFFF, size & 0xFFFFFFFF, value & 0xFFFFFFFF)
+
+    def _flags(self) -> tuple[int, int, int, int, int]:
+        live = ctypes.c_uint32()
+        delegate = ctypes.c_uint32()
+        stale = ctypes.c_uint32()
+        fast = ctypes.c_uint32()
+        blocks = ctypes.c_uint64()
+        self.lib.jig_core_flags(
+            self.handle,
+            ctypes.byref(live),
+            ctypes.byref(delegate),
+            ctypes.byref(stale),
+            ctypes.byref(fast),
+            ctypes.byref(blocks),
+        )
+        return int(live.value), int(delegate.value), int(stale.value), int(fast.value), int(blocks.value)
+
+    def shadow_live(self) -> bool:
+        return bool(self._flags()[0])
+
+    def _on_slow(self, address, size, _user) -> None:
+        machine = self._machine()
+        if machine is None:
+            return
+        if self.shadow_live():
+            self._flush_devices()
+            self._flush_nvic(machine)
+            self._flush_cpu(machine, self._pull_cpu())
+        self.lib.jig_core_set_live(self.handle, 0, 1, 1)
+        machine._on_block(int(address), int(size))
+        hot, uart_hot = self._compute_hot(machine)
+        cpu = self._pull_cpu()
+        cpu.clock_hot = 1 if hot else 0
+        cpu.uart_hot = 1 if uart_hot else 0
+        self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
+        self._refresh_retire(machine)
+        self._publish_redirect(machine)
+        if self._resume(machine, hot, uart_hot):
+            self._sync(machine)
+        else:
+            self.lib.jig_core_set_live(self.handle, 0, 1, 1)
+
+    def _resume(self, machine, hot: bool, uart_hot: bool) -> bool:
+        if machine._use_insn or hot or uart_hot:
+            return False
+        cpu = self._pull_cpu()
+        if cpu.defer or cpu.fault or cpu.reset_request or cpu.it_end:
+            return False
+        return True
+
+    def _sync(self, machine) -> None:
+        self._load_cpu(machine)
+        self._load_nvic(machine)
+        self._load_devices()
+        hot, uart_hot = self._compute_hot(machine)
+        cpu = self._pull_cpu()
+        cpu.clock_hot = 1 if hot else 0
+        cpu.uart_hot = 1 if uart_hot else 0
+        cpu.defer, cpu.retire_budget = self._budget(machine)
+        self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
+        self._publish_redirect(machine)
+        self._set_coverage(machine)
+        self.lib.jig_core_set_live(self.handle, 1, 0, 0)
+
+    def _on_step(self, enabled, _user) -> None:
+        machine = self._machine()
+        if machine is None:
+            return
+        machine._use_insn = bool(int(enabled))
+        machine.backend.set_insn_step(bool(int(enabled)))
+
+    def _on_uart(self, index, _user) -> None:
+        self._flush_one(int(index))
+        machine = self._machine()
+        if machine is not None:
+            self._refresh_retire(machine)
+
+    def _on_mmio(self, address, size, value, is_write, _user) -> None:
+        machine = self._machine()
+        if machine is None:
+            return
+        addr = int(address)
+        if _SCS <= addr < _SCS + 0x1000 and not (0xE000E010 <= addr < 0xE000E020):
+            if int(is_write):
+                machine.backend._on_scs_write(addr, int(size), int(value))
+            else:
+                machine.backend._on_scs_read(addr, int(size), 0)
+            return
+        if int(is_write):
+            machine._on_write_body(addr, int(size), int(value))
+        else:
+            machine._on_read_body(addr, int(size), 0)
+
+    def _pull_cpu(self) -> _Cpu:
+        cpu = _Cpu()
+        self.lib.jig_core_store_cpu(self.handle, ctypes.byref(cpu))
+        return cpu
+
+    def _load_cpu(self, machine) -> None:
+        cpu = _Cpu()
+        cpu.instructions = machine._instructions & _UNLIM
+        cpu.cycle_acc = machine._cycle_acc & _UNLIM
+        cpu.edge_prev = machine._edge_prev & 0xFFFFFFFF
+        coverage = machine._coverage_map
+        cpu.cov_prev = 0 if coverage is None else coverage.prev & 0xFFFFFFFF
+        cpu.use_insn = 1 if machine._use_insn else 0
+        pcs = list(machine._recent_pcs)
+        edges = list(machine._recent_edges)
+        cpu.recent_len = len(pcs)
+        for index, pc in enumerate(pcs):
+            cpu.recent_pc[index] = pc & 0xFFFFFFFF
+            cpu.recent_edge[index] = edges[index] & 0xFFFFFFFF
+        nvic = getattr(machine.backend, "nvic", None)
+        cpu.in_handler = 1 if nvic is not None and nvic.active else 0
+        cpu.fault = 1 if nvic is not None and nvic.fault else 0
+        cpu.it_end = 0 if nvic is None else int(nvic.it_end) & 0xFFFFFFFF
+        cpu.reset_request = _reset_code(None if nvic is None else nvic.reset_request)
+        hot, uart_hot = self._compute_hot(machine)
+        cpu.clock_hot = 1 if hot else 0
+        cpu.uart_hot = 1 if uart_hot else 0
+        cpu.defer, cpu.retire_budget = self._budget(machine)
+        self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
+        self._publish_redirect(machine)
+
+    def _flush_cpu(self, machine, cpu: _Cpu) -> None:
+        machine._instructions = int(cpu.instructions)
+        machine._edge_prev = int(cpu.edge_prev)
+        machine._cycle_acc = int(cpu.cycle_acc)
+        machine._use_insn = bool(cpu.use_insn)
+        machine._recent_pcs.clear()
+        machine._recent_edges.clear()
+        for index in range(int(cpu.recent_len)):
+            machine._recent_pcs.append(int(cpu.recent_pc[index]))
+            machine._recent_edges.append(int(cpu.recent_edge[index]))
+        coverage = machine._coverage_map
+        if coverage is not None:
+            coverage.prev = int(cpu.cov_prev)
+        self._apply_consumed(machine)
+        self._publish_redirect(machine)
+
+    def _publish_redirect(self, machine) -> None:
+        redirect = getattr(machine.backend, "_redirect_pc", None)
+        if redirect is None:
+            self.lib.jig_core_set_redirect(self.handle, 0, 0)
+        else:
+            self.lib.jig_core_set_redirect(self.handle, 1, int(redirect) & ~1)
+
+    def _load_nvic(self, machine) -> None:
+        nvic = getattr(machine.backend, "nvic", None)
+        if nvic is None:
+            return
+        image = _Nvic()
+        image.prigroup = int(nvic.prigroup) & 7
+        image.vtor = int(nvic.vtor) & 0xFFFFFF80
+        image.ccr = int(nvic.ccr) & 0xFFFFFFFF
+        image.scr = int(nvic.scr) & 0xFFFFFFFF
+        image.shcsr = int(nvic.shcsr) & 0xFFFFFFFF
+        image.cpuid = int(getattr(nvic, "cpuid_value", 0x410FC231)) & 0xFFFFFFFF
+        image.nmi = 1 if nvic.nmi_pending else 0
+        image.pendsv = 1 if nvic.pendsv_pending else 0
+        image.systick = 1 if nvic.systick_pending else 0
+        for index, flag in enumerate(nvic.external_pending):
+            image.ext_pending[index] = 1 if flag else 0
+        for index, flag in enumerate(nvic.external_enabled):
+            image.ext_enabled[index] = 1 if flag else 0
+        for index, priority in enumerate(nvic.external_priority):
+            image.ext_prio[index] = int(priority) & 0xFF
+        for exc in nvic.active:
+            if 0 <= int(exc) < 272:
+                image.active[int(exc)] = 1
+        for exc, value in nvic.shpr.items():
+            if 0 <= int(exc) < 16:
+                image.shpr[int(exc)] = int(value) & 0xFF
+        self.lib.jig_core_load_nvic(self.handle, ctypes.byref(image))
+
+    def _flush_nvic(self, machine) -> None:
+        nvic = getattr(machine.backend, "nvic", None)
+        if nvic is None:
+            return
+        image = _Nvic()
+        self.lib.jig_core_store_nvic(self.handle, ctypes.byref(image))
+        nvic.prigroup = int(image.prigroup) & 7
+        nvic.vtor = int(image.vtor) & 0xFFFFFF80
+        nvic.ccr = int(image.ccr) & 0xFFFFFFFF
+        nvic.scr = int(image.scr) & 0xFFFFFFFF
+        nvic.shcsr = int(image.shcsr) & 0xFFFFFFFF
+        nvic.nmi_pending = bool(image.nmi)
+        nvic.pendsv_pending = bool(image.pendsv)
+        nvic.systick_pending = bool(image.systick)
+        for index in range(256):
+            nvic.external_pending[index] = bool(image.ext_pending[index])
+            nvic.external_enabled[index] = bool(image.ext_enabled[index])
+            nvic.external_priority[index] = int(image.ext_prio[index])
+        nvic.active = {index for index in range(272) if image.active[index]}
+        for exc in list(nvic.shpr):
+            nvic.shpr[exc] = int(image.shpr[int(exc)]) & 0xFF
+        nvic.it_end = int(self._pull_cpu().it_end)
+        code = int(self._pull_cpu().reset_request)
+        nvic.reset_request = {1: "AIRCR.SYSRESETREQ", 2: "AIRCR.VECTRESET"}.get(code)
+        machine.backend._sync_pending_irqs()
+
+    def _load_devices(self) -> None:
+        for kind, plugin, index in self._devices:
+            if kind == "usart":
+                self._load_usart(plugin, index)
+            elif kind == "gpio":
+                self._set_cells(plugin, index)
+                level_set, level_bits = _levels(plugin)
+                self.lib.jig_core_load_gpio_levels(self.handle, index, level_set, level_bits)
+            elif kind == "adc":
+                self._set_cells(plugin, index)
+                self._load_adc(plugin, index)
+            elif kind == "tim":
+                self._set_cells(plugin, index)
+                state = _TimState()
+                state.acc = int(plugin._acc) & _UNLIM
+                self.lib.jig_core_load_tim(self.handle, index, ctypes.byref(state))
+            elif kind == "systick":
+                state = _SystickState()
+                state.ctrl = int(plugin.ctrl) & 7
+                state.load = int(plugin.load) & 0xFFFFFF
+                state.val = int(plugin.val) & 0xFFFFFF
+                state.countflag = 1 if plugin.countflag else 0
+                state.irq_pending = 1 if plugin.irq_pending else 0
+                self.lib.jig_core_load_systick(self.handle, index, ctypes.byref(state))
+            elif kind == "dwt":
+                state = _DwtState()
+                state.ctrl = int(plugin.ctrl) & 0xFFFFFFFF
+                state.cyccnt = int(plugin.cyccnt) & 0xFFFFFFFF
+                self.lib.jig_core_load_dwt(self.handle, index, ctypes.byref(state))
+                self._set_cells(plugin, index)
+            else:
+                self._set_cells(plugin, index)
+
+    def _flush_devices(self) -> None:
+        for _kind, _plugin, index in self._devices:
+            self._flush_one(index)
+
+    def _flush_one(self, index: int) -> None:
+        for kind, plugin, dev_index in self._devices:
+            if dev_index != index:
+                continue
+            if kind == "usart":
+                self._flush_usart(plugin, index)
+            elif kind == "adc":
+                self._apply_cells(plugin, index)
+                self._flush_adc(plugin, index)
+            elif kind == "tim":
+                self._apply_cells(plugin, index)
+                state = _TimState()
+                self.lib.jig_core_store_tim(self.handle, index, ctypes.byref(state))
+                plugin._acc = int(state.acc)
+            elif kind == "systick":
+                state = _SystickState()
+                self.lib.jig_core_store_systick(self.handle, index, ctypes.byref(state))
+                plugin.ctrl = int(state.ctrl) & 7
+                plugin.load = int(state.load) & 0xFFFFFF
+                plugin.val = int(state.val) & 0xFFFFFF
+                plugin.countflag = bool(state.countflag)
+                plugin.irq_pending = bool(state.irq_pending)
+            elif kind == "dwt":
+                state = _DwtState()
+                self.lib.jig_core_store_dwt(self.handle, index, ctypes.byref(state))
+                plugin.ctrl = int(state.ctrl) & 0xFFFFFFFF
+                plugin.cyccnt = int(state.cyccnt) & 0xFFFFFFFF
+                self._apply_cells(plugin, index)
+                plugin.ctrl = int(state.ctrl) & 0xFFFFFFFF
+                plugin.cyccnt = int(state.cyccnt) & 0xFFFFFFFF
+            elif kind == "gpio":
+                self._apply_cells(plugin, index)
+            else:
+                self._apply_cells(plugin, index)
+            return
+
+    def _load_usart(self, plugin, index: int) -> None:
+        state = _UsartState()
+        state.tx_dropped = int(plugin.tx_dropped)
+        state.armed = 1 if plugin.rx_irq_armed else 0
+        state.phase = _PHASE.get(plugin._phase, 0)
+        state.txe = 1 if plugin._txe else 0
+        state.tc = 1 if plugin._tc else 0
+        state.txe_line = 1 if plugin._txe_line else 0
+        state.tc_line = 1 if plugin._tc_line else 0
+        state.quiet = 1 if plugin._tx_quiet else 0
+        controls = sorted((int(off), int(val) & 0xFFFFFFFF) for off, val in plugin._controls.items())
+        state.nctrl = len(controls)
+        ctrl = (_Cell * len(controls))() if controls else None
+        for slot, (off, val) in enumerate(controls):
+            ctrl[slot].off = off
+            ctrl[slot].val = val
+        tx = bytes(plugin.tx)
+        rx = bytes(plugin.rx)
+        tx_buf = (ctypes.c_uint8 * len(tx)).from_buffer_copy(tx) if tx else None
+        rx_buf = (ctypes.c_uint8 * len(rx)).from_buffer_copy(rx) if rx else None
+        self.lib.jig_core_usart_load(
+            self.handle, index, ctypes.byref(state), ctrl, tx_buf, len(tx), rx_buf, len(rx)
+        )
+
+    def _flush_usart(self, plugin, index: int) -> None:
+        state = _UsartState()
+        self.lib.jig_core_usart_store(self.handle, index, ctypes.byref(state))
+        tx_len = int(self.lib.jig_core_copy_tx(self.handle, index, None, 0))
+        rx_len = int(self.lib.jig_core_copy_rx(self.handle, index, None, 0))
+        tx = (ctypes.c_uint8 * max(tx_len, 0))()
+        rx = (ctypes.c_uint8 * max(rx_len, 0))()
+        if tx_len > 0:
+            self.lib.jig_core_copy_tx(self.handle, index, tx, tx_len)
+        if rx_len > 0:
+            self.lib.jig_core_copy_rx(self.handle, index, rx, rx_len)
+        plugin.tx = bytearray(tx[:tx_len])
+        plugin.rx = bytearray(rx[:rx_len])
+        plugin.tx_dropped = int(state.tx_dropped)
+        plugin.rx_irq_armed = bool(state.armed)
+        plugin._phase = _PHASE_NAME.get(int(state.phase), "idle")
+        plugin._txe = bool(state.txe)
+        plugin._tc = bool(state.tc)
+        plugin._txe_line = bool(state.txe_line)
+        plugin._tc_line = bool(state.tc_line)
+        plugin._tx_quiet = bool(state.quiet)
+        nctrl = int(state.nctrl)
+        if nctrl:
+            ctrl = (_Cell * nctrl)()
+            got = int(self.lib.jig_core_usart_ctrls(self.handle, index, ctrl, nctrl))
+            for slot in range(max(got, 0)):
+                if int(ctrl[slot].off) in plugin._controls:
+                    plugin._controls[int(ctrl[slot].off)] = int(ctrl[slot].val)
+
+    def _load_adc(self, plugin, index: int) -> None:
+        state = _AdcState()
+        state.sr = int(plugin.sr) & 0x1F
+        state.dr = int(plugin._dr) & 0xFFFF
+        jdr = list(plugin._jdr) + [0, 0, 0, 0]
+        state.jdr0, state.jdr1, state.jdr2, state.jdr3 = (int(item) & 0xFFFF for item in jdr[:4])
+        seq = [int(item) & 31 for item in plugin._sequence]
+        state.seq_len = len(seq)
+        state.seq_index = int(plugin._seq_index)
+        state.armed = 1 if plugin._armed else 0
+        arr = (ctypes.c_uint32 * len(seq))(*seq) if seq else None
+        self.lib.jig_core_load_adc(self.handle, index, ctypes.byref(state), arr)
+
+    def _flush_adc(self, plugin, index: int) -> None:
+        state = _AdcState()
+        seq = (ctypes.c_uint32 * 16)()
+        self.lib.jig_core_store_adc(self.handle, index, ctypes.byref(state), seq, 16)
+        plugin.sr = int(state.sr) & 0x1F
+        plugin.cells[0] = plugin.sr
+        plugin._dr = int(state.dr) & 0xFFFF
+        plugin._jdr = [int(state.jdr0), int(state.jdr1), int(state.jdr2), int(state.jdr3)]
+        plugin._sequence = [int(seq[i]) & 31 for i in range(int(state.seq_len))]
+        plugin._seq_index = int(state.seq_index)
+        plugin._armed = bool(state.armed)
+        plugin._update_irq_line()
+
+    def _set_cells(self, plugin, index: int) -> None:
+        cells = _cell_array(plugin)
+        self.lib.jig_core_set_cells(self.handle, index, cells, 0 if cells is None else len(cells))
+
+    def _apply_cells(self, plugin, index: int) -> None:
+        count = int(self.lib.jig_core_get_cells(self.handle, index, None, 0))
+        if count <= 0 or not hasattr(plugin, "cells"):
+            if type(plugin).__name__ == "Dwt":
+                self._apply_dwt_words(plugin, index)
+            return
+        arr = (_Cell * count)()
+        got = int(self.lib.jig_core_get_cells(self.handle, index, arr, count))
+        for slot in range(max(got, 0)):
+            plugin.cells[int(arr[slot].off)] = int(arr[slot].val) & 0xFFFFFFFF
+        if type(plugin).__name__ == "Dwt":
+            self._apply_dwt_words(plugin, index)
+
+    def _apply_dwt_words(self, plugin, index: int) -> None:
+        count = int(self.lib.jig_core_get_cells(self.handle, index, None, 0))
+        if count <= 0:
+            return
+        arr = (_Cell * count)()
+        got = int(self.lib.jig_core_get_cells(self.handle, index, arr, count))
+        for slot in range(max(got, 0)):
+            off = int(arr[slot].off)
+            val = int(arr[slot].val) & 0xFFFFFFFF
+            if off in (0, 4):
+                continue
+            if val:
+                plugin.words[off] = val
+            else:
+                plugin.words.pop(off, None)
+
+    def _set_coverage(self, machine) -> None:
+        coverage = machine._coverage_map
+        if coverage is None:
+            self._cov_view = None
+            self.lib.jig_core_set_coverage(self.handle, 0, 0, 0)
+            return
+        self._cov_view = ctypes.c_char.from_buffer(coverage.buf)
+        self.lib.jig_core_set_coverage(
+            self.handle, ctypes.addressof(self._cov_view), coverage.mask, coverage.prev & coverage.mask
+        )
+
+    def _compute_hot(self, machine) -> tuple[bool, bool]:
+        from rehost.blockfast import _uart_needs_python
+
+        hot = False
+        owned = set(self._by_plugin)
+        for method in machine._clock_hooks:
+            plugin = getattr(method, "__self__", None)
+            name = type(plugin).__name__ if plugin is not None else ""
+            if name in ("Tim", "Dwt", "AdcF1") and id(plugin) in owned:
+                continue
+            if name == "I2c" and plugin is not None:
+                cr2 = plugin.cells.get(0x04, 0)
+                if plugin.devices or (cr2 & ((1 << 8) | (1 << 9))):
+                    hot = True
+                continue
+            hot = True
+        if machine._clock_timers:
+            hot = True
+        cmplog = machine._cmplog
+        if machine.config.run.collect_coverage or machine._rx_feed is not None or (cmplog is not None and cmplog.active):
+            hot = True
+        uart_hot = False
+        for plugin in machine._clock_uarts:
+            if id(plugin) in owned:
+                continue
+            if _uart_needs_python(plugin):
+                uart_hot = True
+        return hot, uart_hot
+
+    def _budget(self, machine) -> tuple[int, int]:
+        hook = machine._retire_hook
+        if hook is None:
+            return 0, _UNLIM
+        budget = getattr(hook, "native_span_budget", None)
+        if budget is None:
+            return 1, 0
+        return 0, int(budget()) & _UNLIM
+
+    def _refresh_retire(self, machine) -> None:
+        consumed = int(self.lib.jig_core_take_consumed(self.handle))
+        hook = machine._retire_hook
+        apply = None if hook is None else getattr(hook, "apply_native_span", None)
+        if consumed > 0 and apply is not None:
+            apply(consumed)
+        defer, budget = self._budget(machine)
+        self.lib.jig_core_set_budget(self.handle, budget, defer)
+
+    def _apply_consumed(self, machine) -> None:
+        self._refresh_retire(machine)
+
+    def _drain_trace(self, machine) -> None:
+        from rehost.result import TraceEntry
+
+        total = int(self.lib.jig_core_trace_total(self.handle))
+        count = int(self.lib.jig_core_trace_len(self.handle))
+        machine._trace.clear()
+        machine._trace_total = total
+        kind = ctypes.create_string_buffer(32)
+        addr = ctypes.c_uint32()
+        size = ctypes.c_uint32()
+        value = ctypes.c_uint32()
+        for index in range(count):
+            if self.lib.jig_core_trace_at(self.handle, index, kind, 32, ctypes.byref(addr), ctypes.byref(size), ctypes.byref(value)) != 0:
+                break
+            machine._trace.append(
+                TraceEntry(kind=kind.value.decode(), address=int(addr.value), size=int(size.value), value=int(value.value))
+            )
+
+
+def _claim_kind(plugin) -> str | None:
+    name = type(plugin).__name__
+    module = type(plugin).__module__
+    if name == "Uart":
+        if plugin.serial_devices or plugin._paced:
+            return None
+        return "usart"
+    if name == "GpioF1":
+        if getattr(plugin, "_watch", None):
+            return None
+        return "gpio"
+    if name == "Gpio" and module.endswith("stm32f4"):
+        if getattr(plugin, "_watch", None) or getattr(plugin, "links", None) or getattr(plugin, "lcds", None):
+            return None
+        return "gpio"
+    if name == "RccF1":
+        return "rcc"
+    if name == "Rcc" and module.endswith("stm32f4"):
+        return "rcc"
+    if name == "AdcF1":
+        return "adc"
+    if name == "DmaF1":
+        return "dma"
+    if name == "Tim" and module.endswith("stm32f4"):
+        return "tim"
+    if name == "SysTick":
+        return "systick"
+    if name == "Dwt":
+        return "dwt"
+    return None
+
+
+def _levels(plugin) -> tuple[int, int]:
+    level_set = 0
+    level_bits = 0
+    for pin, level in getattr(plugin, "levels", {}).items():
+        level_set |= 1 << int(pin)
+        if level:
+            level_bits |= 1 << int(pin)
+    return level_set, level_bits
+
+
+def _cell_array(plugin):
+    cells = getattr(plugin, "cells", None)
+    if cells is None and type(plugin).__name__ == "Dwt":
+        cells = {off: val for off, val in getattr(plugin, "words", {}).items()}
+        cells[0] = int(plugin.ctrl)
+        cells[4] = int(plugin.cyccnt)
+    if not cells:
+        return None
+    items = sorted((int(off), int(val) & 0xFFFFFFFF) for off, val in cells.items())
+    arr = (_Cell * len(items))()
+    for index, (off, val) in enumerate(items):
+        arr[index].off = off
+        arr[index].val = val
+    return arr
+
+
+def _reset_code(request) -> int:
+    if request == "AIRCR.SYSRESETREQ":
+        return 1
+    if request == "AIRCR.VECTRESET":
+        return 2
+    return 0
+
+
+def _merge_pages(pages: list[int], page: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for start in pages:
+        if spans and spans[-1][0] + spans[-1][1] == start:
+            base, size = spans[-1]
+            spans[-1] = (base, size + page)
+        else:
+            spans.append((start, page))
+    return spans

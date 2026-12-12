@@ -511,8 +511,9 @@ class UnicornCortexM(CpuBackend):
                 self.uc.mem_read(_SCS_PAGE, 1)
             except UcError as exc:
                 raise BackendError(f"cannot map system control space: {exc}") from exc
-        self.hook_memory_read(self._on_scs_read, _SCS_PAGE, _SCS_PAGE + 0xFFF)
-        self.hook_memory_write(self._on_scs_write, _SCS_PAGE, _SCS_PAGE + 0xFFF)
+        if not getattr(self, "rust_owns_scs", False):
+            self.hook_memory_read(self._on_scs_read, _SCS_PAGE, _SCS_PAGE + 0xFFF)
+            self.hook_memory_write(self._on_scs_write, _SCS_PAGE, _SCS_PAGE + 0xFFF)
         self._scs_ready = True
 
     def snapshot_cpu_state(self) -> dict:

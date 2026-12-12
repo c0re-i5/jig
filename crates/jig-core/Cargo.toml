@@ -1,0 +1,17 @@
+[package]
+name = "jig-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Cortex-M block, coverage, and MMIO core for Jig"
+publish = false
+
+[lib]
+name = "jig_core"
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
