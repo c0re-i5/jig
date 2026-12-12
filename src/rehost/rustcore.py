@@ -47,6 +47,10 @@ class _Bind(ctypes.Structure):
         ("reg_faultmask", ctypes.c_uint32),
         ("reg_pc", ctypes.c_uint32),
         ("gate", ctypes.c_uint64),
+        ("step_gate", ctypes.c_uint64),
+        ("reg_lr", ctypes.c_uint32),
+        ("reg_control", ctypes.c_uint32),
+        ("reg_r0", ctypes.c_uint32),
     ]
 
 
@@ -323,6 +327,13 @@ def load_library():
         ("jig_core_set_budget", [void_p, u64, u32], None),
         ("jig_core_arm", [void_p, u32], None),
         ("jig_core_set_uart_notify", [void_p, u32], None),
+        ("jig_core_set_redirect_cb", [void_p, u64], None),
+        ("jig_core_step_hook", [], u64),
+        ("jig_core_set_idle", [void_p, i32, u64, u32, u64], None),
+        ("jig_core_idle_get", [void_p, ctypes.POINTER(u32), ctypes.POINTER(u64)], None),
+        ("jig_core_idle_halted", [void_p], u32),
+        ("jig_core_exc_counts", [void_p, ctypes.POINTER(u64), ctypes.POINTER(u64)], None),
+        ("jig_core_fault_text", [void_p, ctypes.c_char_p, u32], i32),
         ("jig_core_clear_fast_blocks", [void_p], None),
         ("jig_core_block_pcs", [void_p, ctypes.POINTER(u32), u32], i32),
         ("jig_core_usart_load", [void_p, u32, ctypes.POINTER(_UsartState), ctypes.POINTER(_Cell), ctypes.POINTER(ctypes.c_uint8), u32, ctypes.POINTER(ctypes.c_uint8), u32], i32),
@@ -398,6 +409,8 @@ class RustEngine:
         self._by_plugin: dict[int, int] = {}
         self._callbacks: list = []
         self._cov_view = None
+        self.slow_trips = 0
+        self.defer_used = False
         self._buffers: dict[int, bytearray] = {}
         self._buffer_views: dict[int, ctypes.Array] = {}
         self._blobs: dict[int, bytes] = {}
@@ -433,11 +446,14 @@ class RustEngine:
         from unicorn import UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
         from unicorn.arm_const import (
             UC_ARM_REG_BASEPRI,
+            UC_ARM_REG_CONTROL,
             UC_ARM_REG_FAULTMASK,
+            UC_ARM_REG_LR,
             UC_ARM_REG_MSP,
             UC_ARM_REG_PC,
             UC_ARM_REG_PRIMASK,
             UC_ARM_REG_PSP,
+            UC_ARM_REG_R0,
             UC_ARM_REG_SP,
             UC_ARM_REG_XPSR,
         )
@@ -464,6 +480,10 @@ class RustEngine:
         bind.reg_pc = UC_ARM_REG_PC
         gate = getattr(machine.backend, "_gate_flag", None)
         bind.gate = ctypes.addressof(gate) if gate is not None else 0
+        bind.step_gate = int(getattr(machine.backend, "_step_flag_addr", 0) or 0)
+        bind.reg_lr = UC_ARM_REG_LR
+        bind.reg_control = UC_ARM_REG_CONTROL
+        bind.reg_r0 = UC_ARM_REG_R0
         if self.lib.jig_core_bind(self.handle, ctypes.byref(bind)) != 0:
             raise RuntimeError("jig_core_bind failed")
         self._configure(machine)
@@ -478,7 +498,9 @@ class RustEngine:
         mmio = mmio_t(self._on_mmio)
         step = step_t(self._on_step)
         uart = uart_t(self._on_uart)
-        self._callbacks.extend((slow, mmio, step, uart))
+        redirect_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+        redirect = redirect_t(self._on_redirect)
+        self._callbacks.extend((slow, mmio, step, uart, redirect))
         self.lib.jig_core_set_callbacks(
             self.handle,
             ctypes.cast(slow, ctypes.c_void_p).value or 0,
@@ -487,6 +509,13 @@ class RustEngine:
             ctypes.cast(uart, ctypes.c_void_p).value or 0,
             0,
         )
+        self.lib.jig_core_set_redirect_cb(self.handle, ctypes.cast(redirect, ctypes.c_void_p).value or 0)
+        step_fn = getattr(machine.backend, "_step_fn_addr", 0)
+        if step_fn:
+            hook = int(self.lib.jig_core_step_hook())
+            ctypes.c_uint64.from_address(int(step_fn)).value = hook
+            user = self.handle if isinstance(self.handle, int) else int(self.handle or 0)
+            ctypes.c_uint64.from_address(int(machine.backend._step_user_addr)).value = user
         if self.lib.jig_core_hook_block(self.handle, UC_HOOK_BLOCK) != 0:
             raise RuntimeError("uc_hook_add rejected the rust block hook")
         page = machine.backend.page_size
@@ -645,19 +674,24 @@ class RustEngine:
         self.active = True
         self.trace_on = True
         self._fast_cleared = False
+        self.slow_trips = 0
+        self.defer_used = False
         self.lib.jig_core_arm(self.handle, 1)
         self._configure(machine)
         self._set_coverage(machine)
+        self._arm_idle(machine)
         self._load_cpu(machine)
         self._load_nvic(machine)
         self._load_devices()
+        self._arm_idle(machine)
         hot, uart_hot = self._compute_hot(machine)
         cpu = self._pull_cpu()
         cpu.clock_hot = 1 if hot else 0
         cpu.uart_hot = 1 if uart_hot else 0
         cpu.defer, cpu.retire_budget = self._budget(machine)
         self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
-        self.lib.jig_core_set_uart_notify(self.handle, 1 if machine._retire_hook is not None else 0)
+        owns_idle = _owns_idle(machine)
+        self.lib.jig_core_set_uart_notify(self.handle, 0 if owns_idle else (1 if machine._retire_hook is not None else 0))
         self.lib.jig_core_set_live(self.handle, 1, 0, 0)
 
     def end_run(self) -> None:
@@ -681,6 +715,9 @@ class RustEngine:
             coverage.rebuild_dirty()
         if self.trace_on:
             self._drain_trace(machine)
+        self._publish_fault(machine)
+        if not machine.backend.cpu_fault:
+            self._finish_idle(machine)
         self.trace_on = False
         self.lib.jig_core_arm(self.handle, 0)
         self.active = False
@@ -776,12 +813,15 @@ class RustEngine:
         machine = self._machine()
         if machine is None:
             return
+        self.slow_trips += 1
         if self.shadow_live():
             self._flush_devices()
             self._flush_nvic(machine)
             self._flush_cpu(machine, self._pull_cpu())
         self.lib.jig_core_set_live(self.handle, 0, 1, 1)
+        self._publish_idle(machine)
         machine._on_block(int(address), int(size))
+        self._pull_idle(machine)
         hot, uart_hot = self._compute_hot(machine)
         cpu = self._pull_cpu()
         cpu.clock_hot = 1 if hot else 0
@@ -1182,10 +1222,109 @@ class RustEngine:
         hook = machine._retire_hook
         if hook is None:
             return 0, _UNLIM
+        if _owns_idle(machine):
+            return 0, _UNLIM
         budget = getattr(hook, "native_span_budget", None)
         if budget is None:
+            self.defer_used = True
             return 1, 0
         return 0, int(budget()) & _UNLIM
+
+    def _arm_idle(self, machine) -> None:
+        watch = _exec_quiet(machine._retire_hook)
+        if watch is None:
+            self.lib.jig_core_set_idle(self.handle, -1, 0, 0, 0)
+            return
+        index = self._by_plugin.get(id(watch.uart))
+        if index is None:
+            watch.rust_idle = False
+            self.lib.jig_core_set_idle(self.handle, -1, 0, 0, 0)
+            return
+        self.lib.jig_core_set_idle(
+            self.handle,
+            int(index),
+            int(watch.idle) & _UNLIM,
+            len(watch.uart.tx) & 0xFFFFFFFF,
+            int(watch.quiet) & _UNLIM,
+        )
+        watch.rust_idle = True
+
+    def _publish_idle(self, machine) -> None:
+        watch = _exec_quiet(machine._retire_hook)
+        if watch is None or not getattr(watch, "rust_idle", False):
+            return
+        tx_len = ctypes.c_uint32()
+        quiet = ctypes.c_uint64()
+        self.lib.jig_core_idle_get(self.handle, ctypes.byref(tx_len), ctypes.byref(quiet))
+        watch.tx_len = int(tx_len.value)
+        watch.quiet = int(quiet.value)
+
+    def _pull_idle(self, machine) -> None:
+        watch = _exec_quiet(machine._retire_hook)
+        if watch is None or not getattr(watch, "rust_idle", False):
+            return
+        index = self._by_plugin.get(id(watch.uart))
+        if index is None:
+            return
+        self.lib.jig_core_set_idle(
+            self.handle,
+            int(index),
+            int(watch.idle) & _UNLIM,
+            int(watch.tx_len) & 0xFFFFFFFF,
+            int(watch.quiet) & _UNLIM,
+        )
+
+    def _finish_idle(self, machine) -> None:
+        if not int(self.lib.jig_core_idle_halted(self.handle)):
+            return
+        watch = _exec_quiet(machine._retire_hook)
+        if watch is None:
+            return
+        self._publish_idle(machine)
+        from rehost.result import STATUS_HALTED
+
+        machine.request_stop(
+            STATUS_HALTED,
+            f"uart {watch.uart.name} rx empty and tx quiet for {watch.idle} instructions",
+        )
+
+    def _publish_fault(self, machine) -> None:
+        text = ctypes.create_string_buffer(512)
+        if self.lib.jig_core_fault_text(self.handle, text, 512) != 0:
+            return
+        detail = text.value.decode()
+        if not detail:
+            return
+        backend = machine.backend
+        if not backend.cpu_fault:
+            backend.cpu_fault = detail
+        nvic = getattr(backend, "nvic", None)
+        if nvic is not None and not nvic.fault:
+            nvic.fault = detail
+
+    def _on_redirect(self, kind, pc, _user) -> None:
+        machine = self._machine()
+        if machine is None:
+            return
+        backend = machine.backend
+        kind = int(kind)
+        pc = int(pc) & 0xFFFFFFFF
+        if kind == 1:
+            backend._redirect_pc = pc & ~1
+            return
+        if kind == 2:
+            expected = backend._redirect_pc
+            landed = pc & ~1
+            if expected is None:
+                expected = landed
+            backend.cpu_fault = (
+                "Unicorn dropped the PC write "
+                f"(redirect to {int(expected):#x}, landed at {landed:#x})"
+            )
+            backend._redirect_pc = None
+            backend.stop()
+            return
+        backend._redirect_pc = None
 
     def _refresh_retire(self, machine) -> None:
         consumed = int(self.lib.jig_core_take_consumed(self.handle))
@@ -1216,6 +1355,22 @@ class RustEngine:
             machine._trace.append(
                 TraceEntry(kind=kind.value.decode(), address=int(addr.value), size=int(size.value), value=int(value.value))
             )
+
+
+def _exec_quiet(hook):
+    """The ``_ExecQuiet`` watcher installed as ``on_retired``, if that is the hook."""
+    owner = getattr(hook, "__self__", None)
+    if owner is None or type(owner).__name__ != "_ExecQuiet":
+        return None
+    module = type(owner).__module__
+    if module != "rehost.fuzz" and not module.endswith(".fuzz"):
+        return None
+    return owner
+
+
+def _owns_idle(machine) -> bool:
+    watch = _exec_quiet(machine._retire_hook)
+    return bool(watch is not None and getattr(watch, "rust_idle", False))
 
 
 def _claim_kind(plugin) -> str | None:
