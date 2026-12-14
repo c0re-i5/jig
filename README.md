@@ -14,9 +14,12 @@ Python 3.11 or newer.
 python3 -m pip install -e ".[dev]"
 python3 -m pytest
 jig-emu run --fixture uart-gpio
+cargo test --workspace
+cargo build --release -p jig
+./target/release/jig monitor --help
 ```
 
-`pip install -e .` is enough to run the CLI. The `[dev]` extra adds pytest.
+`pip install -e .` is enough to run the emulator CLI. The `[dev]` extra adds pytest. `jig monitor` is a separate Rust binary in `crates/jig`. It reads an AFL++ output directory and does not need the Python package.
 
 [CI](https://github.com/c0re-i5/jig/actions/workflows/ci.yml) runs that suite on Python 3.11 and 3.12. The job installs Ubuntu `gcc-arm-none-eabi` first, so the STM32F407 boot test compiles `tests/fw/stm32f407` and runs. Without `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`, that test skips. Tests that spawn `qemu-system-arm` or `renode` skip when those binaries are absent. CI does not install them: Renode is not an Ubuntu package, and the QEMU tests stay optional the same way, so a green run is the Unicorn suite plus the ARM boot image.
 
@@ -59,6 +62,8 @@ src/rehost/
   forkserver.py     AFL++ persistent-mode forkserver
   triage.py         fault class, bucket id, crash report
   cli.py
+crates/jig-core/    native block, coverage, and MMIO core (cdylib)
+crates/jig/         `jig monitor`, the AFL++ campaign dashboard
 examples/           fixture sources, the STM32F4 map, a generic F407 board, and the P2IM smoke maps
 tests/              includes tests/fw/stm32f407, a small boot image built with ARM GCC
 ```
@@ -144,6 +149,8 @@ jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
 jig-emu map init /path/to/image.elf -o board.yaml
+jig monitor ./afl-out
+jig monitor --once ./afl-out
 ```
 
 `--firmware` is a file you supply. `--config` is required with it, because the tool will not guess a memory map. `--fixture` selects one of the synthetic programs and, if you omit `--config`, its packaged machine file. The file may be a raw bin, an ELF, or Intel HEX. [Firmware image formats](#firmware-image-formats) is how each one is placed.
@@ -560,6 +567,33 @@ The console script `jig-emu` is a Python entry wrapper. AFL++ may reject that fi
 Without the fuzz shared memory, pass `--input @@` and the child re-reads that file every iteration. With the fuzz region (what current afl-fuzz sets up), `--input` is not the per-case source.
 
 Not in this fuzzer: IJON, the bug-pass map, dictionaries, parallel campaigns, and a corpus-minimization UI. `--cmplog` is the in-process comparison stage above. It is not AFL++ CmpLog shared memory, and it is not symbolic execution.
+
+### Campaign monitor
+
+`jig monitor` is the native view of an AFL++ `-o` directory. It replaces `afl-whatsup`. Point it at the sync directory that holds one subdirectory per `-M` / `-S` worker, or at a single worker directory that contains `fuzzer_stats` next to `queue/`.
+
+```bash
+cargo build --release -p jig
+./target/release/jig monitor afl-out-seeded
+./target/release/jig monitor -i 2 afl-out-seeded
+./target/release/jig monitor --once afl-out-seeded
+./target/release/jig monitor --dead-after 180 --stall-after 1200 afl-out-seeded
+```
+
+The screen refreshes about once a second (`-i` / `--interval`, 0.2 to 3600). `q` or Ctrl-C restores the terminal. `--once` prints one snapshot and exits, for a script. The fields come from each worker's `fuzzer_stats` (AFL++ 4.21c `key : value` lines). Unknown keys are ignored. `bitmap_cvg` may end in `%`.
+
+What the totals mean:
+
+- **Uptime** is the longest worker `run_time`. AFL++ restores that across resume, and `execs_done` is on the same clock.
+- **Cumulative exec/sec** is total executions divided by that uptime. It is not the sum of each worker's `execs_per_sec`. Those are lifetime averages, and adding them overstates a campaign whose workers have not been up for the same time.
+- **Current exec/sec** is the sum of `execs_ps_last_min` for workers that are still running. That field is the last ~60s window.
+- **Average exec/sec** is the mean lifetime rate of those running workers.
+- **Coverage** is the best `bitmap_cvg`. If that key is missing, the worker's `edges_found / total_edges` is used. An average would understate the map.
+- **Pending, crashes, hangs, and cycles** are sums. `saved_crashes` / `saved_hangs` win over a count of files. When those keys are absent, files in `crashes/` and `hangs/` are counted, and `README.txt` is not.
+- **Since find** is the time since the newest `last_find` in the campaign. **Longest dry** is the longest per-worker gap, including `time_wo_finds` from the file.
+- `start_time`, `last_update`, and `last_find` are Unix seconds in AFL++ 4.21c (`gettimeofday`). A stamp below 1e9 is treated as time since boot instead.
+
+A worker is **dead** when `last_update` is older than `--dead-after` (default 180s). AFL++ rewrites `fuzzer_stats` about every 60s (`STATS_UPDATE_SEC`), so a threshold under that flaps. A worker is **stalled** when it is still updating but has not found a path for `--stall-after` (default 1200s) and has been up at least that long. A directory with `fuzzer_setup` and no `fuzzer_stats` yet is **starting**. Workers that appear or disappear between refreshes are picked up on the next read. Dead and stalled rows are colored. A narrow terminal drops the later columns and keeps the name, state, and rates.
 
 ### Harness
 
@@ -1148,6 +1182,7 @@ The shell does not halt. Exit status 3 after 800000 instructions is the cap, wit
 Done:
 
 - Coverage-guided fuzzing. `jig-emu fuzz` runs an in-process campaign, and the same command speaks the AFL++ persistent-mode forkserver when afl-fuzz attaches. See [Fuzzing](#fuzzing).
+- `jig monitor`, a live view of an AFL++ `-o` directory. It reads `fuzzer_stats` from each worker and draws campaign totals plus a per-worker table. `--once` prints a snapshot. See [Campaign monitor](#campaign-monitor).
 - An optional in-process CmpLog stage (`jig-emu fuzz --cmplog`). A shadow run records concrete `CMP`, `CMN`, and flag-setting `SUB` operands, including a load immediately followed by a compare, and tries those bytes back in the input (endian swap, plus or minus one). It is off by default. It is not symbolic execution, and the forkserver does not grow an AFL++ CmpLog map. See [Comparison logging](#comparison-logging).
 - Crash triage. Each crash is classified, deduplicated into a bucket, and written up with the `jig-emu run` command that replays it. `jig-emu triage` rebuilds the reports from an existing `--out` directory. See [Crash triage](#crash-triage).
 - Phase 4 beachhead. UART RX IRQ, the STM32F4-class RCC/FLASH ready-bit template, and a Modbus RTU helper on the existing UART, exercised by the synthetic `modbus-rtu` fixture. See [UART RX interrupt](#uart-rx-interrupt) and [Modbus RTU](#modbus-rtu).

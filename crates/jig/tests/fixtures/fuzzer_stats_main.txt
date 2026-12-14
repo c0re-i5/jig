@@ -1,0 +1,52 @@
+start_time : 1700000000
+last_update : 1700001000
+run_time : 1000
+fuzzer_pid : 4242
+cycles_done : 12
+cycles_wo_finds : 3
+time_wo_finds : 90
+fuzz_time : 800
+calibration_time : 2
+cmplog_time : 0
+sync_time : 40
+trim_time : 5
+execs_done : 500000
+execs_per_sec : 500.00
+execs_ps_last_min : 480.50
+corpus_count : 40
+corpus_favored : 10
+corpus_found : 30
+corpus_imported : 4
+corpus_variable : 1
+max_depth : 3
+cur_item : 7
+pending_favs : 2
+pending_total : 9
+stability : 100.00%
+bitmap_cvg : 18.50%
+saved_crashes : 2
+saved_hangs : 1
+last_find : 1700000900
+last_crash : 1700000800
+last_hang : 1700000700
+execs_since_crash : 100
+exec_timeout : 2000
+slowest_exec_ms : 40
+peak_rss_mb : 128
+cpu_affinity : -1
+edges_found : 12124
+total_edges : 65536
+var_byte_count : 0
+havoc_expansion : 1
+auto_dict_entries : 0
+testcache_size : 0
+testcache_count : 0
+testcache_evict : 0
+afl_banner : fuzz-crash
+afl_version : ++4.21c
+target_mode : persistent shmem_testcase 
+command_line : afl-fuzz -M main -i seeds -o afl-out-seeded -t 2000 -- python -m rehost fuzz --fixture fuzz-crash
+
+total_tmout : 4
+future_field : kept as one value: even with colons
+this line has no colon and must be ignored

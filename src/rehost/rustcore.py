@@ -235,15 +235,36 @@ class _DwtState(ctypes.Structure):
     _fields_ = [("ctrl", ctypes.c_uint32), ("cyccnt", ctypes.c_uint32)]
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
 def _crate_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / "crates" / "jig-core"
+    return _repo_root() / "crates" / "jig-core"
+
+
+def _so_candidates() -> list[Path]:
+    """Release cdylib locations.
+
+    A workspace build writes ``target/release`` at the repo root. A build
+    that ran before the workspace, or with ``--manifest-path`` from a
+    copy of the crate, writes next to ``crates/jig-core``.
+    """
+    override = os.environ.get("JIG_RUST_CORE_LIB")
+    if override:
+        return [Path(override)]
+    name = "libjig_core.so"
+    return [
+        _repo_root() / "target" / "release" / name,
+        _crate_dir() / "target" / "release" / name,
+    ]
 
 
 def _so_path() -> Path:
-    override = os.environ.get("JIG_RUST_CORE_LIB")
-    if override:
-        return Path(override)
-    return _crate_dir() / "target" / "release" / "libjig_core.so"
+    for path in _so_candidates():
+        if path.is_file():
+            return path
+    return _so_candidates()[0]
 
 
 def _build_so() -> bool:
@@ -270,8 +291,8 @@ def _build_so() -> bool:
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", "") or exc
         logger.info("jig-core was not built: %s", detail)
-        return so.exists()
-    return so.exists()
+        return any(path.is_file() for path in _so_candidates())
+    return any(path.is_file() for path in _so_candidates())
 
 
 def load_library():
