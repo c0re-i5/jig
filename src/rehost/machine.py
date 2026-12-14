@@ -219,6 +219,48 @@ class Machine:
         # UART tx bytes observed at the previous reset. A later request with
         # no new byte is part of a silent streak.
         self._reset_tx_mark = 0
+        # Host-side register model for ``inferred`` windows. None when the
+        # map has no such window and ``run.regmodel`` is unset. Not guest
+        # state: snapshot restore does not roll the classes or the cache back.
+        self._regmodel = None
+        self._bind_regmodel()
+
+    def _bind_regmodel(self) -> None:
+        """Install the shared model when a file or an inferred window asks for it."""
+        from rehost.peripherals.inferred import Inferred
+        from rehost.regmodel import RegisterModel, load_model
+
+        inferred = [plugin for plugin in self._peripherals if isinstance(plugin, Inferred)]
+        path = self.config.run.regmodel
+        if path is None and not inferred:
+            return
+        if path:
+            model = load_model(path)
+            model.online = self.config.run.regmodel_online
+        else:
+            model = RegisterModel(arch=self.config.arch, online=self.config.run.regmodel_online)
+        self.attach_regmodel(model)
+
+    def attach_regmodel(self, model, *, online: bool | None = None) -> None:
+        """Bind ``model`` to every ``inferred`` window. Replaces a previous model."""
+        from rehost.peripherals.inferred import Inferred
+
+        inferred = [plugin for plugin in self._peripherals if isinstance(plugin, Inferred)]
+        if not inferred:
+            raise ConfigError(
+                "a register model needs a peripheral: inferred region"
+            )
+        if online is not None:
+            model.online = online
+        model.arch = self.config.arch
+        if self.config.arch.startswith("cortex"):
+            model.bind_code(self._read_half, self._read_low_reg)
+        else:
+            model.consumer_hints = False
+            model.code_reader = None
+        for plugin in inferred:
+            plugin.bind(model)
+        self._regmodel = model
 
     @classmethod
     def from_path(cls, path: str | Path, backend: CpuBackend | None = None) -> Machine:
@@ -435,6 +477,8 @@ class Machine:
         self._reason = None
         self._detail = ""
         self._instructions = 0
+        if self._regmodel is not None:
+            self._regmodel.begin_execution()
         self._trace.clear()
         self._trace_total = 0
         self._coverage.clear()
@@ -1307,6 +1351,9 @@ class Machine:
             return
         peripheral = region.peripheral
         peripheral.last_modeled = True
+        note = getattr(peripheral, "note_context", None)
+        if note is not None:
+            note(self._guest_pc())
         result = peripheral.read(address - region.base, size) & access_mask(size)
         if self.poll.enabled:
             try:
@@ -1356,6 +1403,9 @@ class Machine:
             return
         masked = value & access_mask(size)
         plugin = region.peripheral
+        note = getattr(plugin, "note_context", None)
+        if note is not None:
+            note(self._guest_pc())
         native_fast = (
             self._native is not None and self._native.active and self._native.state.contents.in_fast_block
         )

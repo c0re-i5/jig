@@ -60,6 +60,8 @@ src/rehost/
   coverage.py       AFL++ edge bitmap
   mmio_trace.py     opt-in peripheral MMIO access log
   baseline.py       coverage and throughput artifact for one config
+  regmodel.py       access-pattern register classes and response search
+  regeval.py        classification and coverage measurement on in-repo fixtures
   campaign.py       in-process coverage-guided campaign
   forkserver.py     AFL++ persistent-mode forkserver
   triage.py         fault class, bucket id, crash report
@@ -149,6 +151,9 @@ jig-emu run --backend riscv --fixture uart-gpio-rv32
 jig-emu run --fixture fuzz-echo --input case.bin --snapshot-out after.json
 jig-emu run --config board.yaml --firmware image.bin --mmio-trace trace.mmio
 jig-emu baseline --config board.yaml --firmware image.bin --out baseline.json --execs 20
+jig-emu model classify --mmio-trace trace.mmio --firmware image.bin --out model.yaml
+jig-emu model search --config board.yaml --firmware image.bin --blank-peripherals --out model.yaml
+jig-emu model eval --out regmodel-eval.json
 jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
@@ -158,6 +163,21 @@ jig monitor --once ./afl-out
 ```
 
 `--firmware` is a file you supply. `--config` is required with it, because the tool will not guess a memory map. `--fixture` selects one of the synthetic programs and, if you omit `--config`, its packaged machine file. The file may be a raw bin, an ELF, or Intel HEX. [Firmware image formats](#firmware-image-formats) is how each one is placed.
+
+## Register model
+
+`jig-emu model` builds an inspectable model of peripheral registers from how the guest touches them. It is generic Cortex-M engine behavior: no board profile and no firmware-specific constants. The classes follow the P2IM split (control, status, data), plus hybrid when a register is both written and branched on, and unknown when the trace is too thin. Consumer hints are a short Thumb walk from the load (branch versus a store into a buffer). Array and FIFO tags come from stride and access order. The file format is `jig.regmodel.v1`; see [docs/regmodel.md](docs/regmodel.md).
+
+```bash
+jig-emu run --fixture uart-gpio --mmio-trace uart.mmio
+jig-emu model classify --mmio-trace uart.mmio --fixture uart-gpio --out uart.model.yaml
+jig-emu model search --fixture uart-gpio --blank-peripherals --rounds 4 --out uart.model.yaml
+jig-emu model eval --out regmodel-eval.json
+```
+
+`model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads return 0 until something calls `RegisterModel.set_data_hook`; this pass does not add a second fuzzer input stream. Put `peripheral: inferred` on a window (or pass `--blank-peripherals`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-offline` freezes the classes.
+
+`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, and a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`. It does not download or run external firmware suites.
 
 `--dump 0x20000000:16` prints a hex dump after the run. Repeat the flag for more windows.
 
