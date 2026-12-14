@@ -21,6 +21,7 @@ from rehost.coverage import CoverageMap
 from rehost.fixtures import FIXTURES, build_fixture, fixture_config_path
 from rehost.fixtures.assemble import assemble
 from rehost.fuzz import PersistentHarness
+from rehost.devstate import fit_schedule
 from rehost.grammar import infer_grammar
 from rehost.machine import Machine
 from rehost.mmio_trace import read_trace
@@ -56,6 +57,7 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
         "fixtures": rows,
         "irq_dma": irq_dma_report(),
         "grammar": grammar_report(),
+        "devstate": devstate_report(),
         "notes": [
             "Consumer hints are a short Thumb walk, plus one register copy.",
             "Data-register reads take the current fuzz input, one little-endian "
@@ -72,6 +74,9 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
             "grammar measures frame-parse. A blank or unstructured seed stops "
             "on the first compare. The inferred multi-stream seed passes the "
             "validation compare and halts with more edges. See docs/grammar.md.",
+            "devstate measures scan-gate. Immediate delivery misses the compare "
+            "that sits behind a timer enable. The fitted schedule reaches it. "
+            "See docs/devstate.md.",
         ],
     }
 
@@ -561,6 +566,34 @@ def _policy_row(machine: Machine, result) -> dict[str, Any]:
     if machine.dma_policy.enabled:
         row["transfers"] = machine.dma_policy.summary()["transfers"]
     return row
+
+
+# scan-gate SRAM: flag word, then the data byte the guest stored.
+_SCAN_FLAG = 0x20000000
+_SCAN_SAVED = 0x20000004
+_SCAN_PAYLOAD = bytes.fromhex("a5")
+
+
+def devstate_report() -> dict[str, Any]:
+    """Fit a phase schedule for the in-repo ``scan-gate`` fixture.
+
+    The fitter does not know this name or these addresses. They are only
+    how the measurement checks the guest after the schedule is armed.
+    """
+    machine = Machine.from_fixture("scan-gate")
+    machine.attach_coverage(CoverageMap())
+    try:
+        report = fit_schedule(machine, _SCAN_PAYLOAD)
+        result = machine.run()
+        report["check"] = {
+            "status": result.status,
+            "flag": machine.read_u32(_SCAN_FLAG),
+            "saved_hex": machine.read_memory(_SCAN_SAVED, 1).hex(),
+        }
+    finally:
+        _close_machine(machine)
+    report["fixture"] = "scan-gate"
+    return report
 
 
 def grammar_report() -> dict[str, Any]:

@@ -34,6 +34,7 @@ from rehost.peripherals.stm32f4 import Rcc
 from rehost.peripherals.systick import SysTick
 from rehost.peripherals.timer import Timer
 from rehost.peripherals.uart import Uart
+from rehost.devstate import DeviceState
 from rehost.dmapolicy import DmaPolicy
 from rehost.irqpolicy import IrqPolicy
 from rehost.poll import PollTracker
@@ -233,6 +234,10 @@ class Machine:
         # ``run`` clears the per-execution schedule. Both default off.
         self.irq_policy = IrqPolicy(enabled=config.run.irq_policy)
         self.dma_policy = DmaPolicy(enabled=config.run.dma_policy)
+        # Host-side phases and the schedule that releases input relative to
+        # them. Not guest state: a snapshot does not roll the catalog, the
+        # kept schedule, or a stash back. ``run`` clears one execution.
+        self.devstate = DeviceState(enabled=config.run.devstate)
 
     def _bind_regmodel(self) -> None:
         """Install the shared model when a file or an inferred window asks for it."""
@@ -490,6 +495,7 @@ class Machine:
             self._regmodel.begin_execution()
         self.irq_policy.begin_execution()
         self.dma_policy.begin_execution()
+        self.devstate.begin_execution(self)
         self._trace.clear()
         self._trace_total = 0
         self._coverage.clear()
@@ -857,6 +863,8 @@ class Machine:
             return
         if self._consume_reset_request():
             return
+        if self.devstate.enabled:
+            self.devstate.consider_stash(self)
         if self.irq_policy.enabled:
             self.irq_policy.before_service(self, address)
         # The block's time is credited here, before it runs. A clock that a store inside the block turns on is
@@ -1056,6 +1064,8 @@ class Machine:
             return
         if self._consume_reset_request():
             return
+        if self.devstate.enabled:
+            self.devstate.consider_stash(self)
         if self.irq_policy.enabled:
             self.irq_policy.before_service(self, address)
         self._clock_peripherals()
@@ -1434,6 +1444,8 @@ class Machine:
             plugin.write(address - region.base, size, masked)
         if self.dma_policy.enabled:
             self.dma_policy.on_write(self, address, size, masked)
+        if self.devstate.enabled:
+            self.devstate.on_write(self, address, size, masked)
         if self.poll.enabled:
             self.poll.observe_write(address, size)
         self._record("write", address, size, masked)

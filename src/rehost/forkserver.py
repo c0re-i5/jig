@@ -245,6 +245,14 @@ def _persistent_loop(
     # first -t has to cover it. Later cases restore the snapshot and only
     # pay for one command.
     harness.checkpoint()
+    devstate = getattr(machine, "devstate", None)
+    if devstate is not None and devstate.enabled:
+        # The child is a new process, so the host schedule is fit here, before
+        # afl-fuzz's cases. The probe is the @@ file when one was passed.
+        from rehost.devstate import fit_schedule
+
+        probe = Path(input_path).read_bytes() if input_path else b""
+        fit_schedule(machine, probe)
     triage = TriageStore(out, replay=replay) if out is not None else None
     remaining = persistent_iters
     first = True

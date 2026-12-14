@@ -69,6 +69,7 @@ _RUN_KEYS = {
     "regmodel_online",
     "irq_policy",
     "dma_policy",
+    "devstate",
 }
 _CLOCK_KEYS = {
     "cycles_per_instruction",
@@ -283,6 +284,10 @@ class RunConfig:
     # Inject a DMA-shaped copy when an inferred window is programmed as a
     # channel. Default off.
     dma_policy: bool = False
+    # Observe control writes and timer enables, and when a schedule has been
+    # fit, hold fuzz input and IRQ delivery until that phase. Default off.
+    # The search itself is ``fit_schedule`` / ``jig-emu model devstate``.
+    devstate: bool = False
 
 
 @dataclass
@@ -656,6 +661,7 @@ def _parse_run(value: Any) -> RunConfig:
     regmodel_online = _bool(raw.get("regmodel_online", True), "run.regmodel_online")
     irq_policy = _bool(raw.get("irq_policy", False), "run.irq_policy")
     dma_policy = _bool(raw.get("dma_policy", False), "run.dma_policy")
+    devstate = _bool(raw.get("devstate", False), "run.devstate")
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -673,6 +679,7 @@ def _parse_run(value: Any) -> RunConfig:
         regmodel_online=regmodel_online,
         irq_policy=irq_policy,
         dma_policy=dma_policy,
+        devstate=devstate,
     )
 
 
