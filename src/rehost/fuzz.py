@@ -13,7 +13,8 @@ Input can come from a file, stdin, or an AFL++ shared-memory fuzz region
 AFL++: a little-endian ``u32`` length followed by the testcase bytes.
 
 ``PersistentHarness.exec_one`` restores a checkpoint, applies one testcase,
-and runs. The checkpoint is the reset state, or, when
+and runs. The same bytes are the per-register stream for data-class MMIO
+reads on an attached register model. The checkpoint is the reset state, or, when
 ``fuzz.checkpoint.mode`` is ``banner``, the state after the UART has
 transmitted and gone quiet, or, when it is ``instructions``, the state
 after a fixed number of guest instructions. ``jig-emu fuzz`` drives that
@@ -184,6 +185,14 @@ class FuzzHarness:
             self._apply_uart(blob)
         else:
             raise ConfigError(f"unknown fuzz mode {self.config.mode!r}")
+        # The same testcase feeds data-class MMIO reads. Each data register
+        # has its own cursor from byte 0. A buffer or UART sink may clip
+        # its own copy; the register stream keeps the full testcase.
+        # Classes stay on the model across exec_one restores.
+        model = getattr(self.machine, "_regmodel", None)
+        attach = getattr(model, "attach_input", None)
+        if attach is not None:
+            attach(blob)
 
     def _apply_buffer(self, data: bytes) -> None:
         window = self.config.buffer

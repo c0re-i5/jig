@@ -832,12 +832,25 @@ def _model_eval(args: argparse.Namespace) -> int:
             f"edges {search['before']['edges']} -> {search['after']['edges']}"
         ),
     ]
+    hook = report.get("data_hook")
+    if hook:
+        lines.append(
+            f"data-hook: hand {hook['hand']['status']} {hook['hand']['edges']} edges, "
+            f"inferred {hook['inferred']['status']} {hook['inferred']['edges']} edges "
+            f"(delta {hook['edge_delta']})"
+        )
     for row in report["fixtures"]:
         lines.append(
             f"{row['name']}: hand {row['hand']['status']} {row['hand']['edges']} edges, "
             f"inferred {row['inferred']['status']} {row['inferred']['edges']} edges "
             f"(delta {row['edge_delta']})"
         )
+        probe = row.get("input_probe")
+        if probe:
+            lines.append(
+                f"{row['name']} input: {probe['status']} {probe['edges']} edges "
+                f"(delta {probe['edge_delta']} from the no-input inferred run)"
+            )
     lines.append(f"wrote {args.out}")
     print("\n".join(lines))
     return 0

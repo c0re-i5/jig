@@ -24,12 +24,15 @@ from rehost.fuzz import PersistentHarness
 from rehost.machine import Machine
 from rehost.mmio_trace import read_trace
 from rehost.regmodel import (
+    DATA_STREAM,
     LABELED_CLASSES,
+    LABELED_DATA_INPUT,
     LABELED_SOURCE,
     RegisterModel,
     blank_peripheral_map,
     classify_trace,
     code_reader_from_blob,
+    model_from_dict,
     search_responses,
 )
 from rehost.result import STATUS_HALTED, STATUS_LIMIT
@@ -48,11 +51,18 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
         "schema": EVAL_SCHEMA,
         "classifier": labeled["classifier"],
         "search": labeled["search"],
+        "data_hook": labeled["data_hook"],
         "fixtures": rows,
         "notes": [
-            "Consumer hints are a short Thumb walk, not a taint engine.",
-            "Comparable fixtures do not branch on MMIO, so the hand model and "
-            "the inferred window should halt on the same edges.",
+            "Consumer hints are a short Thumb walk, plus one register copy.",
+            "Data-register reads take the current fuzz input, one little-endian "
+            "cursor per register address. No input returns 0.",
+            "Comparable fixtures do not branch on MMIO. The hand model and the "
+            "inferred window should halt on the same edges, including when a "
+            "testcase is attached to the data stream.",
+            "The labeled program branches on two drained data words. A hand "
+            "register block returns 0 there. The inferred model with the "
+            "testcase takes the longer path, so it halts with more edges.",
             "plant-floor is omitted: its hand model delivers a SysTick interrupt "
             "and a USART receive queue, which this pass does not synthesize.",
         ],
@@ -99,9 +109,15 @@ def _labeled_report() -> dict[str, Any]:
     total = len(LABELED_CLASSES)
     before = _run_labeled(image, search=False)
     after_machine, after_model = _labeled_machine(image)
-    after_machine.attach_coverage(CoverageMap())
-    search = search_responses(after_machine, after_model, rounds=8)
-    after = search["final"]
+    try:
+        after_machine.attach_coverage(CoverageMap())
+        search = search_responses(after_machine, after_model, rounds=8)
+        after = search["final"]
+        data_hook = _labeled_data_hook(image, after_model, plain_edges=after["edges"])
+    finally:
+        close = getattr(after_machine.backend, "close", None)
+        if close is not None:
+            close()
     return {
         "classifier": {
             "program": "labeled-patterns",
@@ -122,6 +138,7 @@ def _labeled_report() -> dict[str, Any]:
             "rounds": search["rounds"],
             "sites": search["sites"],
         },
+        "data_hook": data_hook,
     }
 
 
@@ -152,20 +169,38 @@ def _trace_labeled(image: bytes) -> list:
             close()
 
 
-def _labeled_config(*, peripheral: str) -> dict[str, Any]:
+# Hand model for the labeled program: the status and hybrid polls are
+# stuck at the bit the loop tests, and the data register is fixed at 0.
+# It does not consume a testcase. Offsets match LABELED_SOURCE.
+_HAND_REGISTERS = {
+    "0x0": {"reset": 0, "writable": True},
+    "0x4": {"reset": 0, "writable": False, "read_set": 2},
+    "0x8": {"reset": 0, "writable": False},
+    "0xc": {"reset": 0, "writable": True, "read_set": 1},
+    "0x30": {"reset": 0, "writable": True},
+    "0x34": {"reset": 0, "writable": True},
+    "0x38": {"reset": 0, "writable": True},
+    "0x40": {"reset": 0, "writable": False},
+}
+
+
+def _labeled_config(*, peripheral: str, peripheral_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    region: dict[str, Any] = {
+        "name": "mmio",
+        "base": 0x40000000,
+        "size": 0x100,
+        "perms": "rw",
+        "peripheral": peripheral,
+    }
+    if peripheral_config is not None:
+        region["config"] = peripheral_config
     return {
         "name": "labeled-patterns",
         "arch": "cortex-m",
         "memory": [
             {"name": "flash", "base": 0, "size": 0x1000, "perms": "rx"},
             {"name": "sram", "base": 0x20000000, "size": 0x1000, "perms": "rw"},
-            {
-                "name": "mmio",
-                "base": 0x40000000,
-                "size": 0x100,
-                "perms": "rw",
-                "peripheral": peripheral,
-            },
+            region,
         ],
         "boot": {"mode": "entry", "sp": 0x20001000, "entry": 0},
         "run": {
@@ -223,6 +258,123 @@ def _run_labeled(image: bytes, *, search: bool) -> dict[str, Any]:
             close()
 
 
+def _boot_run(machine: Machine) -> dict[str, Any]:
+    """One execution from a boot checkpoint, with an edge count."""
+    machine.attach_coverage(CoverageMap())
+    harness = PersistentHarness(machine)
+    harness.checkpoint()
+    harness.reset_to_checkpoint()
+    result = machine.run()
+    bitmap = machine._coverage_map.snapshot_bytes()
+    return {
+        "status": result.status,
+        "edges": count_edges(bytes(bitmap)),
+        "instructions": result.instructions,
+        "pc": f"0x{result.pc & ~1:x}",
+    }
+
+
+def _close_machine(machine: Machine) -> None:
+    close = getattr(machine.backend, "close", None)
+    if close is not None:
+        close()
+
+
+def _labeled_data_hook(image: bytes, searched: RegisterModel, *, plain_edges: int) -> dict[str, Any]:
+    """Hand register block versus the searched model fed by the data stream.
+
+    The hand block answers the two polls and returns 0 for the data
+    register, so the guest takes the short branch. The inferred model
+    keeps the responses search cached and fills the data register from
+    ``LABELED_DATA_INPUT``, which takes the longer branch.
+    """
+    hand_machine = Machine(
+        parse_config(
+            _labeled_config(
+                peripheral="register_block",
+                peripheral_config={"registers": _HAND_REGISTERS},
+            )
+        )
+    )
+    hand_machine.load_image(image)
+    try:
+        hand = _boot_run(hand_machine)
+    finally:
+        _close_machine(hand_machine)
+    cloned = model_from_dict(searched.to_dict())
+    cloned.data.reads = 0
+    inferred = Machine(parse_config(_labeled_config(peripheral="inferred")))
+    inferred.load_image(image)
+    inferred.attach_regmodel(cloned, online=True)
+    cloned.attach_input(LABELED_DATA_INPUT)
+    try:
+        fed = _boot_run(inferred)
+    finally:
+        _close_machine(inferred)
+    delta = fed["edges"] - hand["edges"]
+    same = hand["status"] == fed["status"]
+    return {
+        "program": "labeled-patterns",
+        "stream": DATA_STREAM,
+        "input_hex": LABELED_DATA_INPUT.hex(),
+        "hand": {
+            "plugin": "register_block",
+            "status": hand["status"],
+            "edges": hand["edges"],
+            "instructions": hand["instructions"],
+            "pc": hand["pc"],
+        },
+        "inferred_plain": {
+            "edges": plain_edges,
+            "note": "search result with no testcase; data reads return 0",
+        },
+        "inferred": {
+            "status": fed["status"],
+            "edges": fed["edges"],
+            "instructions": fed["instructions"],
+            "pc": fed["pc"],
+            "classes": cloned.summary_counts(),
+            "data_reads": cloned.data.reads,
+        },
+        "same_status": same,
+        "edge_delta": delta,
+        "plain_edge_delta": plain_edges - hand["edges"],
+        "beats_hand": same and hand["status"] == STATUS_HALTED and delta > 0,
+    }
+
+
+# Four bytes, distinct from the labeled magic, for the straight-line fixtures.
+_PROBE_INPUT = b"\x41\x42\x43\x44"
+
+
+def _input_probe(
+    mapping: dict[str, Any],
+    image: bytes,
+    model: RegisterModel,
+    *,
+    baseline_edges: int,
+    baseline_status: str,
+) -> dict[str, Any]:
+    """Re-run a searched model with a testcase attached to the data stream."""
+    cloned = model_from_dict(model.to_dict())
+    machine = Machine(parse_config(mapping))
+    machine.load_image(image)
+    machine.attach_regmodel(cloned, online=True)
+    cloned.attach_input(_PROBE_INPUT)
+    try:
+        row = _boot_run(machine)
+    finally:
+        _close_machine(machine)
+    return {
+        "stream": DATA_STREAM,
+        "input_hex": _PROBE_INPUT.hex(),
+        "status": row["status"],
+        "edges": row["edges"],
+        "same_status": row["status"] == baseline_status,
+        "edge_delta": row["edges"] - baseline_edges,
+    }
+
+
 def _fixture_report(name: str) -> dict[str, Any]:
     if name not in FIXTURES:
         raise KeyError(name)
@@ -258,6 +410,13 @@ def _fixture_report(name: str) -> dict[str, Any]:
     same_status = hand_status == final["status"]
     edge_delta = final["edges"] - hand_row["edges"]
     comparable = name in COMPARABLE_FIXTURES
+    probe = _input_probe(
+        mapping,
+        image,
+        model,
+        baseline_edges=final["edges"],
+        baseline_status=final["status"],
+    )
     return {
         "name": name,
         "comparable": comparable,
@@ -277,6 +436,7 @@ def _fixture_report(name: str) -> dict[str, Any]:
         "same_status": same_status,
         "edge_delta": edge_delta,
         "search_rounds": search["rounds"],
+        "input_probe": probe,
     }
 
 

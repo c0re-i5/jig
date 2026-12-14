@@ -34,27 +34,62 @@ most 32 times, so a poll loop cannot hide a later write.
 **Consumer hints** decode the Thumb load at the trace PC and walk at most
 eight instructions. A flag-setting use of the destination followed by a
 conditional branch, or CBZ/CBNZ on that register, is `branch`. A store of
-that register before the test is `buffer`. The walk is not a taint engine:
-it misses a value that is copied through several registers, and it does not
-run for RV32. Pass `--firmware` or `--fixture` to `model classify` to turn
-hints on. Without code bytes the classifier still uses read/write ratio,
-order, and poll shape, and a read-only poll is called `status`.
+that register before the test is `buffer`. The walk follows the loaded
+value through one register-to-register move (`mov Rd, Rm`, or `movs Rd, Rm`
+which is `lsls Rd, Rm, #0` and does set flags). A second move is not
+followed. The walk is not a taint engine, and it does not run for RV32.
+Pass `--firmware` or `--fixture` to `model classify` to turn hints on.
+Without code bytes the classifier still uses read/write ratio, order, and
+poll shape, and a read-only poll is called `status`.
 
 ## Response policy
 
 | Class | Read | Write |
 | --- | --- | --- |
 | `control` | Last value written to that address, or 0. | Recorded in the plugin. A snapshot restore puts the latch back. |
-| `data` | `RegisterModel.set_data_hook(hook)`. `hook(pc, address, size)` returns an int. The default hook returns 0. | Recorded, and counted. |
+| `data` | The current fuzz testcase, one little-endian cursor per register address. `RegisterModel.set_data_hook(hook)` replaces that stream. No testcase returns 0. | Recorded, and counted. |
 | `status`, `hybrid`, `unknown` | A cached candidate from search, else 0. | Recorded. A branch-consumed read does not return the latch; the cache does. |
 
-The data hook is the extension point for a later fuzzer input. This pass
-does not open a second corpus or a multi-stream mutator.
+Data bytes come from the testcase `jig-emu fuzz` and `jig-emu run --input`
+already apply (file, `@@`, or the in-process campaign). Assignment:
 
-While a run is online (the default), a read whose Thumb hint is `branch`
-is answered from the cache even if earlier accesses looked like control.
-A `buffer` hint is answered from the data hook. `--regmodel-offline` or
-`run.regmodel_online: false` freezes the loaded classes and skips that.
+- Each data-register address has its own cursor, starting at byte 0 of
+  that same testcase.
+- A read of 1, 2, or 4 bytes consumes that many bytes, little-endian.
+  The next read of the same address continues. A different address starts
+  again at byte 0.
+- Bytes past the end of the testcase read as 0.
+- Status, control, hybrid, and unknown reads do not consume a cursor.
+- The cursor rewinds at the start of every execution. Restoring a
+  snapshot does not rewind it and does not roll the model back; `run`
+  rewinds.
+- A buffer or UART sink may clip its own copy at `max_size`. The data
+  stream keeps the full testcase.
+- `set_data_hook(hook)` replaces the stream. `hook(pc, address, size)`
+  returns an int. `None` restores the stream.
+- No testcase, including `--regmodel-offline` with no `--input`, returns 0.
+
+Example, testcase `11 22 33 44 55 66 77 88`:
+
+| Read | Result |
+| --- | --- |
+| `0x40000008` size 4 | `0x44332211`, that register's cursor moves to 4 |
+| `0x4000000C` size 4 | `0x44332211`, its own cursor |
+| `0x40000008` size 4 | `0x88776655` |
+| `0x40000008` size 4 | `0` |
+
+This is not a multi-stream mutator. One testcase is shared; the cursors
+only choose which bytes a given data register sees.
+
+While a run is online (the default), accesses update the counts and the
+label. A read whose Thumb hint is `branch` is answered from the cache
+even if earlier accesses looked like control. A `buffer` hint is answered
+from the data stream. The same `(address, pc, op)` is counted at most 32
+times, including across executions in one process, and that cap is stored
+in the model file so a later campaign does not count the poll again.
+`--regmodel-offline` or `run.regmodel_online: false` freezes the loaded
+classes and skips new counts. Data reads still consume a testcase when
+one is applied.
 
 The response cache key is `(pc, register, context)`. `context` is the
 previous MMIO access's PC shifted right by 4, and 0 before the first
@@ -100,12 +135,17 @@ On `run`, `fuzz`, and `baseline`:
 
 ```bash
 jig-emu run --config board.yaml --firmware image.bin --regmodel model.yaml --regmodel-out model.yaml
+jig-emu fuzz --config board.yaml --firmware image.bin --regmodel model.yaml --regmodel-out model.yaml --out campaign --max-execs 1000
 ```
 
 `--regmodel-offline` freezes classes. `--regmodel-out` writes the model
-after an in-process run, including online updates. `run.regmodel` and
+after an in-process run or campaign, including online updates and the
+execution count. The model object stays on the host: it is not inside
+`Machine.snapshot`, so a fuzz restore keeps the classes and the cache
+and the next testcase replaces the data stream. `run.regmodel` and
 `run.regmodel_online` are the machine-file forms. `--regmodel` overrides
-the path.
+the path. The window still has to be `peripheral: inferred` (or the
+search command's `--blank-peripherals`, which does not edit the file).
 
 ## Schema `jig.regmodel.v1`
 
@@ -116,6 +156,13 @@ schema: jig.regmodel.v1
 arch: cortex-m
 online: true
 consumer_hints: true
+executions: 3
+data_reads: 4
+data_stream:
+  kind: per-register
+  endian: little
+  source: fuzz-input
+  when_absent: zero
 summary:
   registers: 1
   counts:
@@ -167,9 +214,13 @@ search:
 ```
 
 `policy.kind` is `absorb` (control, `read_back: true`), `data`
-(`hook: pending`), or `respond`. `last_write` is informational when the
+(`hook: pending`, `stream: per-register`), or `respond`. `pending` means
+the file does not contain the bytes. The engine reads them from the
+current testcase, or returns 0. `last_write` is informational when the
 trace contained a store. Loading a model does not preload guest latches
-from it. `search` is present after `model search` and is kept on reload.
+from it, and it does not preload a testcase. `read_pcs`, `write_pcs`,
+`caps`, and `executions` are restored so online learning and the poll cap
+continue. `search` is present after `model search` and is kept on reload.
 
 ## Evaluation
 
@@ -191,9 +242,19 @@ The report is `jig.regmodel.eval.v1`.
   hits the instruction cap. After search it should halt, with more edges.
 - **Fixtures.** `uart-gpio` and `fuzz-echo`, hand plugins versus
   `--blank-peripherals`. Those programs do not branch on MMIO, so both
-  paths should halt with the same edge count. `plant-floor` is not in the
-  default set: the hand model injects a SysTick interrupt and a USART
-  receive queue, and this pass does not synthesize either.
+  paths should halt with the same edge count. A second run attaches a
+  four-byte testcase to the data stream; the edge count should still
+  match that inferred run. `plant-floor` is not in the default set: the
+  hand model injects a SysTick interrupt and a USART receive queue, and
+  this pass does not synthesize either.
+- **Data hook.** The labeled program stores four words from one data
+  register and then compares the first two with `0x41` and `0x42`. The
+  hand side is a `register_block` whose status and hybrid bits are stuck
+  at the polled value and whose data register is 0, so the guest takes
+  the short branch. The inferred side reuses the searched cache and feeds
+  `41 00 00 00 42 00 00 00` through the per-register stream, so the guest
+  takes the longer branch. Both should halt. The inferred run should
+  have more edges. `data_hook.beats_hand` records that.
 
 `--fixture` on `model eval` repeats. Passing a fixture outside the two
 comparable programs still runs the comparison and sets `comparable` from
@@ -207,17 +268,22 @@ the default list.
   mid-instruction inside a Unicorn hook.
 - Returning 0 is a safe default when no candidate is valid. An invalid
   winner is not installed; the site is not retried in later rounds.
-- Online classification can move a label as more accesses arrive. Freeze
-  it with `run.regmodel_online: false` when replaying a finished model.
+- Online classification can move a label as more accesses arrive, including
+  during `fuzz` and `run`. Freeze it with `run.regmodel_online: false`
+  when replaying a finished model. Freezing does not disable the data
+  stream.
 - `inferred` marks its reads modeled, so the existing poll satisfier does
   not overwrite a response the search is scoring. Leave a window
   `unimplemented` if you want that satisfier instead.
+- A byte and a word at the same address share one data cursor because
+  they are one register. A byte at the next address is a different cursor.
 
 ## Follow-ups
 
-- Feed the data hook from a fuzzer input without building a multi-stream
-  mutator in the classifier.
-- Richer consumer hints when the value moves through another register
-  before the branch or the store.
 - Per-bit responses, write-1-to-clear, and FIFO pop versus level status.
+- A value that moves through more than one register before the branch or
+  the store.
+- Interrupts and DMA.
+- A grammar or multi-stream mutator. The data hook is one testcase with
+  per-register cursors, not a separate corpus per register.
 - External P2IM and µEmu images, still out of scope for this tree.
