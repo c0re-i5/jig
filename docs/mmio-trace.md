@@ -71,3 +71,6 @@ C hook does not publish the block's PC list.
 `rehost.mmio_trace.parse_trace` and `read_trace` decode the file.
 `MmioAccess.as_dict` is the one-record JSON object (`kind`, `insn`, `pc`,
 `addr`, `value`, `width`, or `kind: mark` / `seq`).
+
+`jig-emu model classify` reads this log and writes a register model.
+See [regmodel.md](regmodel.md).

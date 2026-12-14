@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.add_argument("--snapshot-out", help="Write a JSON snapshot after the run")
     _add_mmio_trace(run)
+    _add_regmodel(run)
     run.add_argument(
         "--dump",
         action="append",
@@ -164,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         "AFL++ forkserver is attached.",
     )
     _add_mmio_trace(fuzz)
+    _add_regmodel(fuzz)
     fuzz.add_argument("-v", "--verbose", action="store_true")
 
     triage = sub.add_parser(
@@ -195,7 +197,72 @@ def main(argv: list[str] | None = None) -> int:
         help="Fuzz input applied before each execution. Requires a fuzz: section.",
     )
     _add_mmio_trace(baseline)
+    _add_regmodel(baseline)
     baseline.add_argument("-v", "--verbose", action="store_true")
+
+    model = sub.add_parser(
+        "model",
+        help="Classify MMIO registers and search read responses",
+    )
+    model_sub = model.add_subparsers(dest="model_cmd", required=True)
+    classify = model_sub.add_parser(
+        "classify",
+        help="Label registers in a JIGMMIO1 trace and write a model file",
+    )
+    classify.add_argument("--mmio-trace", required=True, metavar="PATH", help="JIGMMIO1 log to read")
+    classify.add_argument("--out", required=True, help="Model file to write (.yaml, .yml, or .json)")
+    classify.add_argument(
+        "--firmware",
+        help="Raw, ELF32, or Intel HEX image used to decode Thumb consumer hints",
+    )
+    classify.add_argument(
+        "--code-base",
+        default="0",
+        help="Guest address of byte 0 of a raw --firmware image (default: 0). Ignored for ELF and HEX.",
+    )
+    classify.add_argument(
+        "--fixture",
+        choices=list_fixtures(),
+        help="Use a built-in fixture image for consumer hints instead of --firmware",
+    )
+    classify.add_argument(
+        "--arch",
+        default="cortex-m",
+        help="Recorded in the model. Consumer hints run only for cortex-m (default).",
+    )
+    search = model_sub.add_parser(
+        "search",
+        help="Restore-driven search for status, hybrid, and unknown read responses",
+    )
+    _add_machine_source(search)
+    search.add_argument("--model", help="Existing model to extend. Default: an empty online model.")
+    search.add_argument("--out", required=True, help="Model file to write (.yaml, .yml, or .json)")
+    search.add_argument(
+        "--blank-peripherals",
+        action="store_true",
+        help="Serve every peripheral window with the inferred model instead of the hand-written plugin",
+    )
+    search.add_argument(
+        "--rounds",
+        type=int,
+        default=8,
+        help="How many unsettled registers to search (default: 8).",
+    )
+    _add_mmio_trace(search)
+    search.add_argument("-v", "--verbose", action="store_true")
+    evaluate = model_sub.add_parser(
+        "eval",
+        help="Measure classification and coverage on in-repo Cortex-M fixtures",
+    )
+    evaluate.add_argument("--out", required=True, help="Report to write (.json or .yaml)")
+    evaluate.add_argument(
+        "--fixture",
+        action="append",
+        choices=list_fixtures(),
+        dest="fixtures",
+        help="Fixture to compare. Repeatable. Default: uart-gpio and fuzz-echo.",
+    )
+    evaluate.add_argument("-v", "--verbose", action="store_true")
 
     plugins = sub.add_parser("plugins", help="List MMIO plugins and CPU backends")
     plugins.add_argument("-v", "--verbose", action="store_true")
@@ -274,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
             return _triage(args)
         if args.cmd == "baseline":
             return _baseline(args)
+        if args.cmd == "model":
+            return _model(args)
         return _run(args)
     except RehostError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -300,6 +369,7 @@ def _plugins() -> int:
         "register_block": "config-defined 32-bit registers, with optional follow bits",
         "bitband": "Cortex-M bit-band alias onto a target address",
         "unimplemented": "log the access and return read_default",
+        "inferred": "access-pattern register model (control, status, data, hybrid)",
     }
     for name in available_plugins():
         print(f"  {name:<16} {described.get(name, '')}")
@@ -354,6 +424,34 @@ def _fixtures() -> int:
     for name in list_fixtures():
         print(f"{name:<12} {fixture_summary(name)}")
     return 0
+
+
+def _add_regmodel(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--regmodel",
+        metavar="PATH",
+        help=(
+            "Load a jig.regmodel.v1 file and serve inferred peripheral windows from it. "
+            "Requires at least one peripheral: inferred region. "
+            "Schema: docs/regmodel.md."
+        ),
+    )
+    parser.add_argument(
+        "--regmodel-out",
+        metavar="PATH",
+        help="Write the register model after the run, including online updates and any cache.",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--regmodel-online",
+        action="store_true",
+        help="Keep reclassifying inferred registers during this run (the default).",
+    )
+    group.add_argument(
+        "--regmodel-offline",
+        action="store_true",
+        help="Freeze loaded classes and the response cache for this run.",
+    )
 
 
 def _add_mmio_trace(parser: argparse.ArgumentParser) -> None:
@@ -447,6 +545,7 @@ def _machine_from_args(args: argparse.Namespace) -> Machine:
     trace = getattr(args, "mmio_trace", None)
     if trace:
         machine.config.run.mmio_trace = str(Path(trace))
+    _apply_regmodel_args(machine, args)
     if machine.config.run.timeout_ms == 0 and machine.config.run.max_instructions == 0:
         raise RehostError("set a timeout or an instruction limit so the run cannot hang")
     return machine
@@ -508,6 +607,7 @@ def _fuzz(args: argparse.Namespace) -> int:
         cmplog=args.cmplog,
     )
     print(campaign.run().format())
+    _write_regmodel_out(machine, args)
     return 0
 
 
@@ -541,6 +641,208 @@ def _triage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _apply_regmodel_args(machine: Machine, args: argparse.Namespace) -> None:
+    """Honor ``--regmodel`` and the online/offline switches. No flags is a no-op."""
+    path = getattr(args, "regmodel", None)
+    online_flag = bool(getattr(args, "regmodel_online", False))
+    offline_flag = bool(getattr(args, "regmodel_offline", False))
+    if not path and not online_flag and not offline_flag:
+        return
+    if path:
+        from rehost.regmodel import load_model
+
+        model = load_model(path)
+        online = machine.config.run.regmodel_online
+        if online_flag:
+            online = True
+        if offline_flag:
+            online = False
+        machine.attach_regmodel(model, online=online)
+        return
+    if machine._regmodel is None:
+        raise RehostError(
+            "--regmodel-online and --regmodel-offline need an inferred peripheral or --regmodel"
+        )
+    machine._regmodel.online = online_flag and not offline_flag
+
+
+def _write_regmodel_out(machine: Machine, args: argparse.Namespace) -> None:
+    dest = getattr(args, "regmodel_out", None)
+    if not dest:
+        return
+    model = getattr(machine, "_regmodel", None)
+    if model is None:
+        raise RehostError("--regmodel-out needs an inferred peripheral or --regmodel")
+    from rehost.regmodel import save_model
+
+    save_model(model, dest)
+    print(f"wrote {dest}", file=sys.stderr)
+
+
+def _model(args: argparse.Namespace) -> int:
+    if args.model_cmd == "classify":
+        return _model_classify(args)
+    if args.model_cmd == "search":
+        return _model_search(args)
+    if args.model_cmd == "eval":
+        return _model_eval(args)
+    raise RehostError(f"unknown model command {args.model_cmd}")
+
+
+def _model_classify(args: argparse.Namespace) -> int:
+    from rehost.mmio_trace import read_trace
+    from rehost.regmodel import classify_trace, code_reader_from_blob, save_model
+
+    if args.fixture and args.firmware:
+        raise RehostError("model classify accepts --fixture or --firmware, not both")
+    records = read_trace(args.mmio_trace)
+    reader = None
+    arch = args.arch
+    source: dict[str, object] = {"trace": str(Path(args.mmio_trace))}
+    if args.fixture:
+        from rehost.fixtures import FIXTURES, build_fixture
+
+        spec = FIXTURES[args.fixture]
+        source["fixture"] = args.fixture
+        if spec.get("isa") == "rv32":
+            arch = "riscv"
+        else:
+            base = int(spec.get("base", "0"), 0)
+            reader = code_reader_from_blob(build_fixture(args.fixture), base)
+            arch = "cortex-m"
+            source["code_base"] = base
+    elif args.firmware:
+        blob = _read_user_image(args.firmware)
+        try:
+            base = int(str(args.code_base), 0)
+        except ValueError as exc:
+            raise RehostError(f"--code-base must be an integer, got {args.code_base!r}") from exc
+        reader = code_reader_from_blob(blob, base)
+        source["firmware"] = str(Path(args.firmware))
+        source["code_base"] = base
+    model = classify_trace(records, code_reader=reader, arch=arch, source=source)
+    save_model(model, args.out)
+    counts = model.summary_counts()
+    print(
+        "\n".join(
+            [
+                f"registers: {sum(counts.values())}",
+                f"control: {counts['control']}",
+                f"status: {counts['status']}",
+                f"data: {counts['data']}",
+                f"hybrid: {counts['hybrid']}",
+                f"unknown: {counts['unknown']}",
+                f"consumer_hints: {str(model.consumer_hints).lower()}",
+                f"wrote {args.out}",
+            ]
+        )
+    )
+    return 0
+
+
+def _model_search(args: argparse.Namespace) -> int:
+    from rehost.regmodel import load_model, save_model, search_responses
+
+    if args.rounds < 1:
+        raise RehostError("--rounds must be >= 1")
+    machine = _model_search_machine(args)
+    try:
+        if args.model:
+            machine.attach_regmodel(load_model(args.model), online=True)
+        if machine._regmodel is None:
+            raise RehostError(
+                "model search needs a peripheral: inferred region, or --blank-peripherals"
+            )
+        report = search_responses(machine, machine._regmodel, rounds=args.rounds)
+        save_model(machine._regmodel, args.out)
+    finally:
+        close = getattr(machine.backend, "close", None)
+        if close is not None:
+            close()
+    final = report["final"]
+    print(
+        "\n".join(
+            [
+                f"rounds: {report['rounds']}",
+                f"sites: {len(report['sites'])}",
+                f"status: {final['status']}",
+                f"edges: {final['edges']}",
+                f"pc: {final['pc']}",
+                f"instructions: {final['instructions']}",
+                f"wrote {args.out}",
+            ]
+        )
+    )
+    return 0
+
+
+def _model_search_machine(args: argparse.Namespace) -> Machine:
+    if not args.blank_peripherals:
+        return _machine_from_args(args)
+    from rehost.config import parse_config
+    from rehost.regmodel import blank_peripheral_map
+
+    mapping, image = _mapping_and_image(args)
+    machine = Machine(parse_config(blank_peripheral_map(mapping)))
+    machine.load_image(image)
+    if args.timeout_ms is not None:
+        if args.timeout_ms < 0:
+            raise RehostError("--timeout-ms must be >= 0")
+        machine.config.run.timeout_ms = args.timeout_ms
+    if args.max_instructions is not None:
+        if args.max_instructions < 0:
+            raise RehostError("--max-instructions must be >= 0")
+        machine.config.run.max_instructions = args.max_instructions
+    if args.mmio_trace:
+        machine.config.run.mmio_trace = str(Path(args.mmio_trace))
+    if machine.config.run.timeout_ms == 0 and machine.config.run.max_instructions == 0:
+        raise RehostError("set a timeout or an instruction limit so the run cannot hang")
+    return machine
+
+
+def _mapping_and_image(args: argparse.Namespace) -> tuple[dict, bytes]:
+    from rehost.config import read_config_mapping
+    from rehost.fixtures import build_fixture, fixture_config_path
+
+    if args.firmware and not args.config:
+        raise RehostError("--firmware requires --config (the tool does not guess a memory map)")
+    if args.fixture and not args.config:
+        return read_config_mapping(fixture_config_path(args.fixture)), build_fixture(args.fixture)
+    mapping = read_config_mapping(args.config)
+    if args.fixture:
+        return mapping, build_fixture(args.fixture)
+    path = Path(args.firmware)
+    if not path.is_file():
+        raise RehostError(f"firmware image not found: {path}")
+    return mapping, path.read_bytes()
+
+
+def _model_eval(args: argparse.Namespace) -> int:
+    from rehost.regeval import COMPARABLE_FIXTURES, evaluate, write_evaluation
+
+    names = tuple(args.fixtures) if args.fixtures else COMPARABLE_FIXTURES
+    report = evaluate(fixtures=names)
+    write_evaluation(args.out, report)
+    clf = report["classifier"]
+    search = report["search"]
+    lines = [
+        f"accuracy: {clf['accuracy']:.3f} ({clf['correct']}/{clf['total']})",
+        (
+            f"labeled: {search['before']['status']} -> {search['after']['status']} "
+            f"edges {search['before']['edges']} -> {search['after']['edges']}"
+        ),
+    ]
+    for row in report["fixtures"]:
+        lines.append(
+            f"{row['name']}: hand {row['hand']['status']} {row['hand']['edges']} edges, "
+            f"inferred {row['inferred']['status']} {row['inferred']['edges']} edges "
+            f"(delta {row['edge_delta']})"
+        )
+    lines.append(f"wrote {args.out}")
+    print("\n".join(lines))
+    return 0
+
+
 def _baseline(args: argparse.Namespace) -> int:
     from rehost.baseline import capture_baseline, sha256_hex, write_baseline
 
@@ -564,6 +866,7 @@ def _baseline(args: argparse.Namespace) -> int:
         if close is not None:
             close()
     write_baseline(args.out, record)
+    _write_regmodel_out(machine, args)
     print(
         "\n".join(
             [
@@ -651,6 +954,7 @@ def _run(args: argparse.Namespace) -> int:
         )
         if args.snapshot_out:
             machine.snapshot().write_json(args.snapshot_out)
+        _write_regmodel_out(machine, args)
         return result.exit_code()
     finally:
         close = getattr(machine.backend, "close", None)

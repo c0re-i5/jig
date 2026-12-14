@@ -7,6 +7,7 @@ from rehost.peripherals.base import Peripheral
 from rehost.peripherals.bitband import Bitband
 from rehost.peripherals.dwt import Dwt  # noqa: F401  (plugin registration)
 from rehost.peripherals.gpio import Gpio
+from rehost.peripherals.inferred import Inferred
 from rehost.peripherals.register_block import RegisterBlock
 from rehost.peripherals.registry import available_plugins, create_peripheral, register
 from rehost.peripherals.systick import SysTick
@@ -17,6 +18,7 @@ from rehost.peripherals.unimplemented import Unimplemented
 __all__ = [
     "Bitband",
     "Gpio",
+    "Inferred",
     "Peripheral",
     "RegisterBlock",
     "SysTick",

@@ -65,6 +65,8 @@ _RUN_KEYS = {
     "svc_nop",
     "block_rejoin",
     "execution",
+    "regmodel",
+    "regmodel_online",
 }
 _CLOCK_KEYS = {
     "cycles_per_instruction",
@@ -267,6 +269,12 @@ class RunConfig:
     block_rejoin: bool = False
     # Path of an opt-in peripheral MMIO trace. None leaves the log off.
     mmio_trace: str | None = None
+    # Access-pattern model applied to ``inferred`` peripheral windows.
+    # None leaves those windows on an empty model that learns during the run.
+    regmodel: str | None = None
+    # When false, a loaded model keeps its classes and cache and does not
+    # reclassify from new accesses. Default is on.
+    regmodel_online: bool = True
 
 
 @dataclass
@@ -431,8 +439,12 @@ class MachineConfig:
     seeds: tuple[tuple[int, bytes], ...] = ()
 
 
-def load_config(path: str | Path) -> MachineConfig:
-    """Read ``.yaml``, ``.yml``, or ``.toml``."""
+def read_config_mapping(path: str | Path) -> Any:
+    """Decode a machine file to the mapping ``parse_config`` accepts.
+
+    YAML, JSON-looking mistakes, and TOML errors name the file. This does
+    not validate keys; ``load_config`` does that.
+    """
     file = Path(path)
     if not file.is_file():
         raise ConfigError(f"config not found: {file}")
@@ -451,6 +463,13 @@ def load_config(path: str | Path) -> MachineConfig:
         raise ConfigError(f"{file}: invalid TOML: {exc}") from exc
     if data is None:
         raise ConfigError(f"{file} is empty")
+    return data
+
+
+def load_config(path: str | Path) -> MachineConfig:
+    """Read ``.yaml``, ``.yml``, or ``.toml``."""
+    file = Path(path)
+    data = read_config_mapping(file)
     try:
         return parse_config(data)
     except ConfigError as exc:
@@ -625,6 +644,8 @@ def _parse_run(value: Any) -> RunConfig:
         raise ConfigError("run.execution must be 'instruction' or 'block'")
     block_rejoin = _bool(raw.get("block_rejoin", False), "run.block_rejoin")
     mmio_trace = _parse_mmio_trace(raw.get("mmio_trace", None))
+    regmodel = _parse_regmodel(raw.get("regmodel", None))
+    regmodel_online = _bool(raw.get("regmodel_online", True), "run.regmodel_online")
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -638,6 +659,8 @@ def _parse_run(value: Any) -> RunConfig:
         execution=execution,
         block_rejoin=block_rejoin,
         mmio_trace=mmio_trace,
+        regmodel=regmodel,
+        regmodel_online=regmodel_online,
     )
 
 
@@ -648,6 +671,15 @@ def _parse_mmio_trace(value: Any) -> str | None:
     if isinstance(value, str) and value:
         return value
     raise ConfigError("run.mmio_trace must be a path, false, or omitted")
+
+
+def _parse_regmodel(value: Any) -> str | None:
+    """A path loads a register model. ``false`` and omission leave it unset."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, str) and value:
+        return value
+    raise ConfigError("run.regmodel must be a path, false, or omitted")
 
 
 def _parse_cpu(value: Any, *, arch: str) -> str | None:
