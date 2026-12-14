@@ -34,6 +34,8 @@ from rehost.peripherals.stm32f4 import Rcc
 from rehost.peripherals.systick import SysTick
 from rehost.peripherals.timer import Timer
 from rehost.peripherals.uart import Uart
+from rehost.dmapolicy import DmaPolicy
+from rehost.irqpolicy import IrqPolicy
 from rehost.poll import PollTracker
 from rehost.result import (
     STATUS_FAULT,
@@ -225,6 +227,12 @@ class Machine:
         # the data-stream cursors back. ``run`` rewinds those cursors.
         self._regmodel = None
         self._bind_regmodel()
+        # Host-side IRQ and DMA policy. Not guest state: a snapshot restore
+        # does not roll back which lines were kept or rejected, and it does
+        # not rewind a DMA transfer that already completed in this process.
+        # ``run`` clears the per-execution schedule. Both default off.
+        self.irq_policy = IrqPolicy(enabled=config.run.irq_policy)
+        self.dma_policy = DmaPolicy(enabled=config.run.dma_policy)
 
     def _bind_regmodel(self) -> None:
         """Install the shared model when a file or an inferred window asks for it."""
@@ -480,6 +488,8 @@ class Machine:
         self._instructions = 0
         if self._regmodel is not None:
             self._regmodel.begin_execution()
+        self.irq_policy.begin_execution()
+        self.dma_policy.begin_execution()
         self._trace.clear()
         self._trace_total = 0
         self._coverage.clear()
@@ -538,7 +548,9 @@ class Machine:
             else:
                 self._reason = STATUS_HALTED
                 self._detail = "reached until address"
-        return self._make_result()
+        result = self._make_result()
+        self.irq_policy.finish(result)
+        return result
 
     def snapshot(self) -> Snapshot:
         """Capture registers, savable RAM, and peripheral plugin state."""
@@ -845,6 +857,8 @@ class Machine:
             return
         if self._consume_reset_request():
             return
+        if self.irq_policy.enabled:
+            self.irq_policy.before_service(self, address)
         # The block's time is credited here, before it runs. A clock that a store inside the block turns on is
         # caught up by ``_on_write`` with the number of instructions left in this block.
         self._fast_pcs = pcs
@@ -1042,6 +1056,8 @@ class Machine:
             return
         if self._consume_reset_request():
             return
+        if self.irq_policy.enabled:
+            self.irq_policy.before_service(self, address)
         self._clock_peripherals()
         effect = self.backend.service_interrupts(address, size)
         if effect == STOP or self.backend.cpu_fault:
@@ -1416,6 +1432,8 @@ class Machine:
             self._catch_up_started_clock(plugin, was_active)
         else:
             plugin.write(address - region.base, size, masked)
+        if self.dma_policy.enabled:
+            self.dma_policy.on_write(self, address, size, masked)
         if self.poll.enabled:
             self.poll.observe_write(address, size)
         self._record("write", address, size, masked)
@@ -1443,6 +1461,8 @@ class Machine:
         index = cur ^ self._edge_prev
         self._edge_prev = cur >> 1
         self._recent_edges.append(index)
+        if self.irq_policy.enabled:
+            self.irq_policy.note_retired(self, address)
 
     def _on_unmapped(self, access: MemAccess) -> bool:
         if access.kind == "fetch_unmapped":

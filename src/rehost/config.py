@@ -67,6 +67,8 @@ _RUN_KEYS = {
     "execution",
     "regmodel",
     "regmodel_online",
+    "irq_policy",
+    "dma_policy",
 }
 _CLOCK_KEYS = {
     "cycles_per_instruction",
@@ -275,6 +277,12 @@ class RunConfig:
     # When false, a loaded model keeps its classes and cache and does not
     # reclassify from new accesses. Default is on.
     regmodel_online: bool = True
+    # Pend external IRQs the guest enables when it waits. Default off, so a
+    # hand-written UART or SysTick model is the only source of those lines.
+    irq_policy: bool = False
+    # Inject a DMA-shaped copy when an inferred window is programmed as a
+    # channel. Default off.
+    dma_policy: bool = False
 
 
 @dataclass
@@ -646,6 +654,8 @@ def _parse_run(value: Any) -> RunConfig:
     mmio_trace = _parse_mmio_trace(raw.get("mmio_trace", None))
     regmodel = _parse_regmodel(raw.get("regmodel", None))
     regmodel_online = _bool(raw.get("regmodel_online", True), "run.regmodel_online")
+    irq_policy = _bool(raw.get("irq_policy", False), "run.irq_policy")
+    dma_policy = _bool(raw.get("dma_policy", False), "run.dma_policy")
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -661,6 +671,8 @@ def _parse_run(value: Any) -> RunConfig:
         mmio_trace=mmio_trace,
         regmodel=regmodel,
         regmodel_online=regmodel_online,
+        irq_policy=irq_policy,
+        dma_policy=dma_policy,
     )
 
 

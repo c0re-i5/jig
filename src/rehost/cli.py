@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--snapshot-out", help="Write a JSON snapshot after the run")
     _add_mmio_trace(run)
     _add_regmodel(run)
+    _add_irq_dma(run)
     run.add_argument(
         "--dump",
         action="append",
@@ -166,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     _add_mmio_trace(fuzz)
     _add_regmodel(fuzz)
+    _add_irq_dma(fuzz)
     fuzz.add_argument("-v", "--verbose", action="store_true")
 
     triage = sub.add_parser(
@@ -426,6 +428,27 @@ def _fixtures() -> int:
     return 0
 
 
+def _add_irq_dma(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--irq-policy",
+        action="store_true",
+        help=(
+            "Pend external IRQs the guest enables, at WFI/WFE, an idle loop, "
+            "or a fixed instruction delay after the enable write. "
+            "Off unless this flag or run.irq_policy is set. See docs/irq-dma.md."
+        ),
+    )
+    parser.add_argument(
+        "--dma-policy",
+        action="store_true",
+        help=(
+            "When a peripheral window is programmed like a DMA channel, "
+            "copy memory-to-memory or fill the buffer from the fuzz input. "
+            "Off unless this flag or run.dma_policy is set. See docs/irq-dma.md."
+        ),
+    )
+
+
 def _add_regmodel(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--regmodel",
@@ -546,6 +569,12 @@ def _machine_from_args(args: argparse.Namespace) -> Machine:
     if trace:
         machine.config.run.mmio_trace = str(Path(trace))
     _apply_regmodel_args(machine, args)
+    if getattr(args, "irq_policy", False):
+        machine.config.run.irq_policy = True
+        machine.irq_policy.enabled = True
+    if getattr(args, "dma_policy", False):
+        machine.config.run.dma_policy = True
+        machine.dma_policy.enabled = True
     if machine.config.run.timeout_ms == 0 and machine.config.run.max_instructions == 0:
         raise RehostError("set a timeout or an instruction limit so the run cannot hang")
     return machine
@@ -851,6 +880,17 @@ def _model_eval(args: argparse.Namespace) -> int:
                 f"{row['name']} input: {probe['status']} {probe['edges']} edges "
                 f"(delta {probe['edge_delta']} from the no-input inferred run)"
             )
+    irq_dma = report.get("irq_dma") or {}
+    for name in ("irq", "dma"):
+        row = irq_dma.get(name)
+        if not row:
+            continue
+        off = row["without_policy"]
+        on = row["with_policy"]
+        lines.append(
+            f"{name}: {off['status']} {off['edges']} edges -> "
+            f"{on['status']} {on['edges']} edges (delta {row['edges_delta']})"
+        )
     lines.append(f"wrote {args.out}")
     print("\n".join(lines))
     return 0

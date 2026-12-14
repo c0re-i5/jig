@@ -193,6 +193,11 @@ class FuzzHarness:
         attach = getattr(model, "attach_input", None)
         if attach is not None:
             attach(blob)
+        # The same testcase is the DMA input channel. A snapshot restore
+        # does not clear it; the next apply() replaces it.
+        dma = getattr(self.machine, "dma_policy", None)
+        if dma is not None:
+            dma.attach_input(blob)
 
     def _apply_buffer(self, data: bytes) -> None:
         window = self.config.buffer

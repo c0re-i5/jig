@@ -177,9 +177,21 @@ jig-emu model eval --out regmodel-eval.json
 
 `model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads consume the current fuzz testcase: each data address has its own little-endian cursor from byte 0, rewound every execution. A run with no testcase returns 0. `RegisterModel.set_data_hook` replaces that stream. Put `peripheral: inferred` on a window (or pass `--blank-peripherals` to `model search`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-out` writes it back after `run`, `fuzz`, or `baseline`, including labels learned while online. `--regmodel-offline` freezes the classes. The model is host state; a snapshot restore does not roll it back.
 
-`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. It does not download or run external firmware suites.
+`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. It does not download or run external firmware suites.
 
 `--dump 0x20000000:16` prints a hex dump after the run. Repeat the flag for more windows.
+
+## Interrupts and DMA
+
+`run.irq_policy` pends an external IRQ the guest has enabled when the guest executes `WFI` or `WFE`, repeats an instruction, or has retired a fixed number of instructions since the enable write. A fire that reaches new handler edges is kept for the next execution. A fire that faults before the handler returns is not pended again. `run.dma_policy` treats a cluster of word writes (a RAM pointer, a byte count, and a control word with bit 0 set, within 24 bytes) as a DMA channel and copies into the buffer. Both are off unless the machine file or `--irq-policy` / `--dma-policy` asks for them. They are host state: a snapshot restore does not forget which lines were kept. See [docs/irq-dma.md](docs/irq-dma.md).
+
+```bash
+jig-emu run --fixture irq-wait --irq-policy
+jig-emu run --fixture dma-copy --dma-policy --input payload.bin
+jig-emu model eval --out regmodel-eval.json
+```
+
+`irq-wait` enables IRQ 0 and loops on `WFI` until the handler stores a marker. Without the policy the run stops at the instruction cap. `dma-copy` programs an inferred window like a DMA channel and loops until `0x20000000` holds `a5 5a 3c c3`. Those bytes come from the testcase, not from the image. `plant-floor` is unchanged: its SysTick and USART interrupt stay on the hand-written model.
 
 ## Firmware image formats
 
