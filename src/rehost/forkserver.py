@@ -52,7 +52,7 @@ from rehost.fuzz import (
     is_fuzz_crash,
     read_afl_shmem,
 )
-from rehost.triage import ReplayTarget, TriageStore, note_crash
+from rehost.triage import ReplayTarget, TriageStore, note_crash, note_host, stop_is_host
 
 # include/config.h
 FORKSRV_FD = 198
@@ -263,6 +263,16 @@ def _persistent_loop(
         remaining -= 1
         data = _read_iteration(input_path)
         result = harness.exec_one(data)
+        if stop_is_host(result, machine):
+            # Do not raise SIGSEGV. That signal is also how a guest crash is
+            # reported, and a host fault filed under sig:11 was read as one.
+            print(f"host-fault: {result.detail}", file=sys.stderr)
+            if triage is not None:
+                try:
+                    note_host(triage, machine, data, result)
+                except Exception:  # noqa: BLE001  (bookkeeping must not stop the fuzz loop)
+                    traceback.print_exc()
+            continue
         if is_fuzz_crash(result, machine.config.fuzz):
             path = _preserve_crash(out, data, result)
             if triage is not None:

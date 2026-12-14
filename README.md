@@ -158,6 +158,7 @@ jig-emu model search --config board.yaml --firmware image.bin --blank-peripheral
 jig-emu model eval --out regmodel-eval.json
 jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
 jig-emu model devstate --fixture scan-gate --input payload.bin --out devstate.json
+jig-emu model surfaces --fixture surfaces --out surfaces.json
 jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
@@ -179,13 +180,16 @@ jig-emu model search --fixture uart-gpio --blank-peripherals --rounds 4 --out ua
 jig-emu model eval --out regmodel-eval.json
 jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
 jig-emu model devstate --fixture scan-gate --input payload.bin --out devstate.json
+jig-emu model surfaces --fixture surfaces --out surfaces.json
 ```
 
 `model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads consume the current fuzz testcase: each data address has its own little-endian cursor from byte 0, rewound every execution. A run with no testcase returns 0. `RegisterModel.set_data_hook` replaces that stream. A `JIGMSTR1` testcase gives listed addresses their own buffers. Put `peripheral: inferred` on a window (or pass `--blank-peripherals` to `model search`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-out` writes it back after `run`, `fuzz`, or `baseline`, including labels learned while online. `--regmodel-offline` freezes the classes. The model is host state; a snapshot restore does not roll it back.
 
-`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. Its `grammar` section runs `frame-parse`: a blank or unstructured seed stops at the first compare, and the inferred seed halts with more edges. Its `devstate` section runs `scan-gate`: immediate delivery stops at the instruction cap, and the fitted phase schedule halts with more edges. It does not download or run external firmware suites.
+`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. Its `grammar` section runs `frame-parse`: a blank or unstructured seed stops at the first compare, and the inferred seed halts with more edges. Its `devstate` section runs `scan-gate`: immediate delivery stops at the instruction cap, and the fitted phase schedule halts with more edges. Its `surfaces` and `triage` sections are the measurements for input-surface discovery and host-versus-guest crash verdicts. It does not download or run external firmware suites.
 
 `model grammar` is that grammar pass on its own. It rewrites compare operands that appear in the data stream and keeps a rewrite only when the guest halts or covers more edges. See [docs/grammar.md](docs/grammar.md).
+
+`model surfaces` lists data-class registers the guest read, external IRQs the guest enabled, and DMA input channels the DMA policy copied into RAM. It does not take a peripheral name. The file format is `jig.surfaces.v1`; see [docs/surfaces.md](docs/surfaces.md). `model eval` adds a `surfaces` section (false positives and false negatives against the hand label for the `surfaces` fixture) and a `triage` section (one guest fault, one host engine fault, one modeling artifact, and one `sig:11` file that does not replay as a guest fault).
 
 `--dump 0x20000000:16` prints a hex dump after the run. Repeat the flag for more windows.
 
@@ -566,7 +570,7 @@ libAFL is not a dependency. Its Python bindings (`pylibafl`) are a PyO3 extensio
 jig-emu fuzz --fixture fuzz-crash --out ./fuzz-out --max-execs 3000 --stop-on-crash
 ```
 
-A successful run prints `crashes: 1` and `buckets: 1`, writes the bytes `JIG!` under `fuzz-out/crashes/`, and writes one report under `fuzz-out/reports/`. The exit status of `jig-emu fuzz` is 0 when the campaign finishes; the crash count is in the summary and in that directory. `queue/` holds inputs that grew the edge map. `hangs/` holds stops the campaign classified as hangs. For a buffer or MMIO sink that is a guest timeout or the instruction cap. For a UART sink the cap is a finished command loop unless `hang_on_limit` is set, and only the wall-clock timeout is a hang. The summary also prints `edges`, `execs/sec`, and `seconds`. The report names the fault and gives the command that replays that one input. See [Crash triage](#crash-triage).
+A successful run prints `crashes: 1` and `buckets: 1`, writes the bytes `JIG!` under `fuzz-out/crashes/`, and writes one report under `fuzz-out/reports/`. The exit status of `jig-emu fuzz` is 0 when the campaign finishes; the crash count is in the summary and in that directory. `queue/` holds inputs that grew the edge map. `hangs/` holds stops the campaign classified as hangs. For a buffer or MMIO sink that is a guest timeout or the instruction cap. For a UART sink the cap is a finished command loop unless `hang_on_limit` is set, and only the wall-clock timeout is a hang. The summary also prints `host` (0 when every saved crash was a guest fault), `edges`, `execs/sec`, and `seconds`. The report names the fault and gives the command that replays that one input. See [Crash triage](#crash-triage).
 
 ```text
 jig-emu fuzz --fixture fuzz-crash --out DIR [options]
@@ -701,7 +705,7 @@ fuzz:
 
 `fuzz.hang_on_limit` defaults to true for `buffer` and `mmio`, and false for `uart`. A true value means the instruction cap is a hang and does not join the corpus. A false value means the cap is a normal end: the edges still count. A wall-clock timeout is always a hang. afl-fuzz does not read this flag; its `-t` is the hang detector, and the forkserver reports a crash only for a fault or a `fuzz.crash_addresses` PC.
 
-`fuzz.crash_addresses` is a list of PCs. A halt there is a crash even though the status is `halted`. The low bit is ignored. A fault is always a crash.
+`fuzz.crash_addresses` is a list of PCs. A halt there is a crash even though the status is `halted`. The low bit is ignored. A guest fault is a crash. A host engine fault is not: it is recorded under `host/` and is not given a guest bucket. The in-process campaign stops. The forkserver does not raise `SIGSEGV` for it.
 
 ```yaml
 fuzz:
@@ -745,9 +749,10 @@ out/buckets/<id>/representative               shortest input for that bucket
 out/buckets/index.json                         bucket id, class, seen, paths
 out/reports/<id>.md                            the note you read
 out/reports/<id>.json                          the same fields, for tooling
+out/host/<id>.json                             a host stop: not a guest bucket
 ```
 
-The forkserver writes the same reports before it raises `SIGSEGV`. `jig-emu triage` deletes `buckets/` and `reports/` and rebuilds them from the files currently in `crashes/`, in sorted name order. Seen counts then match those files. A campaign that is still running keeps a seen count for every crashing execution, including crashes past the 64-file cap; the representative for a new bucket is still stored under `buckets/` when the `crashes/` copy is skipped.
+The forkserver writes the same reports before it raises `SIGSEGV` for a guest fault. A host engine fault is not a `SIGSEGV`: AFL would otherwise store it as `sig:11` and a later triage that does not reproduce a guest fault used to print `buckets: 0`. `jig-emu triage` deletes `buckets/`, `reports/`, and `host/` and rebuilds them from the files currently in `crashes/`, in sorted name order. A replay that is a guest fault becomes a bucket. A replay that is not, when the file name claims a signal, becomes a host note. Seen counts then match those files. A campaign that is still running keeps a seen count for every crashing execution, including crashes past the 64-file cap; the representative for a new bucket is still stored under `buckets/` when the `crashes/` copy is skipped.
 
 ```bash
 jig-emu fuzz --fixture fuzz-crash --out ./fuzz-out --max-execs 3000 --stop-on-crash
@@ -756,6 +761,18 @@ jig-emu run --fixture fuzz-crash --input ./fuzz-out/buckets/<id>/representative
 ```
 
 The replay line is the `jig-emu run` command in the report. It repeats the flags that selected the machine (`--fixture`, or `--config` and `--firmware`, plus `--timeout-ms` and `--max-instructions` when you overrode them) and `--input` pointed at the representative. The report's path is absolute, so the command does not depend on the current directory.
+
+### Verdict
+
+Each stop also has a verdict. The bucket id does not include it, so two inputs that die at the same guest instruction still share a bucket.
+
+| Verdict | When |
+| --- | --- |
+| `guest` | A memory hook (`unmapped`, `prot`, a null pointer), a fault exception, a bad stack, or a deliberate guest abort (`BKPT` at a crash address, or a PC in `fuzz.crash_addresses`). A QEMU or Renode exception line is guest too. |
+| `host` | The emulator reported the stop (`unicorn:` that is not a guest fetch or protection error, `Unicorn dropped the PC write`, a backend `mem_map` or `mem_read` failure). A response trial the register model judged invalid, even when the detail looks like an unmapped fetch. A crash file named `sig:11` (or any `sig:N`) whose replay is not a guest fault. |
+| `unknown` | A fault whose detail matches none of those cases. It is still bucketed. It is not called a guest bug. |
+
+`jig-emu triage` prints `guest`, `host`, and `unknown` counts. `host` is the number of host notes, not a guest bucket. `model eval` records the four cases above under `triage` and checks that a second classification matches.
 
 ### Fault classes
 
@@ -817,6 +834,8 @@ and the bucket id is `e14172fe0db2ca7e`. A longer input with the same prefix tak
 # unmapped_fetch `e14172fe0db2ca7e`
 
 Fault class: unmapped_fetch
+Verdict: guest
+Provenance: guest-hook
 Reason: fetch
 Bucket: e14172fe0db2ca7e
 Seen: 1
@@ -849,6 +868,7 @@ Not in this triage: exploitability scoring, a symbolic root cause, Ghidra or any
 | `uart-gpio` | Posts `A` to the UART, writes 1 to the GPIO latch, reads SysTick VAL, stores `0x00c0ffee` at `0x20000000`, then `BKPT`. |
 | `fuzz-echo` | Loads the fuzz buffer at `0x20000100` and posts the low byte to the UART. |
 | `fuzz-crash` | `BKPT` unless the buffer starts with `JIG!`, which fetches unmapped memory and faults. |
+| `surfaces` | Writes a control word, branches on a status byte, reads two data registers, and waits on external IRQ 0. See [Input surfaces](docs/surfaces.md). |
 | `modbus-rtu` | Enables UART IRQ 0, waits, and answers one Modbus RTU request. Read Holding Registers at address 0, quantity 1, returns holding register `0x1234`. Other reads and other function codes return an exception. See [Modbus RTU](#modbus-rtu). |
 | `plant-floor` | STM32-shaped controller at `0x08000000`. Polls the RCC and FLASH stubs, takes one SysTick interrupt, answers the same Modbus read on USART2, and fetches unmapped memory if the fuzz buffer is `JIG!`. See [Plant-floor beachhead](#plant-floor-beachhead). |
 
@@ -1085,7 +1105,7 @@ systick ctrl: 0x7 load: 0xffff val: 0xfdfb
 
 `0103021234b533` is the same slave-1 read of holding register `0x1234` as [Modbus RTU](#modbus-rtu). `odr: 0x3` is the run lamp plus the tick lamp. `ctrl: 0x7` is `ENABLE | TICKINT | CLKSOURCE`. The tick word at `0x20000000` is 1.
 
-`jig-emu fuzz` writes the usual `crashes/`, `buckets/`, and `reports/` layout. From a four-byte zero seed the deterministic walk reaches `JIG!` and stops. The summary is `crashes: 1` and `buckets: 1`. `jig-emu triage` deletes `buckets/` and `reports/` and rebuilds them from `crashes/`. The bucket id in this tree is `31fe281f1c29dd2b`. The material line is:
+`jig-emu fuzz` writes the usual `crashes/`, `buckets/`, and `reports/` layout. From a four-byte zero seed the deterministic walk reaches `JIG!` and stops. The summary is `crashes: 1` and `buckets: 1`. `jig-emu triage` deletes `buckets/`, `reports/`, and `host/` and rebuilds them from `crashes/`. The bucket id in this tree is `31fe281f1c29dd2b`. The material line is:
 
 ```text
 unmapped_fetch|fetch|60000000|-|08000158,0800015a,0800015e,08000162|-|1785,1787,1785,1766
