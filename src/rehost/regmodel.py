@@ -8,11 +8,13 @@ value is stored into a buffer. A register that is both written and branched
 on is hybrid. Too little evidence stays unknown.
 
 Consumer hints are a short Thumb walk from the load, not a taint engine.
+The walk follows the loaded value through one register-to-register move.
 Array and FIFO tags come from stride and from read/write order. Response
-policy is separate from the label: control absorbs writes, data reads come
-from a hook a later fuzzer can fill, and status, hybrid, and unknown reads
-are filled by ``search_responses`` using ``Machine.snapshot`` and
-``Machine.restore``.
+policy is separate from the label: control absorbs writes, data reads
+consume the current fuzz testcase (one little-endian cursor per register
+address; a custom hook replaces that stream; no testcase returns 0), and
+status, hybrid, and unknown reads are filled by ``search_responses`` using
+``Machine.snapshot`` and ``Machine.restore``.
 
 The on-disk form is ``jig.regmodel.v1`` (YAML or JSON). See
 ``docs/regmodel.md``.
@@ -76,6 +78,23 @@ status:
         str  r1, [r4, #12]
         ldr  r1, [r0, #8]
         str  r1, [r4, #16]
+        ldr  r3, [r4, #4]
+        cmp  r3, #0x41
+        bne  plain
+        ldr  r3, [r4, #8]
+        cmp  r3, #0x42
+        bne  plain
+        movs r5, #1
+        str  r5, [r4, #0x20]
+        movs r5, #2
+        str  r5, [r4, #0x28]
+        movs r5, #3
+        str  r5, [r4, #0x2c]
+        b    armed
+plain:
+        movs r5, #0
+        str  r5, [r4, #0x24]
+armed:
         movs r1, #1
         str  r1, [r0, #12]
 hybrid:
@@ -92,6 +111,11 @@ hybrid:
 """
 
 # Class oracle for LABELED_SOURCE. Layout is checked separately.
+# The two compares after the drains look at SRAM, not at the load, so the
+# data register stays ``data``. The bytes below are what the per-register
+# stream returns for the first two word reads of that register.
+LABELED_DATA_INPUT = bytes.fromhex("4100000042000000")
+DATA_STREAM = "per-register"
 LABELED_CLASSES = {
     0x40000000: "control",
     0x40000004: "status",
@@ -341,7 +365,9 @@ def consumer_kind(pc: int, read_half: CodeReader) -> str | None:
     ``branch`` means the destination reaches a flag-setting use and then a
     conditional branch, or a CBZ/CBNZ on that register. ``buffer`` means the
     destination is stored before it is tested. Anything else is None. The
-    walk is at most eight instructions. A read that faults returns None.
+    walk is at most eight instructions and follows the value through one
+    register-to-register move (``mov`` or ``movs Rd, Rm``). A second move
+    is not followed. A read that faults returns None.
     """
     try:
         first = read_half(pc) & 0xFFFF
@@ -359,6 +385,8 @@ def consumer_kind(pc: int, read_half: CodeReader) -> str | None:
         return None
     cursor = pc + length
     tested = False
+    tracked = {dest}
+    hopped = False
     for _ in range(8):
         try:
             half = read_half(cursor) & 0xFFFF
@@ -372,15 +400,29 @@ def consumer_kind(pc: int, read_half: CodeReader) -> str | None:
             except Exception:  # noqa: BLE001
                 return "buffer" if tested else None
         stored = _store_regs(half, other)
-        if stored is not None and dest in stored and dest <= 7:
+        if stored is not None and any(reg <= 7 and reg in stored for reg in tracked):
             return "buffer"
-        if _cbz_on(half, dest):
+        if any(_cbz_on(half, reg) for reg in tracked):
             return "branch"
-        if _tests(half, dest):
+        if any(_tests(half, reg) for reg in tracked):
             tested = True
         if _is_cond_branch(half):
             return "branch" if tested else None
-        if _kills(half, dest) and not tested:
+        moved = _move_pair(half)
+        if moved is not None:
+            src, dst, sets_flags = moved
+            if src in tracked and dst not in tracked and not hopped:
+                tracked.add(dst)
+                hopped = True
+                if sets_flags and src <= 7:
+                    tested = True
+            elif dst in tracked and src not in tracked:
+                tracked.discard(dst)
+        else:
+            for reg in list(tracked):
+                if _kills(half, reg):
+                    tracked.discard(reg)
+        if not tracked and not tested:
             return None
         cursor += step
     return None
@@ -425,6 +467,28 @@ def _kills(half: int, dest: int) -> bool:
     return False
 
 
+def _move_pair(half: int) -> tuple[int, int, bool] | None:
+    """``(src, dst, sets_flags)`` for a register copy, or None.
+
+    ``movs Rd, Rm`` is Thumb-1 ``lsls Rd, Rm, #0`` and sets flags.
+    ``mov Rd, Rm`` is the high-register move and does not. A non-zero
+    shift is not a copy, so it is not followed.
+    """
+    if (half & 0xFFC0) == 0x0000:
+        src = (half >> 3) & 7
+        dst = half & 7
+        if src == dst:
+            return None
+        return src, dst, True
+    if (half & 0xFF00) == 0x4600:
+        dst = ((half & 0x80) >> 4) | (half & 7)
+        src = (half >> 3) & 0xF
+        if src == dst:
+            return None
+        return src, dst, False
+    return None
+
+
 def _is_cond_branch(half: int) -> bool:
     # 1101 cond imm8, cond 14 and 15 are not taken as conditional branches.
     return (half & 0xF000) == 0xD000 and ((half >> 8) & 0xF) < 14
@@ -463,43 +527,76 @@ def code_reader_from_blob(blob: bytes, base: int = 0) -> CodeReader:
 
 
 class DataSource:
-    """Bytes for data-register reads. The default hook returns 0.
+    """Bytes for data-register reads.
 
-    ``set_hook`` installs ``hook(pc, address, size) -> int``. The model
-    masks the result to the access width. Nothing here reads a corpus or
-    opens a second fuzzer stream; a later campaign can set the hook.
+    A custom ``set_hook`` function wins. Otherwise each data-register
+    address has its own cursor into the current fuzz testcase, starting
+    at byte 0 on every execution. A read of ``size`` bytes consumes the
+    next ``size`` bytes, little-endian. A different address does not
+    share that cursor, so two data registers both see the start of the
+    testcase. Missing bytes are 0. With no testcase attached, every read
+    returns 0. Status, control, hybrid, and unknown reads do not call
+    this object.
     """
 
     def __init__(self) -> None:
         self._hook: DataHook | None = None
+        self._input = b""
+        self.bound = False
+        self._cursors: dict[int, int] = {}
         self.reads = 0
 
     def set_hook(self, hook: DataHook | None) -> None:
         self._hook = hook
 
+    def set_input(self, data: bytes | None) -> None:
+        """Install the current testcase. ``None`` clears it."""
+        if data is None:
+            self._input = b""
+            self.bound = False
+        else:
+            if not isinstance(data, (bytes, bytearray)):
+                raise ConfigError("register-model fuzz input must be bytes")
+            self._input = bytes(data)
+            self.bound = True
+        self._cursors.clear()
+
+    def rewind(self) -> None:
+        """Start every register cursor at byte 0. The testcase stays."""
+        self._cursors.clear()
+
     def read(self, pc: int, address: int, size: int) -> int:
         self.reads += 1
-        if self._hook is None:
+        if self._hook is not None:
+            try:
+                value = int(self._hook(pc, address, size))
+            except Exception as exc:  # noqa: BLE001  (a hook bug should not look like a guest fault)
+                raise ConfigError(f"data hook failed at {address:#x}: {exc}") from exc
+            return value & _lane(size)
+        if not self.bound or size not in (1, 2, 4):
             return 0
-        try:
-            value = int(self._hook(pc, address, size))
-        except Exception as exc:  # noqa: BLE001  (a hook bug should not look like a guest fault)
-            raise ConfigError(f"data hook failed at {address:#x}: {exc}") from exc
-        return value & _lane(size)
+        cursor = self._cursors.get(address, 0)
+        raw = self._input[cursor : cursor + size]
+        self._cursors[address] = cursor + size
+        if len(raw) < size:
+            raw = raw + bytes(size - len(raw))
+        return int.from_bytes(raw, "little")
 
 
 class RegisterModel:
     """Host-side model. Not guest state: snapshot restore does not roll it back.
 
     Guest-visible control latches live on the ``inferred`` plugin, which
-    does snapshot them. This object holds classes, the response cache, and
-    the data hook.
+    does snapshot them. This object holds classes, the response cache, the
+    data stream, and the counters a campaign writes back with
+    ``--regmodel-out``.
     """
 
     def __init__(self, *, arch: str = "cortex-m", online: bool = True) -> None:
         self.arch = arch
         self.online = online
         self.consumer_hints = False
+        self.executions = 0
         self.stats: dict[int, RegStats] = {}
         self._class: dict[int, str] = {}
         self._layout: dict[int, tuple[str, int, int | None]] = {}
@@ -526,15 +623,31 @@ class RegisterModel:
         self.consumer_hints = self.arch.startswith("cortex")
 
     def set_data_hook(self, hook: DataHook | None) -> None:
-        """Install the data-register hook. ``None`` restores the zero hook."""
+        """Install a data-register hook. ``None`` restores the fuzz-input stream.
+
+        A hook replaces the per-register testcase stream. With neither a
+        hook nor a testcase, data reads return 0.
+        """
         self.data.set_hook(hook)
 
+    def attach_input(self, data: bytes | None) -> None:
+        """Use ``data`` as the per-register data stream for later executions.
+
+        ``None`` clears the testcase. Cursors rewind at the start of each
+        ``Machine.run`` via ``begin_execution``, so one testcase is
+        deterministic across restores. Passing a new testcase replaces the
+        previous one.
+        """
+        self.data.set_input(data)
+
     def begin_execution(self) -> None:
-        """Reset per-run context. Classes and the cache stay."""
+        """Reset per-run context and data cursors. Classes and the cache stay."""
         self._pc = 0
         self._prev_pc = 0
         self.context = 0
         self._run_reads.clear()
+        self.data.rewind()
+        self.executions += 1
 
     def note_pc(self, pc: int) -> None:
         """Call before the access. Context is the previous MMIO PC, coarse."""
@@ -749,7 +862,9 @@ class RegisterModel:
             if klass == "control":
                 policy = {"kind": "absorb", "read_back": True}
             elif klass == "data":
-                policy = {"kind": "data", "hook": "pending"}
+                # Bytes are not stored. ``pending`` means the engine fills
+                # the read from the current testcase, or returns 0.
+                policy = {"kind": "data", "hook": "pending", "stream": DATA_STREAM}
             else:
                 policy = {"kind": "respond", "response": None}
                 valid = [item for item in cache if item["valid"]]
@@ -775,6 +890,14 @@ class RegisterModel:
                 "poll_like": stats.poll_like,
                 "branch_pcs": [_hex(pc) for pc in stats.branch_pcs],
                 "buffer_pcs": [_hex(pc) for pc in stats.buffer_pcs],
+                "read_pcs": [_hex(pc) for pc in sorted(stats.read_pcs)],
+                "write_pcs": [_hex(pc) for pc in sorted(stats.write_pcs)],
+                "alternations": stats.alternations,
+                "last_op": stats.last_op or None,
+                "caps": [
+                    {"pc": _hex(pc), "op": op, "count": count}
+                    for (pc, op), count in sorted(stats._capped.items())
+                ],
                 "evidence": self._evidence.get(addr, klass),
                 "policy": policy,
                 "cache": cache,
@@ -787,6 +910,14 @@ class RegisterModel:
             "arch": self.arch,
             "online": self.online,
             "consumer_hints": self.consumer_hints,
+            "executions": self.executions,
+            "data_reads": self.data.reads,
+            "data_stream": {
+                "kind": DATA_STREAM,
+                "endian": "little",
+                "source": "fuzz-input",
+                "when_absent": "zero",
+            },
             "summary": {"registers": len(registers), "counts": self.summary_counts()},
             "registers": registers,
         }
@@ -856,6 +987,8 @@ def model_from_dict(data: dict[str, Any]) -> RegisterModel:
         raise ConfigError("register model arch must be a string")
     model = RegisterModel(arch=arch, online=bool(data.get("online", True)))
     model.consumer_hints = bool(data.get("consumer_hints", False))
+    model.executions = int(data.get("executions") or 0)
+    model.data.reads = int(data.get("data_reads") or 0)
     source = data.get("source") or {}
     if isinstance(source, dict):
         model.source = dict(source)
@@ -887,15 +1020,39 @@ def model_from_dict(data: dict[str, Any]) -> RegisterModel:
             reads=int(row.get("reads") or 0),
             writes=int(row.get("writes") or 0),
             readbacks=int(row.get("readbacks") or 0),
+            alternations=int(row.get("alternations") or 0),
             first=str(row.get("first") or ""),
+            last_op=str(row.get("last_op") or ""),
             width=int(row.get("width") or 0),
             branch_sites=int(row.get("branch_sites") or 0),
             buffer_sites=int(row.get("buffer_sites") or 0),
         )
         if "last_write" in row and row["last_write"] is not None:
             stats.last_write = _u32(row["last_write"], what="last_write")
-        for pc_text in list(row.get("branch_pcs") or []) + list(row.get("buffer_pcs") or []):
-            stats._hinted.add(_u32(pc_text, what="consumer pc"))
+        for pc_text in row.get("branch_pcs") or []:
+            pc = _u32(pc_text, what="branch pc")
+            stats._hinted.add(pc)
+            if len(stats.branch_pcs) < 8:
+                stats.branch_pcs.append(pc)
+        for pc_text in row.get("buffer_pcs") or []:
+            pc = _u32(pc_text, what="buffer pc")
+            stats._hinted.add(pc)
+            if len(stats.buffer_pcs) < 8:
+                stats.buffer_pcs.append(pc)
+        for pc_text in row.get("read_pcs") or []:
+            stats.read_pcs.add(_u32(pc_text, what="read pc"))
+        for pc_text in row.get("write_pcs") or []:
+            stats.write_pcs.add(_u32(pc_text, what="write pc"))
+        for item in row.get("caps") or []:
+            if not isinstance(item, dict):
+                continue
+            op = item.get("op")
+            if op not in ("read", "write"):
+                continue
+            pc = _u32(item.get("pc"), what="cap pc")
+            count = int(item.get("count") or 0)
+            if count > 0:
+                stats._capped[(pc, op)] = min(count, _COUNT_CAP)
         model.stats[addr] = stats
         for item in row.get("cache") or []:
             if not isinstance(item, dict):

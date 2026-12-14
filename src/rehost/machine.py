@@ -221,7 +221,8 @@ class Machine:
         self._reset_tx_mark = 0
         # Host-side register model for ``inferred`` windows. None when the
         # map has no such window and ``run.regmodel`` is unset. Not guest
-        # state: snapshot restore does not roll the classes or the cache back.
+        # state: snapshot restore does not roll the classes, the cache, or
+        # the data-stream cursors back. ``run`` rewinds those cursors.
         self._regmodel = None
         self._bind_regmodel()
 
