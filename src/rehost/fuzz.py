@@ -14,7 +14,10 @@ AFL++: a little-endian ``u32`` length followed by the testcase bytes.
 
 ``PersistentHarness.exec_one`` restores a checkpoint, applies one testcase,
 and runs. The same bytes are the per-register stream for data-class MMIO
-reads on an attached register model. The checkpoint is the reset state, or, when
+reads on an attached register model. A testcase that starts with
+``JIGMSTR1`` is a multi-stream seed: each listed data address reads its
+own buffer, and the raw envelope is still what a buffer or UART sink
+receives. The checkpoint is the reset state, or, when
 ``fuzz.checkpoint.mode`` is ``banner``, the state after the UART has
 transmitted and gone quiet, or, when it is ``instructions``, the state
 after a fixed number of guest instructions. ``jig-emu fuzz`` drives that
@@ -45,6 +48,10 @@ logger = logging.getLogger(__name__)
 # AFL++'s default MAX_FILE is 1 MiB; the fuzz map adds the leading u32.
 _DEFAULT_AFL_MAP = (1 << 20) + 4
 _MMIO_RECORD = struct.Struct("<IIB3x")
+# Multi-stream data-register seed. Not a guest protocol. The grammar
+# inferencer writes this so two data addresses can carry different bytes.
+STREAM_MAGIC = b"JIGMSTR1"
+_STREAM_HEAD = struct.Struct("<IH")
 
 
 def ensure_fuzz_backend(machine: object) -> None:
@@ -61,6 +68,56 @@ def ensure_fuzz_backend(machine: object) -> None:
         f"fuzzing, CmpLog, and the AFL++ forkserver are not implemented on {arch}. "
         "They stay on the Unicorn Cortex-M backend."
     )
+
+
+def encode_stream_seed(streams: dict[int, bytes]) -> bytes:
+    """Pack per-address data-register buffers into one testcase.
+
+    Layout: 8-byte magic, ``u16`` count, then ``u32`` address, ``u16``
+    length, and that many bytes, repeated. Addresses are sorted. A buffer
+    longer than 65535 bytes is truncated. The grammar report stores this
+    encoding so ``FuzzHarness.apply`` can replay it.
+    """
+    parts = bytearray(STREAM_MAGIC)
+    items = sorted((int(addr) & 0xFFFFFFFF, bytes(data)) for addr, data in streams.items())
+    if len(items) > 0xFFFF:
+        raise FuzzInputError("multi-stream seed has too many addresses")
+    parts += struct.pack("<H", len(items))
+    for address, data in items:
+        if len(data) > 0xFFFF:
+            data = data[:0xFFFF]
+        parts += _STREAM_HEAD.pack(address, len(data))
+        parts += data
+    return bytes(parts)
+
+
+def decode_stream_seed(data: bytes) -> dict[int, bytes] | None:
+    """Unpack a ``JIGMSTR1`` testcase.
+
+    ``None`` means ``data`` is an ordinary seed. A magic match with a
+    truncated body is an error, so a partial envelope is not applied as
+    a raw buffer by mistake.
+    """
+    blob = bytes(data)
+    if len(blob) < 8 or blob[:8] != STREAM_MAGIC:
+        return None
+    if len(blob) < 10:
+        raise FuzzInputError("truncated multi-stream seed")
+    count = struct.unpack_from("<H", blob, 8)[0]
+    pos = 10
+    streams: dict[int, bytes] = {}
+    for _ in range(count):
+        if pos + _STREAM_HEAD.size > len(blob):
+            raise FuzzInputError("truncated multi-stream seed")
+        address, length = _STREAM_HEAD.unpack_from(blob, pos)
+        pos += _STREAM_HEAD.size
+        if pos + length > len(blob):
+            raise FuzzInputError("truncated multi-stream seed")
+        streams[address] = blob[pos : pos + length]
+        pos += length
+    if pos != len(blob):
+        raise FuzzInputError("trailing bytes after multi-stream seed")
+    return streams
 
 
 def encode_mmio_script(records: list[tuple[int, int, int]]) -> bytes:
@@ -186,13 +243,20 @@ class FuzzHarness:
         else:
             raise ConfigError(f"unknown fuzz mode {self.config.mode!r}")
         # The same testcase feeds data-class MMIO reads. Each data register
-        # has its own cursor from byte 0. A buffer or UART sink may clip
-        # its own copy; the register stream keeps the full testcase.
+        # has its own cursor from byte 0. A JIGMSTR1 envelope instead gives
+        # each listed address its own buffer. A buffer or UART sink may clip
+        # its own copy; the register stream keeps the parsed bytes.
         # Classes stay on the model across exec_one restores.
         model = getattr(self.machine, "_regmodel", None)
-        attach = getattr(model, "attach_input", None)
-        if attach is not None:
-            attach(blob)
+        streams = decode_stream_seed(blob)
+        if streams is not None:
+            attach_streams = getattr(model, "attach_streams", None)
+            if attach_streams is not None:
+                attach_streams(streams)
+        else:
+            attach = getattr(model, "attach_input", None)
+            if attach is not None:
+                attach(blob)
         # The same testcase is the DMA input channel. A snapshot restore
         # does not clear it; the next apply() replaces it.
         dma = getattr(self.machine, "dma_policy", None)

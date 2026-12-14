@@ -61,6 +61,7 @@ src/rehost/
   mmio_trace.py     opt-in peripheral MMIO access log
   baseline.py       coverage and throughput artifact for one config
   regmodel.py       access-pattern register classes, data stream, response search
+  grammar.py        parser-structure and checksum recovery, multi-stream seeds
   regeval.py        classification and coverage measurement on in-repo fixtures
   campaign.py       in-process coverage-guided campaign
   forkserver.py     AFL++ persistent-mode forkserver
@@ -154,6 +155,7 @@ jig-emu baseline --config board.yaml --firmware image.bin --out baseline.json --
 jig-emu model classify --mmio-trace trace.mmio --firmware image.bin --out model.yaml
 jig-emu model search --config board.yaml --firmware image.bin --blank-peripherals --out model.yaml
 jig-emu model eval --out regmodel-eval.json
+jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
 jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
@@ -173,11 +175,14 @@ jig-emu run --fixture uart-gpio --mmio-trace uart.mmio
 jig-emu model classify --mmio-trace uart.mmio --fixture uart-gpio --out uart.model.yaml
 jig-emu model search --fixture uart-gpio --blank-peripherals --rounds 4 --out uart.model.yaml
 jig-emu model eval --out regmodel-eval.json
+jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
 ```
 
-`model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads consume the current fuzz testcase: each data address has its own little-endian cursor from byte 0, rewound every execution. A run with no testcase returns 0. `RegisterModel.set_data_hook` replaces that stream. Put `peripheral: inferred` on a window (or pass `--blank-peripherals` to `model search`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-out` writes it back after `run`, `fuzz`, or `baseline`, including labels learned while online. `--regmodel-offline` freezes the classes. The model is host state; a snapshot restore does not roll it back.
+`model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads consume the current fuzz testcase: each data address has its own little-endian cursor from byte 0, rewound every execution. A run with no testcase returns 0. `RegisterModel.set_data_hook` replaces that stream. A `JIGMSTR1` testcase gives listed addresses their own buffers. Put `peripheral: inferred` on a window (or pass `--blank-peripherals` to `model search`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-out` writes it back after `run`, `fuzz`, or `baseline`, including labels learned while online. `--regmodel-offline` freezes the classes. The model is host state; a snapshot restore does not roll it back.
 
-`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. It does not download or run external firmware suites.
+`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. Its `grammar` section runs `frame-parse`: a blank or unstructured seed stops at the first compare, and the inferred seed halts with more edges. It does not download or run external firmware suites.
+
+`model grammar` is that grammar pass on its own. It rewrites compare operands that appear in the data stream and keeps a rewrite only when the guest halts or covers more edges. See [docs/grammar.md](docs/grammar.md).
 
 `--dump 0x20000000:16` prints a hex dump after the run. Repeat the flag for more windows.
 

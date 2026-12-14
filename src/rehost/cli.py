@@ -265,6 +265,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Fixture to compare. Repeatable. Default: uart-gpio and fuzz-echo.",
     )
     evaluate.add_argument("-v", "--verbose", action="store_true")
+    grammar = model_sub.add_parser(
+        "grammar",
+        help="Infer field structure and a validation-passing multi-stream seed",
+    )
+    _add_machine_source(grammar)
+    grammar.add_argument("--out", required=True, help="Grammar report to write (.json or .yaml)")
+    grammar.add_argument(
+        "--seed-out",
+        help="Also write the JIGMSTR1 seed bytes. The report's seed_hex is the same bytes.",
+    )
+    grammar.add_argument("-v", "--verbose", action="store_true")
 
     plugins = sub.add_parser("plugins", help="List MMIO plugins and CPU backends")
     plugins.add_argument("-v", "--verbose", action="store_true")
@@ -715,6 +726,8 @@ def _model(args: argparse.Namespace) -> int:
         return _model_search(args)
     if args.model_cmd == "eval":
         return _model_eval(args)
+    if args.model_cmd == "grammar":
+        return _model_grammar(args)
     raise RehostError(f"unknown model command {args.model_cmd}")
 
 
@@ -846,6 +859,51 @@ def _mapping_and_image(args: argparse.Namespace) -> tuple[dict, bytes]:
     return mapping, path.read_bytes()
 
 
+def _model_grammar(args: argparse.Namespace) -> int:
+    from rehost.grammar import infer_grammar, write_grammar
+
+    machine = _machine_from_args(args)
+    try:
+        report = infer_grammar(machine)
+    finally:
+        close = getattr(machine.backend, "close", None)
+        if close is not None:
+            close()
+    if args.fixture and not args.firmware:
+        report["fixture"] = args.fixture
+    write_grammar(args.out, report)
+    if args.seed_out:
+        Path(args.seed_out).write_bytes(bytes.fromhex(report["seed_hex"]))
+    solved = report["solved"]
+    blank = report["blank"]
+    unstructured = report["unstructured"]
+    roles: dict[str, int] = {}
+    for field in report["fields"]:
+        roles[field["role"]] = roles.get(field["role"], 0) + 1
+    role_text = " ".join(f"{name}={count}" for name, count in sorted(roles.items()))
+    print(
+        "\n".join(
+            [
+                f"status: {solved['status']}",
+                f"edges: {solved['edges']}",
+                f"blank: {blank['status']} edges: {blank['edges']} consumed: {blank['consumed']}",
+                f"unstructured: {unstructured['status']} edges: {unstructured['edges']} "
+                f"consumed: {unstructured['consumed']}",
+                f"consumed: {solved['consumed']}",
+                f"deeper: {str(report['deeper']).lower()}",
+                f"checksum_tracks_payload: {str(report['checksum_tracks_payload']).lower()}",
+                f"replay: {str(report['replay']['match']).lower()}",
+                f"streams: {len(report['streams'])}",
+                f"rounds: {report['rounds']}",
+                f"execs: {report['execs']}",
+                f"fields: {role_text}",
+                f"wrote {args.out}",
+            ]
+        )
+    )
+    return 0
+
+
 def _model_eval(args: argparse.Namespace) -> int:
     from rehost.regeval import COMPARABLE_FIXTURES, evaluate, write_evaluation
 
@@ -890,6 +948,14 @@ def _model_eval(args: argparse.Namespace) -> int:
         lines.append(
             f"{name}: {off['status']} {off['edges']} edges -> "
             f"{on['status']} {on['edges']} edges (delta {row['edges_delta']})"
+        )
+    grammar = report.get("grammar")
+    if grammar:
+        blank = grammar["blank"]
+        solved = grammar["solved"]
+        lines.append(
+            f"grammar: {blank['status']} {blank['edges']} edges -> "
+            f"{solved['status']} {solved['edges']} edges"
         )
     lines.append(f"wrote {args.out}")
     print("\n".join(lines))
