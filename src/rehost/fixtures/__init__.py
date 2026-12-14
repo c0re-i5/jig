@@ -46,6 +46,20 @@ FIXTURES: dict[str, dict[str, str]] = {
             "Fuzz buffer JIG! fetches unmapped memory."
         ),
     },
+    "irq-wait": {
+        "asm": "irq_wait.s",
+        "config": "irq_wait.yaml",
+        "summary": (
+            "Enables IRQ 0 and waits in WFI. The handler runs when run.irq_policy is on."
+        ),
+    },
+    "dma-copy": {
+        "asm": "dma_copy.s",
+        "config": "dma_copy.yaml",
+        "summary": (
+            "Programs a DMA-shaped channel on an inferred window and waits for the injected bytes."
+        ),
+    },
     "uart-gpio-rv32": {
         "asm": "uart_gpio_rv32.s",
         "config": "uart_gpio_rv32.yaml",

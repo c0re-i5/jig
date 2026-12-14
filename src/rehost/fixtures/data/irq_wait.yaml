@@ -1,0 +1,38 @@
+# Synthetic machine for the irq-wait fixture.
+# IRQ 0 is enabled by the guest and taken only when run.irq_policy is on.
+name: irq-wait
+description: >
+  Enables external IRQ 0 and waits in WFI until the handler stores a marker.
+  Nothing else pends that line.
+arch: cortex-m
+endian: little
+
+load:
+  base: 0x00000000
+
+memory:
+  - name: flash
+    base: 0x00000000
+    size: 0x1000
+    perms: rx
+  - name: sram
+    base: 0x20000000
+    size: 0x1000
+    perms: rw
+
+boot:
+  mode: vector
+  vector_base: 0x00000000
+
+run:
+  timeout_ms: 1000
+  max_instructions: 500
+  halt_on_bkpt: true
+  trace_limit: 64
+  irq_policy: false
+  dma_policy: false
+
+unmapped:
+  action: fault
+  read_default: 0
+  log: true

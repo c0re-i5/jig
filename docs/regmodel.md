@@ -283,7 +283,8 @@ the default list.
 - Per-bit responses, write-1-to-clear, and FIFO pop versus level status.
 - A value that moves through more than one register before the branch or
   the store.
-- Interrupts and DMA.
+- Periodic re-fire of a kept IRQ, and DMA item sizes other than a byte.
+  The first cut of both is [irq-dma.md](irq-dma.md).
 - A grammar or multi-stream mutator. The data hook is one testcase with
   per-register cursors, not a separate corpus per register.
 - External P2IM and µEmu images, still out of scope for this tree.

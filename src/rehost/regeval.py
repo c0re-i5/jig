@@ -44,7 +44,7 @@ COMPARABLE_FIXTURES = ("uart-gpio", "fuzz-echo")
 
 
 def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, Any]:
-    """Classification accuracy, search progress, and fixture comparisons."""
+    """Classification accuracy, search progress, fixture comparisons, IRQ and DMA."""
     labeled = _labeled_report()
     rows = [_fixture_report(name) for name in fixtures]
     return {
@@ -53,6 +53,7 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
         "search": labeled["search"],
         "data_hook": labeled["data_hook"],
         "fixtures": rows,
+        "irq_dma": irq_dma_report(),
         "notes": [
             "Consumer hints are a short Thumb walk, plus one register copy.",
             "Data-register reads take the current fuzz input, one little-endian "
@@ -63,8 +64,9 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
             "The labeled program branches on two drained data words. A hand "
             "register block returns 0 there. The inferred model with the "
             "testcase takes the longer path, so it halts with more edges.",
-            "plant-floor is omitted: its hand model delivers a SysTick interrupt "
-            "and a USART receive queue, which this pass does not synthesize.",
+            "plant-floor stays on its hand SysTick and USART model. irq_dma "
+            "measures irq-wait and dma-copy, which stall until the IRQ or DMA "
+            "policy runs.",
         ],
     }
 
@@ -438,6 +440,122 @@ def _fixture_report(name: str) -> dict[str, Any]:
         "search_rounds": search["rounds"],
         "input_probe": probe,
     }
+
+
+# Bytes the dma-copy thread waits for. They are not in the image.
+_DMA_PAYLOAD = bytes.fromhex("a55a3cc3")
+_DMA_DEST = 0x20000000
+
+
+def irq_dma_report() -> dict[str, Any]:
+    """P2-only inferred versus the IRQ and DMA policies, on the synthetic fixtures.
+
+    Each ``with_policy`` row is executed twice from the same boot checkpoint.
+    ``replay.match`` is true when the second execution halts with the same
+    edge count. Kept and rejected lines are host state and survive the restore.
+    """
+    irq_off = _policy_run("irq-wait", irq=False, dma=False)
+    irq_on = _policy_run("irq-wait", irq=True, dma=False, replay=True)
+    dma_off = _policy_run("dma-copy", irq=False, dma=False, data=_DMA_PAYLOAD)
+    dma_on = _policy_run("dma-copy", irq=False, dma=True, data=_DMA_PAYLOAD, replay=True)
+    return {
+        "irq": _policy_pair(irq_off, irq_on, unlocked=_irq_unlocked(irq_off, irq_on)),
+        "dma": _policy_pair(dma_off, dma_on, unlocked=_dma_unlocked(dma_off, dma_on)),
+        "payload_hex": _DMA_PAYLOAD.hex(),
+        "assumptions": [
+            "Delivery is decided by retired instructions, not wall-clock time.",
+            "One enabled line is pended once per enable, at WFI or after the idle threshold.",
+            "A DMA count is a byte count. The cluster is 0x18 bytes and enable is bit 0.",
+            "Peripheral-to-memory bytes come from the attached testcase, not from a data register.",
+            "plant-floor is unchanged. Its SysTick and USART IRQ stay on the hand model.",
+        ],
+    }
+
+
+def _policy_pair(off: dict[str, Any], on: dict[str, Any], *, unlocked: bool) -> dict[str, Any]:
+    return {
+        "without_policy": off,
+        "with_policy": on,
+        "edges_delta": on["edges"] - off["edges"],
+        "unlocked": unlocked,
+    }
+
+
+def _irq_unlocked(off: dict[str, Any], on: dict[str, Any]) -> bool:
+    return (
+        off["status"] == STATUS_LIMIT
+        and on["status"] == STATUS_HALTED
+        and off["flag"] == 0
+        and on["flag"] == 1
+        and on["edges"] > off["edges"]
+    )
+
+
+def _dma_unlocked(off: dict[str, Any], on: dict[str, Any]) -> bool:
+    return (
+        off["status"] == STATUS_LIMIT
+        and on["status"] == STATUS_HALTED
+        and off["dest_hex"] == "00000000"
+        and on["dest_hex"] == _DMA_PAYLOAD.hex()
+        and on["edges"] > off["edges"]
+    )
+
+
+def _policy_run(
+    name: str,
+    *,
+    irq: bool,
+    dma: bool,
+    data: bytes | None = None,
+    replay: bool = False,
+) -> dict[str, Any]:
+    machine = Machine.from_fixture(name)
+    machine.attach_coverage(CoverageMap())
+    machine.irq_policy.enabled = irq
+    machine.dma_policy.enabled = dma
+    if data is not None:
+        machine.dma_policy.attach_input(data)
+    try:
+        harness = PersistentHarness(machine)
+        harness.checkpoint()
+        harness.reset_to_checkpoint()
+        result = machine.run()
+        row = _policy_row(machine, result)
+        if replay:
+            harness.reset_to_checkpoint()
+            again = machine.run()
+            second = _policy_row(machine, again)
+            row["replay"] = {
+                "status": second["status"],
+                "edges": second["edges"],
+                "instructions": second["instructions"],
+                "dest_hex": second["dest_hex"],
+                "match": second["status"] == row["status"] and second["edges"] == row["edges"],
+            }
+        return row
+    finally:
+        _close_machine(machine)
+
+
+def _policy_row(machine: Machine, result) -> dict[str, Any]:
+    bitmap = machine._coverage_map.snapshot_bytes()
+    dest = machine.read_memory(_DMA_DEST, 4)
+    row: dict[str, Any] = {
+        "status": result.status,
+        "edges": count_edges(bytes(bitmap)),
+        "instructions": result.instructions,
+        "pc": f"0x{result.pc & ~1:x}",
+        "flag": machine.read_u32(_DMA_DEST),
+        "dest_hex": dest.hex(),
+    }
+    if machine.irq_policy.enabled:
+        summary = machine.irq_policy.summary()
+        row["events"] = summary["events"]
+        row["kept"] = summary["kept"]
+        row["rejected"] = summary["rejected"]
+    if machine.dma_policy.enabled:
+        row["transfers"] = machine.dma_policy.summary()["transfers"]
+    return row
 
 
 def labeled_search_improved(report: dict[str, Any]) -> bool:

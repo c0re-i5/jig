@@ -1,0 +1,49 @@
+# Synthetic machine for the dma-copy fixture.
+# The channel is an inferred window. run.dma_policy performs the copy.
+name: dma-copy
+description: >
+  Programs a DMA-shaped channel on an inferred window and waits until the
+  destination holds the injected testcase bytes.
+arch: cortex-m
+endian: little
+
+load:
+  base: 0x00000000
+
+memory:
+  - name: flash
+    base: 0x00000000
+    size: 0x1000
+    perms: rx
+  - name: sram
+    base: 0x20000000
+    size: 0x1000
+    perms: rw
+  - name: dma
+    base: 0x40001000
+    size: 0x100
+    perms: rw
+    peripheral: inferred
+
+boot:
+  mode: vector
+  vector_base: 0x00000000
+
+run:
+  timeout_ms: 1000
+  max_instructions: 500
+  halt_on_bkpt: true
+  trace_limit: 64
+  irq_policy: false
+  dma_policy: false
+
+fuzz:
+  mode: buffer
+  buffer:
+    address: 0x20000100
+    max_size: 16
+
+unmapped:
+  action: fault
+  read_default: 0
+  log: true
