@@ -38,12 +38,23 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install jigfw with dev dependencies
         run: python -m pip install -e ".[dev]"
 
-      - name: Build the Rust MMIO core
-        run: cargo build --release --manifest-path crates/jig-core/Cargo.toml
+      - name: Test the Rust workspace
+        run: cargo test --workspace --all-targets
+
+      - name: Lint the campaign monitor
+        # jig-core predates this lint gate. The new binary is crates/jig.
+        run: cargo clippy -p jig --all-targets -- -D warnings
+
+      - name: Build the Rust workspace
+        # jig-core's cdylib is what the Python loader opens. The monitor
+        # binary is crates/jig. Both land in the workspace target directory.
+        run: cargo build --release --workspace
 
       - name: Run pytest
         # qemu-system-arm is an Ubuntu package, but Renode is not. Leave both

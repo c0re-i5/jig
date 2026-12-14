@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/jig-core", "crates/jig"]
+
+# Shared with the cdylib. Release builds of jig-core keep the same profile
+# the Python loader has always used.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
