@@ -108,6 +108,8 @@ python -m rehost.modbus_master -c board.yaml -f dump.bin --read-holding 1:0:4
 
 A real dump will touch peripherals the profile only stores (DMA, AFIO, the flash interface). `jig-emu run -v` and the poll log name what it is waiting on; model the missing behavior generically (a `memory:` window with `follow` rules, or a chip-family plugin) rather than patching the image.
 
+`examples/fx3u_24mr_fuzz.yaml` is the eval harness for that shape: the same chip and transceiver placeholders, block execution with rejoin, and `run.irq_policy` plus `run.devstate` turned on. The flash image is not in this repository. The short before/after commands are in [fx3u-policy-delta.md](fx3u-policy-delta.md).
+
 ## Tests
 
 `tests/test_rs485_modbus.py` covers the CRC against the Modbus guide's worked examples, every request builder, reply decoding, the character time and 3.5-character silence, bus collisions and frame logging, master timeouts and exceptions, the F103 clock tree and GPIO, the transceiver's DE/RE/baud/TC behavior, snapshots, and an end-to-end run where `tests/fw/stm32f103_modbus/slave.c` (built with `arm-none-eabi-gcc`, skipped without it) answers every function code, exceptions, a broadcast, a wrong unit and a corrupt frame through the RS485 model, and a PTY round trip.
