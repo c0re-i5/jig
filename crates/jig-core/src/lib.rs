@@ -7,6 +7,7 @@
 //! returns to the Python callback the bridge registered.
 
 mod engine;
+mod mmio_trace;
 
 use engine::{Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
@@ -736,6 +737,47 @@ pub extern "C" fn jig_core_set_baseline(eng: *mut Engine, base: u32, bytes: u64)
 pub extern "C" fn jig_core_restore_dirty(eng: *mut Engine, base: u32) -> i32 {
     let Some(eng) = engine(eng) else { return 0 };
     if eng.restore_dirty(base) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_open(eng: *mut Engine, path: *const c_char) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if path.is_null() {
+        return -1;
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+    if eng.open_mmio_trace(bytes) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_sample(eng: *mut Engine, write: u32, addr: u32, size: u32, value: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.mmio_trace_sample(write != 0, addr, size, value);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_at(
+    eng: *mut Engine, write: u32, addr: u32, size: u32, value: u32, pc: u32, insn: u64,
+) {
+    let Some(eng) = engine(eng) else { return };
+    eng.mmio_trace_at(write != 0, addr, size, value, pc, insn);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_mark(eng: *mut Engine, seq: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.mmio_trace_mark(seq);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_flush(eng: *mut Engine) {
+    let Some(eng) = engine(eng) else { return };
+    eng.mmio_trace_flush();
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_mmio_trace_count(eng: *mut Engine) -> u64 {
+    engine(eng).map(|eng| eng.mmio_trace_count()).unwrap_or(0)
 }
 
 #[no_mangle]
