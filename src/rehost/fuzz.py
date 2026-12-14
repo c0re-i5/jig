@@ -24,7 +24,9 @@ after a fixed number of guest instructions. ``jig-emu fuzz`` drives that
 hook from an in-process campaign (``rehost.campaign``, including
 ``--cmplog`` and ``jig-emu triage``) or, when spawned by afl-fuzz, from
 an AFL++ persistent-mode forkserver (``rehost.forkserver``). Both call
-``checkpoint`` once, then ``exec_one``.
+``checkpoint`` once, then ``exec_one``. When a device-state stash is
+armed, ``exec_one`` restores that guest image instead of the boot
+checkpoint and the host marks the stashed phase current.
 """
 
 from __future__ import annotations
@@ -262,6 +264,12 @@ class FuzzHarness:
         dma = getattr(self.machine, "dma_policy", None)
         if dma is not None:
             dma.attach_input(blob)
+        # Phase scheduling serves this buffer from its own cursor once the
+        # kept phase is open. A restore does not clear it; the next apply
+        # replaces it. The hook ignores the bytes while the phase is closed.
+        devstate = getattr(self.machine, "devstate", None)
+        if devstate is not None and devstate.enabled:
+            devstate.attach_input(blob)
 
     def _apply_buffer(self, data: bytes) -> None:
         window = self.config.buffer
@@ -534,6 +542,9 @@ class PersistentHarness:
 
     Take the checkpoint before any fuzzer bytes are applied, so each
     ``exec_one`` starts from the same CPU, RAM, peripheral, and NVIC state.
+    A device-state stash, when ``prefer_stash`` is set, replaces that
+    guest image for the run: the schedule and the phase name stay on the
+    host, the same way IRQ and DMA decisions do.
     ``boot`` snapshots reset. ``banner`` and ``instructions`` run the guest
     once to a post-boot state and snapshot that. The in-tree campaign
     (including CmpLog and triage) and the AFL++ forkserver both call
@@ -701,7 +712,23 @@ class PersistentHarness:
         self.machine.restore(self._snapshot)
 
     def exec_one(self, data: bytes):
-        self.reset_to_checkpoint()
+        devstate = getattr(self.machine, "devstate", None)
+        use_stash = (
+            devstate is not None
+            and devstate.enabled
+            and devstate.prefer_stash
+            and devstate.stash is not None
+        )
+        if use_stash:
+            # Guest image comes from the phase stash. The schedule stays on
+            # the host and marks that phase current for this run. The boot
+            # checkpoint is still taken so a later call can start cold.
+            if self._snapshot is None:
+                self.checkpoint()
+            self.machine.restore(devstate.stash)
+            devstate.prepare_resume()
+        else:
+            self.reset_to_checkpoint()
         self.fuzz.apply(data)
         run = self.machine.config.run
         limits = self.fuzz.config.exec

@@ -68,6 +68,14 @@ FIXTURES: dict[str, dict[str, str]] = {
             "A passing checksum halts."
         ),
     },
+    "scan-gate": {
+        "asm": "scan_gate.s",
+        "config": "scan_gate.yaml",
+        "summary": (
+            "Steps a mode word and a timer enable, and halts only when input "
+            "and an IRQ arrive after that enable."
+        ),
+    },
     "uart-gpio-rv32": {
         "asm": "uart_gpio_rv32.s",
         "config": "uart_gpio_rv32.yaml",

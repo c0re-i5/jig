@@ -290,4 +290,6 @@ the default list.
   The first cut of both is [irq-dma.md](irq-dma.md).
 - A campaign dictionary stage on top of the recovered constants. The
   grammar pass and the `JIGMSTR1` seed are [grammar.md](grammar.md).
+- Holding that stream until a later phase. The phase model is
+  [devstate.md](devstate.md).
 - External P2IM and µEmu images, still out of scope for this tree.

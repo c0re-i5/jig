@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_mmio_trace(run)
     _add_regmodel(run)
     _add_irq_dma(run)
+    _add_devstate(run)
     run.add_argument(
         "--dump",
         action="append",
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     _add_mmio_trace(fuzz)
     _add_regmodel(fuzz)
     _add_irq_dma(fuzz)
+    _add_devstate(fuzz)
     fuzz.add_argument("-v", "--verbose", action="store_true")
 
     triage = sub.add_parser(
@@ -276,6 +278,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Also write the JIGMSTR1 seed bytes. The report's seed_hex is the same bytes.",
     )
     grammar.add_argument("-v", "--verbose", action="store_true")
+    devstate = model_sub.add_parser(
+        "devstate",
+        help="Fit a phase schedule and write a jig.devstate.v1 report",
+    )
+    _add_machine_source(devstate)
+    devstate.add_argument(
+        "--input",
+        help="Bytes released when the kept phase opens. Omit for an empty payload.",
+    )
+    devstate.add_argument("--out", required=True, help="Report to write (.json or .yaml)")
+    devstate.add_argument("-v", "--verbose", action="store_true")
 
     plugins = sub.add_parser("plugins", help="List MMIO plugins and CPU backends")
     plugins.add_argument("-v", "--verbose", action="store_true")
@@ -439,6 +452,23 @@ def _fixtures() -> int:
     return 0
 
 
+def _add_devstate(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--devstate",
+        action="store_true",
+        help=(
+            "Fit a phase schedule from control writes and timer enables, then "
+            "run with input and IRQs held until the kept phase. "
+            "Off unless this flag or run.devstate is set. See docs/devstate.md."
+        ),
+    )
+    parser.add_argument(
+        "--devstate-out",
+        metavar="PATH",
+        help="Write the jig.devstate.v1 schedule report after --devstate fits it.",
+    )
+
+
 def _add_irq_dma(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--irq-policy",
@@ -586,6 +616,9 @@ def _machine_from_args(args: argparse.Namespace) -> Machine:
     if getattr(args, "dma_policy", False):
         machine.config.run.dma_policy = True
         machine.dma_policy.enabled = True
+    if getattr(args, "devstate", False):
+        machine.config.run.devstate = True
+        machine.devstate.enabled = True
     if machine.config.run.timeout_ms == 0 and machine.config.run.max_instructions == 0:
         raise RehostError("set a timeout or an instruction limit so the run cannot hang")
     return machine
@@ -635,6 +668,17 @@ def _fuzz(args: argparse.Namespace) -> int:
         if not path.is_file():
             raise RehostError(f"fuzz input not found: {path}")
         extra.append(path.read_bytes())
+    if machine.devstate.enabled:
+        from rehost.devstate import fit_schedule, write_devstate
+
+        payload = extra[0] if extra else b""
+        if not payload and seed_files:
+            payload = seed_files[0].read_bytes()
+        report = fit_schedule(machine, payload)
+        dest = getattr(args, "devstate_out", None)
+        if dest:
+            write_devstate(dest, report)
+            print(f"wrote {dest}", file=sys.stderr)
     campaign = Campaign(
         machine,
         out=Path(args.out),
@@ -728,6 +772,8 @@ def _model(args: argparse.Namespace) -> int:
         return _model_eval(args)
     if args.model_cmd == "grammar":
         return _model_grammar(args)
+    if args.model_cmd == "devstate":
+        return _model_devstate(args)
     raise RehostError(f"unknown model command {args.model_cmd}")
 
 
@@ -904,6 +950,49 @@ def _model_grammar(args: argparse.Namespace) -> int:
     return 0
 
 
+def _model_devstate(args: argparse.Namespace) -> int:
+    from rehost.devstate import fit_schedule, write_devstate
+
+    machine = _machine_from_args(args)
+    try:
+        if args.input == "-":
+            payload = read_input(stdin=sys.stdin.buffer)
+        elif args.input:
+            payload = read_input(path=args.input)
+        else:
+            payload = b""
+        report = fit_schedule(machine, payload)
+    finally:
+        close = getattr(machine.backend, "close", None)
+        if close is not None:
+            close()
+    write_devstate(args.out, report)
+    solved = report["solved"]
+    blank = report["blank"]
+    stateless = report["stateless"]
+    schedule = report["schedule"]
+    phase = schedule["phase"] if schedule["phase"] else "immediate"
+    stash = report.get("stash") or {}
+    print(
+        "\n".join(
+            [
+                f"status: {solved['status']}",
+                f"edges: {solved['edges']}",
+                f"blank: {blank['status']} edges: {blank['edges']}",
+                f"stateless: {stateless['status']} edges: {stateless['edges']}",
+                f"phase: {phase}",
+                f"delay: {schedule['delay']}",
+                f"deeper: {str(report['deeper']).lower()}",
+                f"replay: {str(report['replay']['match']).lower()}",
+                f"stash: {stash.get('status', 'none')}",
+                f"execs: {report['execs']}",
+                f"wrote {args.out}",
+            ]
+        )
+    )
+    return 0
+
+
 def _model_eval(args: argparse.Namespace) -> int:
     from rehost.regeval import COMPARABLE_FIXTURES, evaluate, write_evaluation
 
@@ -956,6 +1045,12 @@ def _model_eval(args: argparse.Namespace) -> int:
         lines.append(
             f"grammar: {blank['status']} {blank['edges']} edges -> "
             f"{solved['status']} {solved['edges']} edges"
+        )
+    devstate = report.get("devstate")
+    if devstate:
+        lines.append(
+            f"devstate: {devstate['blank']['status']} {devstate['blank']['edges']} edges -> "
+            f"{devstate['solved']['status']} {devstate['solved']['edges']} edges"
         )
     lines.append(f"wrote {args.out}")
     print("\n".join(lines))
@@ -1056,6 +1151,14 @@ def _run(args: argparse.Namespace) -> int:
     machine = _machine_from_args(args)
     try:
         data = _read_run_input(args, machine)
+        if machine.devstate.enabled:
+            from rehost.devstate import fit_schedule, write_devstate
+
+            report = fit_schedule(machine, data or b"")
+            dest = getattr(args, "devstate_out", None)
+            if dest:
+                write_devstate(dest, report)
+                print(f"wrote {dest}", file=sys.stderr)
         if data is not None:
             FuzzHarness(machine).apply(data)
         _queue_modbus(args, machine)

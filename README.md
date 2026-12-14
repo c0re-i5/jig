@@ -62,6 +62,7 @@ src/rehost/
   baseline.py       coverage and throughput artifact for one config
   regmodel.py       access-pattern register classes, data stream, response search
   grammar.py        parser-structure and checksum recovery, multi-stream seeds
+  devstate.py       phase model, phase-relative schedule, stash restore
   regeval.py        classification and coverage measurement on in-repo fixtures
   campaign.py       in-process coverage-guided campaign
   forkserver.py     AFL++ persistent-mode forkserver
@@ -156,6 +157,7 @@ jig-emu model classify --mmio-trace trace.mmio --firmware image.bin --out model.
 jig-emu model search --config board.yaml --firmware image.bin --blank-peripherals --out model.yaml
 jig-emu model eval --out regmodel-eval.json
 jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
+jig-emu model devstate --fixture scan-gate --input payload.bin --out devstate.json
 jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
@@ -176,11 +178,12 @@ jig-emu model classify --mmio-trace uart.mmio --fixture uart-gpio --out uart.mod
 jig-emu model search --fixture uart-gpio --blank-peripherals --rounds 4 --out uart.model.yaml
 jig-emu model eval --out regmodel-eval.json
 jig-emu model grammar --fixture frame-parse --out grammar.json --seed-out frame.seed
+jig-emu model devstate --fixture scan-gate --input payload.bin --out devstate.json
 ```
 
 `model search` restores a boot snapshot for each candidate read of a status, hybrid, or unknown register and keeps the value that avoids a fault or a spin on that register and that covers the most AFL edges. Control writes are absorbed and read back. Data-register reads consume the current fuzz testcase: each data address has its own little-endian cursor from byte 0, rewound every execution. A run with no testcase returns 0. `RegisterModel.set_data_hook` replaces that stream. A `JIGMSTR1` testcase gives listed addresses their own buffers. Put `peripheral: inferred` on a window (or pass `--blank-peripherals` to `model search`) to serve it from the model. `run.regmodel` and `--regmodel` load a file. `--regmodel-out` writes it back after `run`, `fuzz`, or `baseline`, including labels learned while online. `--regmodel-offline` freezes the classes. The model is host state; a snapshot restore does not roll it back.
 
-`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. Its `grammar` section runs `frame-parse`: a blank or unstructured seed stops at the first compare, and the inferred seed halts with more edges. It does not download or run external firmware suites.
+`model eval` reports classification accuracy on a small labeled Thumb program in this repo, whether search turns that program's status poll from an instruction limit into a halt, a hand-model versus inferred comparison for `uart-gpio` and `fuzz-echo`, and whether the labeled program's data-dependent branch gains edges when the data stream is fed. The same report's `irq_dma` section runs `irq-wait` and `dma-copy` twice: once with the IRQ and DMA policies off, once with them on. Its `grammar` section runs `frame-parse`: a blank or unstructured seed stops at the first compare, and the inferred seed halts with more edges. Its `devstate` section runs `scan-gate`: immediate delivery stops at the instruction cap, and the fitted phase schedule halts with more edges. It does not download or run external firmware suites.
 
 `model grammar` is that grammar pass on its own. It rewrites compare operands that appear in the data stream and keeps a rewrite only when the guest halts or covers more edges. See [docs/grammar.md](docs/grammar.md).
 
@@ -197,6 +200,20 @@ jig-emu model eval --out regmodel-eval.json
 ```
 
 `irq-wait` enables IRQ 0 and loops on `WFI` until the handler stores a marker. Without the policy the run stops at the instruction cap. `dma-copy` programs an inferred window like a DMA channel and loops until `0x20000000` holds `a5 5a 3c c3`. Those bytes come from the testcase, not from the image. `plant-floor` is unchanged: its SysTick and USART interrupt stay on the hand-written model.
+
+## Device state
+
+`run.devstate` and `--devstate` fit a host-side phase model, then run with that schedule. Phases are names for what the guest already did: a control-register write (`ctrl:<address>=<value>`), a timer or SysTick enable going from stopped to running (`timer:<plugin>`), and an IRQ the policy pended (`irq:<n>`). The search tries each observed phase at a small set of instruction delays. It keeps the schedule that halts or, failing that, covers more edges. A schedule that faults is not kept. See [docs/devstate.md](docs/devstate.md).
+
+The kept schedule holds the data-register stream and the IRQ policy until that phase has been current for the chosen number of retired instructions. The same checkpoint and the same schedule replay the same deliveries. A stash is a guest snapshot taken on the instruction after the phase is entered, before that instruction's interrupt check. Later `exec_one` calls can restore the stash instead of cold boot. The model and the schedule stay on the host, the same way IRQ and DMA decisions do.
+
+```bash
+jig-emu run --fixture scan-gate --input payload.bin
+jig-emu model devstate --fixture scan-gate --input payload.bin --out devstate.json
+jig-emu run --fixture scan-gate --devstate --input payload.bin
+```
+
+`payload.bin` is the byte `a5`. `scan-gate` writes a mode word, waits, does a short loop, enables the generic timer, and waits again. The handler accepts IRQ 0 only after that enable. The byte is sampled once before the timer and again only after an accepted IRQ. Without a schedule the run stops at the instruction cap. With the fitted schedule it halts, and a second run from the boot checkpoint matches. A stash resume also halts, in fewer instructions.
 
 ## Firmware image formats
 

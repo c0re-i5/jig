@@ -1,0 +1,58 @@
+# Synthetic machine for the scan-gate fixture.
+# The mode word and the data register share one inferred window.
+# The timer is the generic plugin; its enable is the phase the scheduler
+# has to reach before an IRQ or a data byte is useful.
+name: scan-gate
+description: >
+  Writes a mode word, enables a timer, and halts only if an IRQ and a
+  data byte arrive after that enable. Earlier delivery spins.
+arch: cortex-m
+endian: little
+
+load:
+  base: 0x00000000
+
+memory:
+  - name: flash
+    base: 0x00000000
+    size: 0x1000
+    perms: rx
+  - name: sram
+    base: 0x20000000
+    size: 0x1000
+    perms: rw
+  - name: mmio
+    base: 0x40001000
+    size: 0x100
+    perms: rw
+    peripheral: inferred
+  - name: tick
+    base: 0x40002000
+    size: 0x100
+    perms: rw
+    peripheral: timer
+
+boot:
+  mode: vector
+  vector_base: 0x00000000
+
+run:
+  timeout_ms: 2000
+  max_instructions: 400
+  halt_on_bkpt: true
+  trace_limit: 32
+  execution: instruction
+  irq_policy: false
+  dma_policy: false
+  devstate: false
+
+fuzz:
+  mode: buffer
+  buffer:
+    address: 0x20000200
+    max_size: 16
+
+unmapped:
+  action: fault
+  read_default: 0
+  log: true

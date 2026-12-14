@@ -27,12 +27,16 @@ and pended again on the next execution. A fire that faults before the
 handler returns is rejected and is not pended again. The schedule for a
 given kept and rejected set is the instruction count, so two executions
 from the same checkpoint match.
+
+``gate``, when set, is a host predicate checked after a wait is
+recognized and before the pend. The device-state scheduler uses it to
+hold a line until a phase. ``None`` leaves this policy unchanged.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from rehost.coverage import edge_location
 from rehost.errors import BackendError
@@ -63,6 +67,10 @@ class IrqPolicy:
         self._pc_hits: dict[int, int] = {}
         self._in_handler: set[int] = set()
         self._completed: set[int] = set()
+        # Host hooks. Not guest state. ``gate`` returns false to skip a pend
+        # the wait would otherwise take. ``on_pend`` sees a pend that happened.
+        self.gate: Callable[[], bool] | None = None
+        self.on_pend: Callable[[int, str], None] | None = None
 
     def begin_execution(self) -> None:
         """Clear one execution. Kept and rejected lines survive."""
@@ -92,6 +100,9 @@ class IrqPolicy:
         reason = self._wait_reason(machine, address, hits)
         if reason is None:
             return
+        gate = self.gate
+        if gate is not None and not gate():
+            return
         irq = self._choose(nvic)
         if irq is None:
             return
@@ -112,6 +123,9 @@ class IrqPolicy:
             machine._instructions,
             reason,
         )
+        note = self.on_pend
+        if note is not None:
+            note(irq, reason)
 
     def note_retired(self, machine, pc: int) -> None:
         """Count handler edges for the line whose handler is retiring ``pc``."""
