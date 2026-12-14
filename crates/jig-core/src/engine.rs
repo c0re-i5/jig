@@ -4,6 +4,7 @@
 //! Behavioral reference is the Python plugins and ``native/blockfast.c``. A
 //! modeled access stays here. ``None`` means the Python machine handles it.
 
+use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::{
     JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo,
     JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState,
@@ -354,6 +355,7 @@ pub struct Engine {
     pub exc_entries: u64,
     pub exc_returns: u64,
     pub fault_text: String,
+    mmio_log: Option<mmio_trace::MmioLog>,
 }
 
 impl Engine {
@@ -459,6 +461,7 @@ impl Engine {
             exc_entries: 0,
             exc_returns: 0,
             fault_text: String::new(),
+            mmio_log: None,
         }
     }
 
@@ -1053,6 +1056,68 @@ impl Engine {
         }
         let text = String::from_utf8_lossy(kind).into_owned();
         self.trace.push_back(TraceItem { kind: text, addr, size, value });
+    }
+
+    pub fn open_mmio_trace(&mut self, path: &[u8]) -> bool {
+        match mmio_trace::MmioLog::create(path) {
+            Ok(log) => {
+                self.mmio_log = Some(log);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn mmio_trace_sample(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        if self.mmio_log.is_none() {
+            return;
+        }
+        let pc = self.reg_read(self.reg_pc).unwrap_or(0) as u32 & !1;
+        let insn = mmio_trace::logical_insn(self.instructions, self.in_fast_block, self.block_n, &self.block_pc, pc);
+        self.emit_mmio(write, addr, size, value, pc, insn);
+    }
+
+    pub fn mmio_trace_at(&mut self, write: bool, addr: u32, size: u32, value: u32, pc: u32, insn: u64) {
+        self.emit_mmio(write, addr, size, value, pc, insn);
+    }
+
+    pub fn mmio_trace_mark(&mut self, seq: u32) {
+        let ok = match self.mmio_log.as_mut() {
+            Some(log) => log.mark(seq).is_ok(),
+            None => return,
+        };
+        if !ok {
+            self.mmio_log = None;
+        }
+    }
+
+    pub fn mmio_trace_flush(&mut self) {
+        if let Some(log) = self.mmio_log.as_mut() {
+            let _ = log.flush();
+        }
+    }
+
+    pub fn mmio_trace_count(&self) -> u64 {
+        self.mmio_log.as_ref().map_or(0, |log| log.accesses)
+    }
+
+    fn note_mmio(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        self.mmio_trace_sample(write, addr, size, value);
+    }
+
+    fn emit_mmio(&mut self, write: bool, addr: u32, size: u32, value: u32, pc: u32, insn: u64) {
+        if self.mmio_log.is_none() {
+            return;
+        }
+        let width = u8::try_from(size).unwrap_or(u8::MAX);
+        let op = if write { OP_WRITE } else { OP_READ };
+        let ok = match self.mmio_log.as_mut() {
+            Some(log) => log.write_access(insn, pc, addr, value & mask(size), width, op).is_ok(),
+            None => return,
+        };
+        if !ok {
+            self.mmio_log = None;
+        }
     }
 
     pub fn mark_dirty(&mut self, addr: u32, size: u32) {
@@ -2748,8 +2813,10 @@ impl Engine {
     }
 
     fn trace_rw(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        let value = value & mask(size);
         let kind = if write { "write" } else { "read" };
-        self.push_trace(kind.as_bytes(), addr, size, value & mask(size));
+        self.push_trace(kind.as_bytes(), addr, size, value);
+        self.note_mmio(write, addr, size, value);
     }
 
     fn mem_store_value(&mut self, addr: u32, size: u32, value: u32) {

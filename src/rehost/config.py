@@ -60,6 +60,7 @@ _RUN_KEYS = {
     "max_resets",
     "halt_addresses",
     "trace_limit",
+    "mmio_trace",
     "collect_coverage",
     "svc_nop",
     "block_rejoin",
@@ -264,6 +265,8 @@ class RunConfig:
     # but a store or a CYCCNT read in a fast block sees the time of the block's start, so code that times
     # bit-banged signals from straight-line code is less exact.
     block_rejoin: bool = False
+    # Path of an opt-in peripheral MMIO trace. None leaves the log off.
+    mmio_trace: str | None = None
 
 
 @dataclass
@@ -621,6 +624,7 @@ def _parse_run(value: Any) -> RunConfig:
     if execution not in {"instruction", "block"}:
         raise ConfigError("run.execution must be 'instruction' or 'block'")
     block_rejoin = _bool(raw.get("block_rejoin", False), "run.block_rejoin")
+    mmio_trace = _parse_mmio_trace(raw.get("mmio_trace", None))
     return RunConfig(
         timeout_ms=timeout_ms,
         max_instructions=max_instructions,
@@ -633,7 +637,17 @@ def _parse_run(value: Any) -> RunConfig:
         svc_nop=svc_nop,
         execution=execution,
         block_rejoin=block_rejoin,
+        mmio_trace=mmio_trace,
     )
+
+
+def _parse_mmio_trace(value: Any) -> str | None:
+    """A path turns the access log on. ``false`` and omission leave it off."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, str) and value:
+        return value
+    raise ConfigError("run.mmio_trace must be a path, false, or omitted")
 
 
 def _parse_cpu(value: Any, *, arch: str) -> str | None:

@@ -26,6 +26,7 @@ from rehost.coverage import MAP_SIZE, edge_location
 from rehost.errors import BackendError, ConfigError, MachineError
 from rehost.image import LoadSegment, parse_firmware
 from rehost.memory import PERM_READ, PERM_WRITE, MemoryMap, access_mask, pages_touched
+from rehost.mmio_trace import OP_READ, OP_WRITE, MmioTraceWriter
 from rehost.nvic import EXC_SYSTICK, REDIRECT, SKIP, STOP
 from rehost.peripherals import create_peripheral
 from rehost.peripherals.bitband import Bitband
@@ -194,6 +195,9 @@ class Machine:
         self._halt_addresses = set(config.run.halt_addresses)
         self._fast_block_count = 0
         self._native = None
+        self._mmio_owner: str | None = None
+        self._mmio_writer: MmioTraceWriter | None = None
+        self._mmio_seq = 0
         self._install_hooks()
         self.backend.ensure_system_control()
         self._image_loaded = False
@@ -456,6 +460,7 @@ class Machine:
         self._fast_block_count = 0
         timeout_us = self.config.run.timeout_ms * 1000
         timed_out = False
+        self._mmio_mark()
         self._native_begin()
         try:
             pc = self.backend.read_register("pc")
@@ -471,6 +476,7 @@ class Machine:
                 self._detail = str(exc)
         finally:
             self._native_end()
+            self._mmio_flush()
         if self._reason is None and self.backend.cpu_fault:
             self._reason = STATUS_FAULT
             self._detail = self.backend.cpu_fault
@@ -1434,12 +1440,126 @@ class Machine:
         masked = value & 0xFFFFFFFF
         if size in (1, 2, 4):
             masked &= access_mask(size)
+        self._note_mmio(kind, address, size, masked)
         push = getattr(self._native, "push_trace", None) if self._native is not None else None
         if push is not None and getattr(self._native, "trace_on", False):
             push(kind, address, size, masked)
             return
         self._trace_total += 1
         self._trace.append(TraceEntry(kind=kind, address=address, size=size, value=masked))
+
+    def _ensure_mmio_trace(self) -> None:
+        if self._mmio_owner is not None:
+            return
+        path = self.config.run.mmio_trace
+        if not path:
+            return
+        native = self._native
+        opener = getattr(native, "open_mmio_trace", None)
+        if opener is not None:
+            if opener(path) != 0:
+                raise MachineError(f"cannot open MMIO trace {path}")
+            self._mmio_owner = "rust"
+            return
+        try:
+            self._mmio_writer = MmioTraceWriter(path)
+        except OSError as exc:
+            raise MachineError(f"cannot open MMIO trace {path}: {exc}") from exc
+        self._mmio_owner = "python"
+
+    def _mmio_mark(self) -> None:
+        self._ensure_mmio_trace()
+        if self._mmio_owner is None:
+            return
+        self._mmio_seq += 1
+        if self._mmio_owner == "rust":
+            self._native.mmio_mark(self._mmio_seq)
+        elif self._mmio_writer is not None:
+            self._mmio_writer.mark(self._mmio_seq)
+
+    def _mmio_flush(self) -> None:
+        if self._mmio_owner == "rust" and self._native is not None:
+            flush = getattr(self._native, "mmio_flush", None)
+            if flush is not None:
+                flush()
+        elif self._mmio_writer is not None:
+            self._mmio_writer.flush()
+
+    def _guest_pc(self) -> int:
+        try:
+            pc = int(self.backend.read_register("pc"))
+        except BackendError:
+            return 0
+        if self.config.arch.startswith("cortex"):
+            pc &= ~1
+        return pc & 0xFFFFFFFF
+
+    def _native_instructions(self) -> int | None:
+        """Live retired count from a C block hook, when that hook is installed."""
+        native = self._native
+        if native is None:
+            return None
+        state = getattr(native, "state", None)
+        contents = getattr(state, "contents", None)
+        raw = getattr(contents, "instructions", None)
+        if raw is None or callable(raw):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _logical_insn(self, pc: int) -> int:
+        total = self._native_instructions()
+        if total is None:
+            total = self._instructions
+        pcs = self._fast_pcs
+        if not pcs:
+            return total
+        cortex = self.config.arch.startswith("cortex")
+        want = pc & ~1 if cortex else pc
+        for index, entry in enumerate(pcs):
+            addr = entry[0] & ~1 if cortex else entry[0]
+            if addr == want:
+                start = total - len(pcs)
+                if start >= 0:
+                    return start + index + 1
+                break
+        return total
+
+    def _note_mmio(self, kind: str, address: int, size: int, value: int) -> None:
+        """Append one peripheral access when tracing is on.
+
+        Rust-modeled accesses are recorded from the native hook and do not
+        reach this method. Python-modeled accesses, including the system
+        control block when the core handed it back, do.
+        """
+        if self._mmio_owner is None or kind not in ("read", "write"):
+            return
+        if size in (1, 2, 4):
+            value &= access_mask(size)
+        value &= 0xFFFFFFFF
+        write = kind == "write"
+        native = self._native
+        if self._mmio_owner == "rust" and native is not None:
+            if native.in_fast_block():
+                native.mmio_note_engine(write, address, size, value)
+            else:
+                pc = self._guest_pc()
+                native.mmio_note_at(write, address, size, value, pc, self._logical_insn(pc))
+            return
+        pc = self._guest_pc()
+        writer = self._mmio_writer
+        if writer is None:
+            return
+        writer.write_access(
+            self._logical_insn(pc),
+            pc,
+            address,
+            value,
+            size,
+            OP_WRITE if write else OP_READ,
+        )
 
     def _make_result(self) -> RunResult:
         registers = self.backend.read_registers()

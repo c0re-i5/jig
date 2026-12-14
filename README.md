@@ -55,6 +55,8 @@ src/rehost/
   machine.py        map, load, boot, run, snapshot
   fuzz.py           RAM-buffer, MMIO-script, and UART-RX sinks, AFL++ input map
   coverage.py       AFL++ edge bitmap
+  mmio_trace.py     opt-in peripheral MMIO access log
+  baseline.py       coverage and throughput artifact for one config
   campaign.py       in-process coverage-guided campaign
   forkserver.py     AFL++ persistent-mode forkserver
   triage.py         fault class, bucket id, crash report
@@ -140,6 +142,8 @@ jig-emu run --backend qemu --fixture uart-gpio
 jig-emu run --backend renode --fixture uart-gpio
 jig-emu run --backend riscv --fixture uart-gpio-rv32
 jig-emu run --fixture fuzz-echo --input case.bin --snapshot-out after.json
+jig-emu run --config board.yaml --firmware image.bin --mmio-trace trace.mmio
+jig-emu baseline --config board.yaml --firmware image.bin --out baseline.json --execs 20
 jig-emu plugins
 jig-emu fixtures
 jig-emu inspect /path/to/image.elf
@@ -251,6 +255,7 @@ run:
   max_resets: 8         # silent reboot streak; 0 leaves only the other caps
   halt_addresses: []    # stop before executing these PCs
   trace_limit: 256
+  # mmio_trace: trace.mmio  # set a path to record peripheral accesses; omit to leave it off
   collect_coverage: false
 
 unmapped:
@@ -461,6 +466,27 @@ snap.write_json("state.json")
 ```
 
 The snapshot includes general-purpose registers, `sp`, `lr`, `pc`, `xpsr`, the Cortex-M banked stack and mask registers Unicorn exposes, every writable non-peripheral region, each plugin's `snapshot_state`, and the NVIC/SCB image (`cpu` in the JSON: enable, pending, active, priority, VTOR, priority grouping). Flash is not saved; reload the image, then restore. `Machine.restore` checks that the region set matches. A checkpoint taken for fuzzing therefore restores interrupt state with the RAM and the plugins. An RV32 snapshot stores the ABI names from [RISC-V](#risc-v) and an empty NVIC image. Its run report prints `ra` on the `lr` line.
+
+## MMIO access trace
+
+`--mmio-trace PATH`, or `run.mmio_trace` in the machine file, records every guest access to a peripheral window. The log is off when both are omitted. Each record stores the guest PC, the address, read or write, the access width, the value, and the retired-instruction count. The file is a compact little-endian log (`JIGMMIO1`), not the verbose ring that `-v` prints. The Rust core writes records for accesses it models; a plugin it hands back to Python is written from the same MMIO callback. [docs/mmio-trace.md](docs/mmio-trace.md) is the schema.
+
+```bash
+jig-emu run --config board.yaml --firmware image.bin --mmio-trace trace.mmio
+```
+
+`jig-emu fuzz --mmio-trace` appends one execution after another, with a mark record between them. A campaign that runs for a long time will grow that file for as long as the flag is set.
+
+## Baseline
+
+`jig-emu baseline` runs the machine file you already have, through the same persistent checkpoint the fuzzer restores, and writes a JSON artifact. Pass any config and any firmware. `--execs` is how many times that checkpoint is restored and run; the default is 1. `--input` applies one fuzz testcase and needs a `fuzz:` section. Wall time starts after the checkpoint warmup. `edges` is the number of hit bytes in the AFL bitmap for the last execution, not counting the sentinel at index 0. `coverage_pct` is that count over the 64 KiB map. `restore_ns_median` is the median time spent inside the in-process restore. `stable` is true when every execution agreed on status, instruction count, PC, edge count, and the bitmap.
+
+```bash
+jig-emu baseline --config board.yaml --firmware image.bin --out baseline.json --execs 20
+jig-emu baseline --fixture uart-gpio --out baseline.json --execs 5
+```
+
+The artifact records schema `jig.baseline.v1`, the firmware and config SHA-256, the engine that ran (`RustEngine`, the C block hook, or `python`), and the run limits. A later modeling change diffs this file.
 
 ## Fuzzing
 

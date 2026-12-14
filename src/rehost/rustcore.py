@@ -359,6 +359,12 @@ def load_library():
         ("jig_core_mark_dirty", [void_p, u32, u32], None),
         ("jig_core_set_baseline", [void_p, u32, u64], None),
         ("jig_core_restore_dirty", [void_p, u32], i32),
+        ("jig_core_mmio_trace_open", [void_p, ctypes.c_char_p], i32),
+        ("jig_core_mmio_trace_sample", [void_p, u32, u32, u32, u32], None),
+        ("jig_core_mmio_trace_at", [void_p, u32, u32, u32, u32, u32, u64], None),
+        ("jig_core_mmio_trace_mark", [void_p, u32], None),
+        ("jig_core_mmio_trace_flush", [void_p], None),
+        ("jig_core_mmio_trace_count", [void_p], u64),
     ):
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -404,6 +410,7 @@ class RustEngine:
         self.owns_scs = False
         self.active = False
         self.trace_on = False
+        self.mmio_tracing = False
         self._fast_cleared = False
         self._devices: list[tuple[str, object, int]] = []
         self._by_plugin: dict[int, int] = {}
@@ -715,6 +722,8 @@ class RustEngine:
             coverage.rebuild_dirty()
         if self.trace_on:
             self._drain_trace(machine)
+        if self.mmio_tracing:
+            self.mmio_flush()
         self._publish_fault(machine)
         if not machine.backend.cpu_fault:
             self._finish_idle(machine)
@@ -789,6 +798,40 @@ class RustEngine:
 
     def push_trace(self, kind: str, address: int, size: int, value: int) -> None:
         self.lib.jig_core_trace_push(self.handle, kind.encode(), address & 0xFFFFFFFF, size & 0xFFFFFFFF, value & 0xFFFFFFFF)
+
+    def open_mmio_trace(self, path: str) -> int:
+        rc = int(self.lib.jig_core_mmio_trace_open(self.handle, os.fsencode(path)))
+        self.mmio_tracing = rc == 0
+        return rc
+
+    def in_fast_block(self) -> bool:
+        return bool(self._flags()[3])
+
+    def mmio_note_engine(self, write: bool, address: int, size: int, value: int) -> None:
+        self.lib.jig_core_mmio_trace_sample(
+            self.handle,
+            1 if write else 0,
+            address & 0xFFFFFFFF,
+            size & 0xFFFFFFFF,
+            value & 0xFFFFFFFF,
+        )
+
+    def mmio_note_at(self, write: bool, address: int, size: int, value: int, pc: int, insn: int) -> None:
+        self.lib.jig_core_mmio_trace_at(
+            self.handle,
+            1 if write else 0,
+            address & 0xFFFFFFFF,
+            size & 0xFFFFFFFF,
+            value & 0xFFFFFFFF,
+            pc & 0xFFFFFFFF,
+            insn & ((1 << 64) - 1),
+        )
+
+    def mmio_mark(self, seq: int) -> None:
+        self.lib.jig_core_mmio_trace_mark(self.handle, seq & 0xFFFFFFFF)
+
+    def mmio_flush(self) -> None:
+        self.lib.jig_core_mmio_trace_flush(self.handle)
 
     def _flags(self) -> tuple[int, int, int, int, int]:
         live = ctypes.c_uint32()
@@ -874,11 +917,17 @@ class RustEngine:
         if machine is None:
             return
         addr = int(address)
+        size_n = int(size)
         if _SCS <= addr < _SCS + 0x1000 and not (0xE000E010 <= addr < 0xE000E020):
             if int(is_write):
-                machine.backend._on_scs_write(addr, int(size), int(value))
+                machine.backend._on_scs_write(addr, size_n, int(value))
+                machine._note_mmio("write", addr, size_n, int(value))
             else:
-                machine.backend._on_scs_read(addr, int(size), 0)
+                machine.backend._on_scs_read(addr, size_n, 0)
+                observed = 0
+                if machine._mmio_owner is not None and size_n in (1, 2, 4):
+                    observed = int.from_bytes(machine.backend.read_memory(addr, size_n), "little")
+                machine._note_mmio("read", addr, size_n, observed)
             return
         if int(is_write):
             machine._on_write_body(addr, int(size), int(value))

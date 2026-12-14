@@ -57,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Fuzz input file applied before execution. Use - to read stdin.",
     )
     run.add_argument("--snapshot-out", help="Write a JSON snapshot after the run")
+    _add_mmio_trace(run)
     run.add_argument(
         "--dump",
         action="append",
@@ -162,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         "(endian swap, plus or minus one). Off by default. Ignored when an "
         "AFL++ forkserver is attached.",
     )
+    _add_mmio_trace(fuzz)
     fuzz.add_argument("-v", "--verbose", action="store_true")
 
     triage = sub.add_parser(
@@ -175,6 +177,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Campaign directory that contains crashes/.",
     )
     triage.add_argument("-v", "--verbose", action="store_true")
+
+    baseline = sub.add_parser(
+        "baseline",
+        help="Record coverage and execution metrics for a firmware and config",
+    )
+    _add_machine_source(baseline)
+    baseline.add_argument("--out", required=True, help="JSON artifact to write")
+    baseline.add_argument(
+        "--execs",
+        type=int,
+        default=1,
+        help="How many times to execute from the persistent checkpoint (default: 1).",
+    )
+    baseline.add_argument(
+        "--input",
+        help="Fuzz input applied before each execution. Requires a fuzz: section.",
+    )
+    _add_mmio_trace(baseline)
+    baseline.add_argument("-v", "--verbose", action="store_true")
 
     plugins = sub.add_parser("plugins", help="List MMIO plugins and CPU backends")
     plugins.add_argument("-v", "--verbose", action="store_true")
@@ -251,6 +272,8 @@ def main(argv: list[str] | None = None) -> int:
             return _fuzz(args)
         if args.cmd == "triage":
             return _triage(args)
+        if args.cmd == "baseline":
+            return _baseline(args)
         return _run(args)
     except RehostError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -333,6 +356,18 @@ def _fixtures() -> int:
     return 0
 
 
+def _add_mmio_trace(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mmio-trace",
+        metavar="PATH",
+        help=(
+            "Write every peripheral MMIO access to PATH (compact JIGMMIO1 log). "
+            "Off unless this flag or run.mmio_trace is set. "
+            "Schema: docs/mmio-trace.md."
+        ),
+    )
+
+
 def _add_machine_source(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-c",
@@ -409,6 +444,9 @@ def _machine_from_args(args: argparse.Namespace) -> Machine:
         if args.max_instructions < 0:
             raise RehostError("--max-instructions must be >= 0")
         machine.config.run.max_instructions = args.max_instructions
+    trace = getattr(args, "mmio_trace", None)
+    if trace:
+        machine.config.run.mmio_trace = str(Path(trace))
     if machine.config.run.timeout_ms == 0 and machine.config.run.max_instructions == 0:
         raise RehostError("set a timeout or an instruction limit so the run cannot hang")
     return machine
@@ -501,6 +539,79 @@ def _triage(args: argparse.Namespace) -> int:
         note_crash(store, machine, data, result, crash_path=path)
     print(store.summary())
     return 0
+
+
+def _baseline(args: argparse.Namespace) -> int:
+    from rehost.baseline import capture_baseline, sha256_hex, write_baseline
+
+    if args.execs < 1:
+        raise RehostError("--execs must be >= 1")
+    machine = _machine_from_args(args)
+    try:
+        firmware, config = _baseline_identity(args, sha256_hex)
+        data = None
+        if args.input:
+            data = read_input(path=args.input)
+        record = capture_baseline(
+            machine,
+            execs=args.execs,
+            firmware=firmware,
+            config=config,
+            input_bytes=data,
+        )
+    finally:
+        close = getattr(machine.backend, "close", None)
+        if close is not None:
+            close()
+    write_baseline(args.out, record)
+    print(
+        "\n".join(
+            [
+                f"execs: {record['execs']}",
+                f"edges: {record['edges']}",
+                f"coverage: {record['coverage_pct']:.4f}%",
+                f"execs/sec: {record['execs_per_sec']:.1f}",
+                f"wall_s: {record['wall_s']:.3f}",
+                f"restore_ns_median: {record['restore_ns_median']}",
+                f"status: {record['status']}",
+                f"pc: {record['pc']}",
+                f"stable: {str(record['stable']).lower()}",
+                f"wrote {args.out}",
+            ]
+        )
+    )
+    return 0
+
+
+def _baseline_identity(args: argparse.Namespace, sha256_hex) -> tuple[dict, dict]:
+    """Firmware and config hashes recorded in the baseline artifact."""
+    if args.firmware:
+        blob = Path(args.firmware).read_bytes()
+        firmware = {
+            "path": str(Path(args.firmware).resolve()),
+            "sha256": sha256_hex(blob),
+            "size": len(blob),
+            "fixture": None,
+        }
+    else:
+        from rehost.fixtures import build_fixture
+
+        blob = build_fixture(args.fixture)
+        firmware = {
+            "path": None,
+            "sha256": sha256_hex(blob),
+            "size": len(blob),
+            "fixture": args.fixture,
+        }
+    if args.config:
+        config_path = Path(args.config).resolve()
+    else:
+        from rehost.fixtures import fixture_config_path
+
+        config_path = fixture_config_path(args.fixture).resolve()
+    raw = config_path.read_bytes()
+    config = {"path": str(config_path), "sha256": sha256_hex(raw), "size": len(raw)}
+    return firmware, config
 
 
 def _replay_target(args: argparse.Namespace) -> ReplayTarget:
