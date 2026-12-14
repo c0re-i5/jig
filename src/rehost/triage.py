@@ -45,6 +45,16 @@ Bucket id
     keep the earliest. ``seen`` counts every crashing execution merged into
     the bucket. ``jig-emu triage`` deletes ``buckets/`` and ``reports/`` and
     rebuilds them from the files in ``crashes/``, in sorted name order.
+
+Verdict
+    ``guest`` is a firmware fault: a memory hook, a fault exception, or a
+    deliberate guest abort. ``host`` is an emulator error, a modeling
+    artifact (a response trial the model judged invalid, or an unmodeled
+    frame), or a crash file whose name claims a signal but whose replay is
+    not a guest fault. ``unknown`` is a fault this classifier cannot place.
+    The bucket id does not include the verdict. A host stop is not a guest
+    bucket: a file named ``sig:11`` used to be read as a guest crash even
+    when replay produced no guest fault and the summary said ``buckets: 0``.
 """
 
 from __future__ import annotations
@@ -135,6 +145,42 @@ _PROT = re.compile(r"^prot (fetch|read|write) at (0x[0-9a-fA-F]+) size (\d+)$")
 _READ_INSN = re.compile(r"^could not read instruction at (0x[0-9a-fA-F]+)")
 _EXACT_EXC = re.compile(r"^exception (\d+)$")
 _HALT = re.compile(r"^halt address (0x[0-9a-fA-F]+)$")
+_ENGINE_EXC = re.compile(r"^(qemu|renode) exception (\d+) at (0x[0-9a-fA-F]+)$")
+_AFL_SIGNAL = re.compile(r"sig:(\d+)")
+_HOST_DETAIL = re.compile(
+    r"^(?:"
+    r"unicorn:|"
+    r"emu_stop failed|"
+    r"mem_map |"
+    r"mem_protect |"
+    r"mem_write |"
+    r"mem_read |"
+    r"cannot (?:read|write|map|align) |"
+    r"shmat\(|"
+    r"Traceback |"
+    r"Unicorn dropped the PC write|"
+    r"SIG(?:SEGV|BUS|ABRT|ILL)\b|"
+    r"host signal\b"
+    r")"
+)
+_GUEST_HOOK = {
+    "null_deref",
+    "unmapped_fetch",
+    "unmapped_read",
+    "unmapped_write",
+    "prot_fetch",
+    "prot_read",
+    "prot_write",
+}
+_GUEST_FAULT = {
+    "stack_overflow",
+    "bad_sp",
+    "hardfault",
+    "memmanage",
+    "bus_fault",
+    "usage_fault",
+}
+_GUEST_ABORT = {"bkpt", "halt_crash"}
 
 LIMITS = (
     "Unicorn's Cortex-M backend has no MPU and does not update CFSR, HFSR, "
@@ -145,7 +191,10 @@ LIMITS = (
     "the fault exception. The fingerprint is LR when it points at executable "
     "Thumb code, the retired-instruction tail, the last four edge indexes, "
     "and the integer frame at SP when IPSR is non-zero. It is not a "
-    "frame-pointer unwind."
+    "frame-pointer unwind. Verdict is guest, host, or unknown. A host "
+    "stop is an emulator error, a crash file whose replay is not a guest "
+    "fault, or a stop the register model judged invalid. The bucket id "
+    "does not include the verdict."
 )
 REPRESENTATIVE_RULE = (
     "The representative is the shortest crashing input for the bucket. "
@@ -191,6 +240,18 @@ class FaultClassification:
     handler_frame: tuple[int, int] | None
     material: str
     bucket_id: str
+    verdict: str
+    provenance: str
+
+
+@dataclass(frozen=True)
+class Disposition:
+    """Where one replay belongs. ``record`` is guest-bucket, host-note, or skip."""
+
+    verdict: str
+    provenance: str
+    classification: FaultClassification
+    record: str
 
 
 @dataclass(frozen=True)
@@ -249,8 +310,14 @@ def classify(
     *,
     memory=None,
     read_memory=None,
+    model_invalid: bool = False,
 ) -> FaultClassification:
-    """Name ``result`` from its detail line, registers, and optional map."""
+    """Name ``result`` from its detail line, registers, and optional map.
+
+    ``model_invalid`` is set when a register-model response trial was armed
+    for this run. The stop may look like a guest access, and the verdict
+    is still host: the model already judged that trial invalid.
+    """
     parsed = _parse(result.detail or "", result)
     if (
         parsed.fault_class in _ACCESS
@@ -282,11 +349,23 @@ def classify(
         handler_frame=frame,
         edges=edges,
     )
+    verdict, provenance = _verdict(parsed, result.detail or "", model_invalid=model_invalid)
+    explanation = _explain(parsed, result.detail or "")
+    if model_invalid:
+        explanation = (
+            "The register model judged this run invalid, so the stop is a "
+            "modeling artifact rather than a guest firmware fault. " + explanation
+        )
+    elif provenance == "host-engine":
+        explanation = (
+            "The stop was reported by the emulator, not by a guest memory "
+            "hook or a fault exception. " + explanation
+        )
     return FaultClassification(
         fault_class=parsed.fault_class,
         reason=parsed.reason,
         title=_TITLES.get(parsed.fault_class, parsed.fault_class),
-        explanation=_explain(parsed, result.detail or ""),
+        explanation=explanation,
         detail=result.detail or "",
         pc=result.pc & 0xFFFFFFFF,
         lr=result.lr & 0xFFFFFFFF,
@@ -304,7 +383,61 @@ def classify(
         handler_frame=frame,
         material=material,
         bucket_id=bucket_id(material),
+        verdict=verdict,
+        provenance=provenance,
     )
+
+
+def fault_verdict(result: RunResult, *, model_invalid: bool = False) -> str:
+    """``guest``, ``host``, or ``unknown`` for ``result``."""
+    return classify(result, model_invalid=model_invalid).verdict
+
+
+def afl_signal(name: str) -> int | None:
+    """The signal number in an AFL crash file name, if it has one."""
+    match = _AFL_SIGNAL.search(name)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def stop_is_host(result: RunResult, machine=None) -> bool:
+    """True when this stop must not be reported as a guest crash."""
+    return fault_verdict(result, model_invalid=_model_invalid(machine, result)) == "host"
+
+
+def replay_disposition(
+    result: RunResult,
+    *,
+    crash_name: str = "",
+    fuzz=None,
+    memory=None,
+    read_memory=None,
+    machine=None,
+) -> Disposition:
+    """How to file one replay of a crash input.
+
+    A guest fault becomes a bucket. A host engine error becomes a host
+    note. A file whose name claims a signal, but whose replay is not a
+    guest fault, is a host note too: the ``sig:11`` name is how the
+    forkserver reports a guest crash and how a real host segfault looks,
+    and only the replay separates them.
+    """
+    from rehost.fuzz import is_fuzz_crash
+
+    classification = classify(
+        result,
+        memory=memory,
+        read_memory=read_memory,
+        model_invalid=_model_invalid(machine, result),
+    )
+    if classification.verdict == "host":
+        return Disposition("host", classification.provenance, classification, "host-note")
+    if is_fuzz_crash(result, fuzz) and classification.verdict in {"guest", "unknown"}:
+        return Disposition(classification.verdict, classification.provenance, classification, "guest-bucket")
+    if afl_signal(crash_name) is not None:
+        return Disposition("host", "host-signal", classification, "host-note")
+    return Disposition(classification.verdict, classification.provenance, classification, "skip")
 
 
 def guest_reader(machine):
@@ -320,13 +453,46 @@ def guest_reader(machine):
 
 
 def note_crash(store: TriageStore, machine, data: bytes, result: RunResult, *, crash_path: Path | None = None) -> TriageNote:
-    """Classify ``result`` and merge it into ``store``."""
+    """Classify ``result`` and merge a guest or unknown fault into ``store``."""
     return store.record(
         data,
         result,
         memory=machine.memory,
         read_memory=guest_reader(machine),
         crash_path=crash_path,
+        machine_name=machine.config.name,
+        model_invalid=_model_invalid(machine, result),
+    )
+
+
+def note_host(
+    store: TriageStore,
+    machine,
+    data: bytes,
+    result: RunResult,
+    *,
+    crash_path: Path | None = None,
+    crash_name: str = "",
+) -> str | None:
+    """Record a host stop. Returns the note id, or None when this replay is a guest fault."""
+    name = crash_name or ("" if crash_path is None else crash_path.name)
+    disposition = replay_disposition(
+        result,
+        crash_name=name,
+        fuzz=machine.config.fuzz,
+        memory=machine.memory,
+        read_memory=guest_reader(machine),
+        machine=machine,
+    )
+    if disposition.record != "host-note":
+        return None
+    return store.record_host(
+        data,
+        result,
+        classification=disposition.classification,
+        provenance=disposition.provenance,
+        crash_path=crash_path,
+        claimed_signal=afl_signal(name),
         machine_name=machine.config.name,
     )
 
@@ -352,6 +518,9 @@ class TriageStore:
             reports = self.out / "reports"
             if reports.exists():
                 shutil.rmtree(reports)
+            host = self.out / "host"
+            if host.exists():
+                shutil.rmtree(host)
             self._write_index({"version": 1, "buckets": {}})
 
     def record(
@@ -363,8 +532,14 @@ class TriageStore:
         read_memory=None,
         crash_path: Path | None = None,
         machine_name: str = "",
+        model_invalid: bool = False,
     ) -> TriageNote:
-        classification = classify(result, memory=memory, read_memory=read_memory)
+        classification = classify(
+            result,
+            memory=memory,
+            read_memory=read_memory,
+            model_invalid=model_invalid,
+        )
         blob = bytes(data)
         with self._lock():
             index = self._read_index()
@@ -432,13 +607,108 @@ class TriageStore:
             return []
         return [Path(entry["report"]) for entry in buckets.values()]
 
+    def record_host(
+        self,
+        data: bytes,
+        result: RunResult,
+        *,
+        classification: FaultClassification,
+        provenance: str,
+        crash_path: Path | None = None,
+        claimed_signal: int | None = None,
+        machine_name: str = "",
+    ) -> str:
+        """File a host stop outside the guest buckets.
+
+        The id hashes the provenance, the replay class, and the claimed
+        signal. A second copy of the same host stop increments ``seen``.
+        """
+        blob = bytes(data)
+        claimed = "-" if claimed_signal is None else str(claimed_signal)
+        material = "|".join(
+            (
+                provenance,
+                classification.fault_class,
+                classification.detail,
+                f"{classification.pc & 0xFFFFFFFF:08x}",
+                claimed,
+            )
+        )
+        note_id = hashlib.sha256(material.encode("utf-8")).hexdigest()[:BUCKET_ID_HEX]
+        with self._lock():
+            index = self._read_host_index()
+            notes = index["notes"]
+            current = notes.get(note_id)
+            seen = 1 if current is None else int(current["seen"]) + 1
+            preview, truncated = _hex_preview(blob)
+            doc = {
+                "version": 1,
+                "verdict": "host",
+                "provenance": provenance,
+                "note_id": note_id,
+                "seen": seen,
+                "machine": machine_name,
+                "claimed_signal": claimed_signal,
+                "replay_status": result.status,
+                "replay_detail": classification.detail,
+                "replay_verdict": classification.verdict,
+                "replay_provenance": classification.provenance,
+                "fault_class": classification.fault_class,
+                "pc": _hex(classification.pc),
+                "sp": _hex(classification.sp),
+                "lr": _hex(classification.lr),
+                "explanation": classification.explanation,
+                "input": {
+                    "sha256": hashlib.sha256(blob).hexdigest(),
+                    "length": len(blob),
+                    "hex": preview,
+                    "hex_truncated": truncated,
+                    "crash_file": None if crash_path is None else str(Path(crash_path).resolve()),
+                },
+            }
+            directory = self.out / "host"
+            _atomic_write(
+                directory / f"{note_id}.json",
+                (json.dumps(doc, indent=2) + "\n").encode("utf-8"),
+            )
+            _atomic_write(directory / f"{note_id}.bin", blob)
+            notes[note_id] = {
+                "provenance": provenance,
+                "seen": seen,
+                "replay_status": result.status,
+                "fault_class": classification.fault_class,
+                "path": str((directory / f"{note_id}.json").resolve()),
+            }
+            self._write_host_index(index)
+        return note_id
+
+    def host_count(self) -> int:
+        try:
+            return len(self._read_host_index()["notes"])
+        except RehostError:
+            return 0
+
     def summary(self) -> str:
         buckets = self._read_index()["buckets"]
-        lines = [f"buckets: {len(buckets)}"]
+        hosts = self._read_host_index()["notes"]
+        guest = sum(1 for entry in buckets.values() if entry.get("verdict", "guest") == "guest")
+        unknown = sum(1 for entry in buckets.values() if entry.get("verdict") == "unknown")
+        lines = [
+            f"buckets: {len(buckets)}",
+            f"guest: {guest}",
+            f"host: {len(hosts)}",
+            f"unknown: {unknown}",
+        ]
         for bucket_id, entry in buckets.items():
             lines.append(
                 f"bucket: {bucket_id} class: {entry['fault_class']} "
+                f"verdict: {entry.get('verdict', 'guest')} "
                 f"seen: {entry['seen']} report: {entry['report']}"
+            )
+        for note_id, entry in hosts.items():
+            lines.append(
+                f"host-note: {note_id} provenance: {entry['provenance']} "
+                f"replay: {entry.get('replay_status', '-')} seen: {entry['seen']}"
             )
         return "\n".join(lines)
 
@@ -469,6 +739,24 @@ class TriageStore:
     def _write_index(self, index: dict) -> None:
         _atomic_write(
             self.out / "buckets" / "index.json",
+            (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        )
+
+    def _read_host_index(self) -> dict:
+        path = self.out / "host" / "index.json"
+        if not path.is_file():
+            return {"version": 1, "notes": {}}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RehostError(f"host triage index is not JSON: {path}") from exc
+        if data.get("version") != 1 or not isinstance(data.get("notes"), dict):
+            raise RehostError(f"host triage index {path} has an unexpected shape")
+        return data
+
+    def _write_host_index(self, index: dict) -> None:
+        _atomic_write(
+            self.out / "host" / "index.json",
             (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         )
 
@@ -518,6 +806,8 @@ def render_markdown(doc: dict) -> str:
         "",
         f"Title: {doc['title']}",
         f"Fault class: {doc['fault_class']}",
+        f"Verdict: {doc.get('verdict', 'guest')}",
+        f"Provenance: {doc.get('provenance', '-')}",
         f"Reason: {doc['reason']}",
         f"Bucket: {doc['bucket_id']}",
         f"Seen: {doc['seen']}",
@@ -579,6 +869,8 @@ def _document(
         "version": 1,
         "bucket_id": bucket_id,
         "fault_class": classification.fault_class,
+        "verdict": classification.verdict,
+        "provenance": classification.provenance,
         "reason": classification.reason,
         "title": classification.title,
         "explanation": classification.explanation,
@@ -624,6 +916,8 @@ def _index_entry(doc: dict, out: Path) -> dict:
     bucket_id = doc["bucket_id"]
     return {
         "fault_class": doc["fault_class"],
+        "verdict": doc.get("verdict", "guest"),
+        "provenance": doc.get("provenance", ""),
         "reason": doc["reason"],
         "seen": doc["seen"],
         "input_length": doc["input"]["length"],
@@ -745,7 +1039,48 @@ def _parse(detail: str, result: RunResult) -> _Parsed:
         return _Parsed("halt_crash", "halt", address=_addr(match.group(1)))
     if "SYSRESETREQ" in detail or "VECTRESET" in detail:
         return _Parsed("other", "reset")
+    match = _ENGINE_EXC.fullmatch(detail)
+    if match:
+        engine = match.group(1)
+        number = int(match.group(2))
+        address = _addr(match.group(3))
+        fault_class = _FAULT_EXC.get(number)
+        if fault_class is None:
+            return _Parsed("other", f"{engine}-exc-{number}", address=address, exc=number)
+        return _Parsed(fault_class, "engine", address=address, exc=number)
     return _Parsed("other", "unknown")
+
+
+def _model_invalid(machine, result: RunResult) -> bool:
+    """True when a register-model response trial was armed for this fault."""
+    if machine is None or result.status != "fault":
+        return False
+    model = getattr(machine, "_regmodel", None)
+    return getattr(model, "_trial", None) is not None
+
+
+def _verdict(parsed: _Parsed, detail: str, *, model_invalid: bool) -> tuple[str, str]:
+    """Provenance of one stop. Guest classes win over a ``unicorn:`` prefix.
+
+    Unicorn reports a guest fetch fault as ``UC_ERR_FETCH_UNMAPPED``. That
+    string is already a guest class. A ``unicorn:`` line that did not match
+    a guest class is the emulator failing on its own.
+    """
+    if model_invalid:
+        return "host", "model-invalid"
+    if parsed.fault_class in _GUEST_HOOK:
+        return "guest", "guest-hook"
+    if parsed.fault_class in _GUEST_FAULT or parsed.reason == "reset":
+        return "guest", "guest-fault"
+    if parsed.fault_class in _GUEST_ABORT:
+        return "guest", "guest-abort"
+    if parsed.reason.startswith(("qemu-exc-", "renode-exc-")):
+        return "guest", "guest-fault"
+    if _HOST_DETAIL.match(detail.strip()):
+        return "host", "host-engine"
+    if parsed.reason == "fp-frame":
+        return "host", "model-invalid"
+    return "unknown", "unresolved"
 
 
 def _vector_parsed(exc: int, address: int, reason: str) -> _Parsed:

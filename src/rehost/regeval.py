@@ -18,10 +18,10 @@ import yaml
 from rehost.baseline import capture_baseline, count_edges
 from rehost.config import parse_config, read_config_mapping
 from rehost.coverage import CoverageMap
+from rehost.devstate import fit_schedule
 from rehost.fixtures import FIXTURES, build_fixture, fixture_config_path
 from rehost.fixtures.assemble import assemble
 from rehost.fuzz import PersistentHarness
-from rehost.devstate import fit_schedule
 from rehost.grammar import infer_grammar
 from rehost.machine import Machine
 from rehost.mmio_trace import read_trace
@@ -37,7 +37,9 @@ from rehost.regmodel import (
     model_from_dict,
     search_responses,
 )
-from rehost.result import STATUS_HALTED, STATUS_LIMIT
+from rehost.result import STATUS_HALTED, STATUS_LIMIT, RunResult
+from rehost.surfaces import SCHEMA as SURFACES_SCHEMA
+from rehost.surfaces import discover_surfaces
 
 EVAL_SCHEMA = "jig.regmodel.eval.v1"
 # Straight-line fixtures. A hand model and an inferred window execute the
@@ -58,6 +60,8 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
         "irq_dma": irq_dma_report(),
         "grammar": grammar_report(),
         "devstate": devstate_report(),
+        "surfaces": surfaces_report(),
+        "triage": triage_report(),
         "notes": [
             "Consumer hints are a short Thumb walk, plus one register copy.",
             "Data-register reads take the current fuzz input, one little-endian "
@@ -77,6 +81,17 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
             "devstate measures scan-gate. Immediate delivery misses the compare "
             "that sits behind a timer enable. The fitted schedule reaches it. "
             "See docs/devstate.md.",
+            (
+                "surfaces measures the surfaces fixture. The hand label is two data "
+                "registers and external IRQ 0. The control word and the status byte "
+                "are touched and must stay off the list. See docs/surfaces.md."
+            ),
+            (
+                "triage measures one live guest unmapped fetch, one emulator fault "
+                "string, one model-invalid stop that looks like a guest fetch, and "
+                "one sig:11 file whose replay is a clean halt. See the crash triage "
+                "section of the README."
+            ),
         ],
     }
 
@@ -609,6 +624,227 @@ def grammar_report() -> dict[str, Any]:
         _close_machine(machine)
     report["fixture"] = "frame-parse"
     return report
+
+
+# Hand label for the surfaces fixture. The engine does not read this.
+_SURFACE_LABEL = {
+    ("mmio", 0x40000008),
+    ("mmio", 0x4000000C),
+    ("irq", 0),
+}
+_SURFACE_ABSENT = {
+    0x40000000: "control",
+    0x40000004: "status",
+}
+_NAME_TOKENS = (
+    "usart",
+    "uart",
+    "gpio",
+    "fx3u",
+    "monster",
+    "mitsubishi",
+    "stm32",
+    "gd32",
+    "modbus",
+)
+
+
+def surfaces_report() -> dict[str, Any]:
+    """Rank input surfaces on the in-repo ``surfaces`` fixture.
+
+    The hand label is two data registers and external IRQ 0. The control
+    word and the status byte are reached and must not be listed. A second
+    fresh run has to emit the same ids.
+    """
+    first = _surface_run()
+    second = _surface_run()
+    found = {_surface_key(row) for row in first["surfaces"]}
+    again = {_surface_key(row) for row in second["surfaces"]}
+    false_positives = sorted(_format_surface(key) for key in found - _SURFACE_LABEL)
+    false_negatives = sorted(_format_surface(key) for key in _SURFACE_LABEL - found)
+    classes = {int(row["address"], 16): row["class"] for row in first["registers"]}
+    absent = []
+    for address, expected in _SURFACE_ABSENT.items():
+        absent.append(
+            {
+                "address": f"0x{address:x}",
+                "expected_class": expected,
+                "class": classes.get(address),
+                "listed": ("mmio", address) in found,
+            }
+        )
+    blob = json.dumps(first["surfaces"]).lower()
+    invented = [token for token in _NAME_TOKENS if token in blob]
+    false_positive_count = len(false_positives)
+    false_negative_count = len(false_negatives)
+    ids = [row["id"] for row in first["surfaces"]]
+    ids_again = [row["id"] for row in second["surfaces"]]
+    absent_ok = all(row["class"] == row["expected_class"] and not row["listed"] for row in absent)
+    replay_match = found == again and ids == ids_again
+    note = (
+        "Hand label: data registers at 0x40000008 and 0x4000000c, and external "
+        "IRQ 0. The control word at 0x40000000 and the status byte at "
+        "0x40000004 are touched and must not be listed. "
+        f"false positives: {false_positive_count}. false negatives: {false_negative_count}."
+    )
+    return {
+        "fixture": "surfaces",
+        "schema": first["schema"],
+        "probe_status": first["status"],
+        "found": len(first["surfaces"]),
+        "surfaces": first["surfaces"],
+        "registers": first["registers"],
+        "false_positives": false_positives,
+        "false_negatives": false_negatives,
+        "false_positive_count": false_positive_count,
+        "false_negative_count": false_negative_count,
+        "labeled_absent": absent,
+        "invented_names": invented,
+        "replay_match": replay_match,
+        "label_note": note,
+        "correct": (
+            first["schema"] == SURFACES_SCHEMA
+            and first["status"] == STATUS_HALTED
+            and false_positive_count == 0
+            and false_negative_count == 0
+            and not invented
+            and absent_ok
+            and replay_match
+        ),
+    }
+
+
+def triage_report() -> dict[str, Any]:
+    """Guest fault, host engine fault, modeling artifact, and a sig:11 miss.
+
+    The guest case is a live ``fuzz-crash`` execution. The host engine case
+    is the PC-redirect sentence the Unicorn backend already records. The
+    modeling artifact is that same shape as a guest unmapped fetch, marked
+    invalid by the register model. The signal case is a crash file named
+    ``sig:11`` whose replay halts. Calling the classifier twice is the
+    reproducibility check.
+    """
+    from rehost.triage import classify, replay_disposition
+
+    machine = Machine.from_fixture("fuzz-crash")
+    try:
+        harness = PersistentHarness(machine)
+        first = harness.exec_one(b"JIG!")
+        second = harness.exec_one(b"JIG!")
+        halt = harness.exec_one(b"\x00\x00\x00\x00")
+        guest = classify(first, memory=machine.memory)
+        guest_again = classify(second, memory=machine.memory)
+        signal = replay_disposition(
+            halt,
+            crash_name="id:000000,sig:11,pc:00000000",
+            fuzz=machine.config.fuzz,
+            memory=machine.memory,
+            machine=machine,
+        )
+    finally:
+        _close_machine(machine)
+    host_detail = "Unicorn dropped the PC write (redirect to 0x200, landed at 0x1000)"
+    host = classify(_synthetic_fault(host_detail))
+    host_again = classify(_synthetic_fault(host_detail))
+    artifact = classify(
+        _synthetic_fault("unmapped fetch at 0x60000000", pc=0x60000000),
+        model_invalid=True,
+    )
+    artifact_again = classify(
+        _synthetic_fault("unmapped fetch at 0x60000000", pc=0x60000000),
+        model_invalid=True,
+    )
+    guest_row = {
+        "verdict": guest.verdict,
+        "provenance": guest.provenance,
+        "fault_class": guest.fault_class,
+        "bucket_id": guest.bucket_id,
+        "replay_match": guest.verdict == guest_again.verdict and guest.bucket_id == guest_again.bucket_id,
+    }
+    host_row = {
+        "verdict": host.verdict,
+        "provenance": host.provenance,
+        "fault_class": host.fault_class,
+        "replay_match": host.verdict == host_again.verdict and host.provenance == host_again.provenance,
+    }
+    artifact_row = {
+        "verdict": artifact.verdict,
+        "provenance": artifact.provenance,
+        "fault_class": artifact.fault_class,
+        "replay_match": (
+            artifact.verdict == artifact_again.verdict
+            and artifact.provenance == artifact_again.provenance
+            and artifact.fault_class == artifact_again.fault_class
+        ),
+    }
+    signal_row = {
+        "verdict": signal.verdict,
+        "provenance": signal.provenance,
+        "record": signal.record,
+        "replay_status": halt.status,
+        "guest_buckets": 0 if signal.record != "guest-bucket" else 1,
+    }
+    correct = (
+        guest_row["verdict"] == "guest"
+        and guest_row["provenance"] == "guest-hook"
+        and guest_row["fault_class"] == "unmapped_fetch"
+        and guest_row["replay_match"]
+        and host_row["verdict"] == "host"
+        and host_row["provenance"] == "host-engine"
+        and host_row["replay_match"]
+        and artifact_row["verdict"] == "host"
+        and artifact_row["provenance"] == "model-invalid"
+        and artifact_row["fault_class"] == "unmapped_fetch"
+        and artifact_row["replay_match"]
+        and signal_row["verdict"] == "host"
+        and signal_row["provenance"] == "host-signal"
+        and signal_row["record"] == "host-note"
+        and signal_row["replay_status"] == STATUS_HALTED
+        and signal_row["guest_buckets"] == 0
+    )
+    return {
+        "guest": guest_row,
+        "host_engine": host_row,
+        "model_artifact": artifact_row,
+        "host_signal": signal_row,
+        "correct": correct,
+    }
+
+
+def _surface_run() -> dict[str, Any]:
+    machine = Machine.from_fixture("surfaces")
+    try:
+        return discover_surfaces(machine)
+    finally:
+        _close_machine(machine)
+
+
+def _surface_key(row: dict[str, Any]) -> tuple:
+    if row["kind"] == "irq":
+        return ("irq", int(row["irq"]))
+    return (row["kind"], int(str(row["address"]), 16))
+
+
+def _format_surface(key: tuple) -> str:
+    kind, value = key
+    if kind == "irq":
+        return f"irq:{value}"
+    return f"{kind}:0x{value:x}"
+
+
+def _synthetic_fault(detail: str, *, pc: int = 0) -> RunResult:
+    registers = {"pc": pc, "sp": 0, "lr": 0, "xpsr": 0}
+    return RunResult(
+        status="fault",
+        detail=detail,
+        pc=pc,
+        sp=0,
+        lr=0,
+        registers=registers,
+        instructions=0,
+        trace=(),
+        trace_total=0,
+    )
 
 
 def labeled_search_improved(report: dict[str, Any]) -> bool:

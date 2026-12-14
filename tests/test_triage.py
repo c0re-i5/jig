@@ -33,6 +33,8 @@ def test_fuzz_crash_bucket_matches_the_readme():
     machine = Machine.from_fixture("fuzz-crash")
     classification = classify(PersistentHarness(machine).exec_one(b"JIG!"), memory=machine.memory)
     assert classification.fault_class == "unmapped_fetch"
+    assert classification.verdict == "guest"
+    assert classification.provenance == "guest-hook"
     assert classification.fault_address == 0x60000000
     assert (
         classification.material
@@ -350,10 +352,72 @@ def test_campaign_report_replays_and_triage_rebuilds(tmp_path):
     sidecar = json.loads(rebuilt[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert sidecar["seen"] == 2
     assert sidecar["fault_class"] == "unmapped_fetch"
+    assert sidecar["verdict"] == "guest"
+    assert sidecar["provenance"] == "guest-hook"
     assert "Seen: 2" in body
+    assert "Verdict: guest" in body
     representative = out / "buckets" / sidecar["bucket_id"] / "representative"
     assert representative.read_bytes() == b"JIG!"
     assert main(shlex.split(_replay_line(body))[1:]) == 1
+
+
+def test_triage_report_separates_guest_host_and_signal():
+    from rehost.regeval import triage_report
+
+    report = triage_report()
+    assert report["correct"] is True, report
+    assert report["guest"]["replay_match"] is True
+    assert report["host_engine"]["replay_match"] is True
+    assert report["model_artifact"]["replay_match"] is True
+    assert report["host_signal"]["guest_buckets"] == 0
+
+
+def test_host_engine_and_model_artifact_are_not_guest_faults():
+    from rehost.fuzz import is_fuzz_crash
+
+    detail = "Unicorn dropped the PC write (redirect to 0x200, landed at 0x20)"
+    dropped = classify(_result(detail))
+    again = classify(_result(detail))
+    assert dropped.verdict == again.verdict == "host"
+    assert dropped.provenance == again.provenance == "host-engine"
+    engine_stop = _result("unicorn: Invalid error returned from uc_emu_start")
+    engine = classify(engine_stop)
+    assert engine.verdict == "host"
+    assert engine.provenance == "host-engine"
+    assert is_fuzz_crash(engine_stop, None) is False
+    guest_stop = _result("unmapped fetch at 0x60000000", pc=0x60000000)
+    guest = classify(guest_stop)
+    artifact = classify(guest_stop, model_invalid=True)
+    assert guest.verdict == "guest"
+    assert guest.fault_class == "unmapped_fetch"
+    assert is_fuzz_crash(guest_stop, None) is True
+    assert artifact.verdict == "host"
+    assert artifact.provenance == "model-invalid"
+    assert artifact.fault_class == "unmapped_fetch"
+    assert artifact.bucket_id == guest.bucket_id
+    qemu = classify(_result("qemu exception 3 at 0x08000010"))
+    assert qemu.verdict == "guest"
+    assert qemu.fault_class == "hardfault"
+
+
+def test_sig11_replay_that_does_not_fault_is_a_host_note(tmp_path):
+    """A file named sig:11 used to leave buckets at 0 and still look like a guest crash."""
+    out = tmp_path / "out"
+    crashes = out / "crashes"
+    crashes.mkdir(parents=True)
+    (crashes / "id:000000,sig:11,pc:00000000").write_bytes(b"\x00\x00\x00\x00")
+    assert main(["triage", "--fixture", "fuzz-crash", "--out", str(out)]) == 0
+    assert list((out / "reports").glob("*.md")) == []
+    notes = sorted(path for path in (out / "host").glob("*.json") if path.name != "index.json")
+    assert len(notes) == 1
+    doc = json.loads(notes[0].read_text(encoding="utf-8"))
+    assert doc["verdict"] == "host"
+    assert doc["provenance"] == "host-signal"
+    assert doc["claimed_signal"] == 11
+    assert doc["replay_status"] == "halted"
+    assert doc["seen"] == 1
+    index = json.loads((out / "buckets" / "index.json").read_text(encoding="utf-8"))
+    assert index["buckets"] == {}
 
 
 def _replay_line(text: str) -> str:

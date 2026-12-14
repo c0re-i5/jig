@@ -38,7 +38,7 @@ from rehost.fuzz import (
     is_fuzz_crash,
     is_fuzz_hang,
 )
-from rehost.triage import ReplayTarget, TriageStore, note_crash
+from rehost.triage import ReplayTarget, TriageStore, note_crash, note_host, stop_is_host
 
 # Byte-walk inputs longer than this only in havoc. The planted fixture's
 # interesting prefix is 4 bytes, and the walk is what makes that demo finish
@@ -66,6 +66,7 @@ class CampaignResult:
     crash_paths: list[Path] = field(default_factory=list)
     buckets: int = 0
     report_paths: list[Path] = field(default_factory=list)
+    host: int = 0
 
     @property
     def execs_per_sec(self) -> float:
@@ -79,6 +80,7 @@ class CampaignResult:
             f"corpus: {self.corpus}",
             f"crashes: {self.crashes}",
             f"buckets: {self.buckets}",
+            f"host: {self.host}",
             f"hangs: {self.hangs}",
             f"edges: {self.edges}",
             f"execs/sec: {self.execs_per_sec:.1f}",
@@ -140,6 +142,7 @@ class Campaign:
         self.execs = 0
         self.crash_count = 0
         self.hang_count = 0
+        self.host_count = 0
         self.crash_paths: list[Path] = []
         self._stopped = False
         self._started = 0.0
@@ -184,6 +187,7 @@ class Campaign:
             corpus=len(self.queue),
             crashes=self.crash_count,
             hangs=self.hang_count,
+            host=self.host_count,
             rng_seed=self.rng_seed,
             edges=sum(1 for value in self.best if value),
             seconds=elapsed,
@@ -226,6 +230,11 @@ class Campaign:
             self._progress()
             return "boring"
         fuzz = self.machine.config.fuzz
+        if stop_is_host(result, self.machine):
+            self._save_host(data, result)
+            self._stopped = True
+            self._progress()
+            return "host"
         if is_fuzz_crash(result, fuzz):
             self._save_crash(data, result)
             if self.stop_on_crash:
@@ -348,6 +357,12 @@ class Campaign:
         note = note_crash(self.triage, self.machine, data, result, crash_path=path)
         if note.created or note.replaced:
             print(f"report: {note.report_path}", file=sys.stderr)
+
+    def _save_host(self, data: bytes, result) -> None:
+        """Keep the input, and do not give it a guest crash bucket."""
+        self.host_count += 1
+        note_id = note_host(self.triage, self.machine, data, result)
+        print(f"host: {note_id} {result.detail}", file=sys.stderr)
 
     def _save_hang(self, data: bytes, result) -> None:
         self.hang_count += 1

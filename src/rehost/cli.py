@@ -12,7 +12,7 @@ from rehost import __version__
 from rehost.backends import available_backends
 from rehost.errors import RehostError
 from rehost.fixtures import fixture_summary, list_fixtures
-from rehost.fuzz import FuzzHarness, is_fuzz_crash, read_input
+from rehost.fuzz import FuzzHarness, read_input
 from rehost.machine import Machine
 from rehost.peripherals import available_plugins
 from rehost.result import EXIT_USAGE, format_report
@@ -289,6 +289,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     devstate.add_argument("--out", required=True, help="Report to write (.json or .yaml)")
     devstate.add_argument("-v", "--verbose", action="store_true")
+    surfaces = model_sub.add_parser(
+        "surfaces",
+        help="Rank data registers, enabled IRQs, and DMA input channels the guest touches",
+    )
+    _add_machine_source(surfaces)
+    surfaces.add_argument("--out", required=True, help="jig.surfaces.v1 file to write (.json or .yaml)")
+    surfaces.add_argument(
+        "--input",
+        help="Optional bytes for data-register reads and a DMA input channel. Use - for stdin.",
+    )
+    surfaces.add_argument("-v", "--verbose", action="store_true")
 
     plugins = sub.add_parser("plugins", help="List MMIO plugins and CPU backends")
     plugins.add_argument("-v", "--verbose", action="store_true")
@@ -698,6 +709,7 @@ def _fuzz(args: argparse.Namespace) -> int:
 def _triage(args: argparse.Namespace) -> int:
     from rehost.coverage import MAP_SIZE, CoverageMap
     from rehost.fuzz import PersistentHarness, ensure_fuzz_backend
+    from rehost.triage import note_host, replay_disposition
 
     out = Path(args.out)
     crashes = out / "crashes"
@@ -717,10 +729,21 @@ def _triage(args: argparse.Namespace) -> int:
         except RehostError as exc:
             print(f"skip {path.name}: {exc}", file=sys.stderr)
             continue
-        if not is_fuzz_crash(result, machine.config.fuzz):
-            print(f"skip {path.name}: {result.status} {result.detail}", file=sys.stderr)
+        disposition = replay_disposition(
+            result,
+            crash_name=path.name,
+            fuzz=machine.config.fuzz,
+            memory=machine.memory,
+            read_memory=None,
+            machine=machine,
+        )
+        if disposition.record == "guest-bucket":
+            note_crash(store, machine, data, result, crash_path=path)
             continue
-        note_crash(store, machine, data, result, crash_path=path)
+        if disposition.record == "host-note":
+            note_host(store, machine, data, result, crash_path=path, crash_name=path.name)
+            continue
+        print(f"skip {path.name}: {result.status} {result.detail}", file=sys.stderr)
     print(store.summary())
     return 0
 
@@ -774,6 +797,8 @@ def _model(args: argparse.Namespace) -> int:
         return _model_grammar(args)
     if args.model_cmd == "devstate":
         return _model_devstate(args)
+    if args.model_cmd == "surfaces":
+        return _model_surfaces(args)
     raise RehostError(f"unknown model command {args.model_cmd}")
 
 
@@ -993,6 +1018,36 @@ def _model_devstate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _model_surfaces(args: argparse.Namespace) -> int:
+    from rehost.surfaces import discover_surfaces, write_surfaces
+
+    machine = _machine_from_args(args)
+    try:
+        if args.input == "-":
+            probe = read_input(stdin=sys.stdin.buffer)
+        elif args.input:
+            probe = read_input(path=args.input)
+        else:
+            probe = None
+        report = discover_surfaces(machine, probe=probe)
+    finally:
+        close = getattr(machine.backend, "close", None)
+        if close is not None:
+            close()
+    if args.fixture and not args.firmware:
+        report["fixture"] = args.fixture
+    write_surfaces(args.out, report)
+    lines = [f"status: {report['status']}", f"surfaces: {len(report['surfaces'])}"]
+    for row in report["surfaces"]:
+        where = row["id"]
+        lines.append(
+            f"{row['rank']} {where} class: {row['class']} confidence: {row['confidence']:.2f}"
+        )
+    lines.append(f"wrote {args.out}")
+    print("\n".join(lines))
+    return 0
+
+
 def _model_eval(args: argparse.Namespace) -> int:
     from rehost.regeval import COMPARABLE_FIXTURES, evaluate, write_evaluation
 
@@ -1051,6 +1106,20 @@ def _model_eval(args: argparse.Namespace) -> int:
         lines.append(
             f"devstate: {devstate['blank']['status']} {devstate['blank']['edges']} edges -> "
             f"{devstate['solved']['status']} {devstate['solved']['edges']} edges"
+        )
+    surfaces = report.get("surfaces")
+    if surfaces:
+        lines.append(
+            f"surfaces: {surfaces['found']} found, "
+            f"false positives {surfaces['false_positive_count']}, "
+            f"false negatives {surfaces['false_negative_count']}"
+        )
+    triage = report.get("triage")
+    if triage:
+        lines.append(
+            f"triage: guest {triage['guest']['verdict']}, "
+            f"host {triage['host_engine']['verdict']}, "
+            f"signal {triage['host_signal']['verdict']}"
         )
     lines.append(f"wrote {args.out}")
     print("\n".join(lines))

@@ -59,6 +59,7 @@ class IrqPolicy:
         self.post_config = max(int(post_config), 0)
         self.kept: set[int] = set()
         self.rejected: set[int] = set()
+        self.armed: set[int] = set()
         self.events: list[dict[str, Any]] = []
         self.handler_edges: dict[int, int] = {}
         self._fired: set[int] = set()
@@ -77,6 +78,7 @@ class IrqPolicy:
         self.events.clear()
         self.handler_edges.clear()
         self._fired.clear()
+        self.armed.clear()
         self._enabled_now = [False] * NUM_EXTERNAL
         self._enabled_at.clear()
         self._pc_hits.clear()
@@ -178,7 +180,12 @@ class IrqPolicy:
             "kept": sorted(self.kept),
             "rejected": sorted(self.rejected),
             "handler_edges": {str(irq): count for irq, count in sorted(self.handler_edges.items())},
+            "armed": self.armed_lines(),
         }
+
+    def armed_lines(self) -> list[int]:
+        """External lines the guest enabled during this execution."""
+        return sorted(self.armed)
 
     def _observe_enables(self, nvic, instructions: int) -> None:
         enabled = nvic.external_enabled
@@ -187,6 +194,7 @@ class IrqPolicy:
             bit = bool(enabled[irq])
             if bit and not now[irq]:
                 self._enabled_at[irq] = instructions
+                self.armed.add(irq)
                 # A fresh enable may deliver again. A rejected line stays rejected.
                 self._fired.discard(irq)
             elif not bit:

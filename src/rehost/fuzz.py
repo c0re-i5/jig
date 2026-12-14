@@ -316,7 +316,12 @@ def is_fuzz_crash(result: RunResult, fuzz) -> bool:
     machine file says that PC is the bug.
     """
     if result.faulted:
-        return True
+        # A host engine error used to be saved under a sig:11 name and read
+        # back as a guest crash. The verdict keeps that stop out of the
+        # guest buckets. Unknown faults still count: the class was not placed.
+        from rehost.triage import fault_verdict
+
+        return fault_verdict(result) != "host"
     if fuzz is None:
         return False
     pc = result.pc & ~1

@@ -76,6 +76,14 @@ FIXTURES: dict[str, dict[str, str]] = {
             "and an IRQ arrive after that enable."
         ),
     },
+    "surfaces": {
+        "asm": "surfaces.s",
+        "config": "surfaces.yaml",
+        "summary": (
+            "Control, status, two data registers, and external IRQ 0. "
+            "Discovery is not told which of those are inputs."
+        ),
+    },
     "uart-gpio-rv32": {
         "asm": "uart_gpio_rv32.s",
         "config": "uart_gpio_rv32.yaml",
