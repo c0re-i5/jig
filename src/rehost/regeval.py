@@ -21,6 +21,7 @@ from rehost.coverage import CoverageMap
 from rehost.fixtures import FIXTURES, build_fixture, fixture_config_path
 from rehost.fixtures.assemble import assemble
 from rehost.fuzz import PersistentHarness
+from rehost.grammar import infer_grammar
 from rehost.machine import Machine
 from rehost.mmio_trace import read_trace
 from rehost.regmodel import (
@@ -54,6 +55,7 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
         "data_hook": labeled["data_hook"],
         "fixtures": rows,
         "irq_dma": irq_dma_report(),
+        "grammar": grammar_report(),
         "notes": [
             "Consumer hints are a short Thumb walk, plus one register copy.",
             "Data-register reads take the current fuzz input, one little-endian "
@@ -67,6 +69,9 @@ def evaluate(*, fixtures: tuple[str, ...] = COMPARABLE_FIXTURES) -> dict[str, An
             "plant-floor stays on its hand SysTick and USART model. irq_dma "
             "measures irq-wait and dma-copy, which stall until the IRQ or DMA "
             "policy runs.",
+            "grammar measures frame-parse. A blank or unstructured seed stops "
+            "on the first compare. The inferred multi-stream seed passes the "
+            "validation compare and halts with more edges. See docs/grammar.md.",
         ],
     }
 
@@ -556,6 +561,21 @@ def _policy_row(machine: Machine, result) -> dict[str, Any]:
     if machine.dma_policy.enabled:
         row["transfers"] = machine.dma_policy.summary()["transfers"]
     return row
+
+
+def grammar_report() -> dict[str, Any]:
+    """Infer a grammar for the in-repo ``frame-parse`` fixture.
+
+    The inferencer does not know this name. The fixture is only the
+    measurement target.
+    """
+    machine = Machine.from_fixture("frame-parse")
+    try:
+        report = infer_grammar(machine)
+    finally:
+        _close_machine(machine)
+    report["fixture"] = "frame-parse"
+    return report
 
 
 def labeled_search_improved(report: dict[str, Any]) -> bool:

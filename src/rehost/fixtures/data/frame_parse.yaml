@@ -1,0 +1,49 @@
+# Synthetic machine for the frame-parse fixture.
+# Both data registers live in one inferred window. Grammar inference
+# recovers the frame. The fuzz buffer is not what the guest reads.
+name: frame-parse
+description: >
+  Reads a framed byte stream and a tag from two inferred data registers.
+  A passing frame halts. Anything else spins until the instruction cap.
+arch: cortex-m
+endian: little
+
+load:
+  base: 0x00000000
+
+memory:
+  - name: flash
+    base: 0x00000000
+    size: 0x1000
+    perms: rx
+  - name: sram
+    base: 0x20000000
+    size: 0x1000
+    perms: rw
+  - name: mmio
+    base: 0x40001000
+    size: 0x100
+    perms: rw
+    peripheral: inferred
+
+boot:
+  mode: vector
+  vector_base: 0x00000000
+
+run:
+  timeout_ms: 2000
+  max_instructions: 600
+  halt_on_bkpt: true
+  trace_limit: 32
+  execution: instruction
+
+fuzz:
+  mode: buffer
+  buffer:
+    address: 0x20000200
+    max_size: 64
+
+unmapped:
+  action: fault
+  read_default: 0
+  log: true

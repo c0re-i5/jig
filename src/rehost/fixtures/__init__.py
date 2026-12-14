@@ -60,6 +60,14 @@ FIXTURES: dict[str, dict[str, str]] = {
             "Programs a DMA-shaped channel on an inferred window and waits for the injected bytes."
         ),
     },
+    "frame-parse": {
+        "asm": "frame_parse.s",
+        "config": "frame_parse.yaml",
+        "summary": (
+            "Parses a framed byte stream and a tag from two inferred data registers. "
+            "A passing checksum halts."
+        ),
+    },
     "uart-gpio-rv32": {
         "asm": "uart_gpio_rv32.s",
         "config": "uart_gpio_rv32.yaml",

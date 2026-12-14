@@ -163,6 +163,7 @@ data_stream:
   endian: little
   source: fuzz-input
   when_absent: zero
+  overrides: per-address
 summary:
   registers: 1
   counts:
@@ -277,6 +278,8 @@ the default list.
   `unimplemented` if you want that satisfier instead.
 - A byte and a word at the same address share one data cursor because
   they are one register. A byte at the next address is a different cursor.
+  A `JIGMSTR1` seed gives those addresses different buffers. See
+  [grammar.md](grammar.md).
 
 ## Follow-ups
 
@@ -285,6 +288,6 @@ the default list.
   the store.
 - Periodic re-fire of a kept IRQ, and DMA item sizes other than a byte.
   The first cut of both is [irq-dma.md](irq-dma.md).
-- A grammar or multi-stream mutator. The data hook is one testcase with
-  per-register cursors, not a separate corpus per register.
+- A campaign dictionary stage on top of the recovered constants. The
+  grammar pass and the `JIGMSTR1` seed are [grammar.md](grammar.md).
 - External P2IM and µEmu images, still out of scope for this tree.

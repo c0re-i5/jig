@@ -6,7 +6,8 @@ It encodes the instructions the synthetic programs use (``movw``/``movt``,
 or register), ``cmn`` (register), ``adds`` / ``subs`` (immediate or
 register), ``ands`` / ``eors`` / ``orrs``, ``lsls`` / ``lsrs`` immediate,
 ``add rd, sp``, ``bx``, ``svc``, ``mrs`` / ``msr``, ``cpsid`` / ``cpsie``,
-``wfi`` / ``wfe``, ``bkpt``, ``nop``, short ``b``, and ``beq`` / ``bne``) plus
+``wfi`` / ``wfe``, ``bkpt``, ``nop``, short ``b``, ``beq`` / ``bne``,
+``bhi`` / ``bls``, and ``strb``) plus
 ``.word`` / ``.thumb_word`` and even-length ``.zero``. It is
 not a general assembler. CI never needs a cross toolchain, and the bytes it
 emits are executed by the Unicorn backend.
@@ -59,9 +60,12 @@ _WIDTHS = {
     "b.n": 2,
     "beq": 2,
     "bne": 2,
+    "bhi": 2,
+    "bls": 2,
     "cmp": 2,
     "cmn": 2,
     "ldrb": 2,
+    "strb": 2,
     "wfi": 2,
     "wfe": 2,
     "cpsid": 2,
@@ -154,7 +158,16 @@ _LDRB = re.compile(
     r"(?:,\s*#(?P<imm>-?(?:0x[0-9a-fA-F]+|\d+)))?\s*\]$",
     re.IGNORECASE,
 )
-_COND_BRANCH = re.compile(r"^(?P<op>beq|bne)\s+([A-Za-z_.][\w.]*)$", re.IGNORECASE)
+_STRB = re.compile(
+    r"^strb\s+(?P<rt>r\d+)\s*,\s*\[\s*(?P<rn>r\d+)\s*"
+    r"(?:,\s*#(?P<imm>-?(?:0x[0-9a-fA-F]+|\d+)))?\s*\]$",
+    re.IGNORECASE,
+)
+_COND_CODES = {"beq": 0x0, "bne": 0x1, "bhi": 0x8, "bls": 0x9}
+_COND_BRANCH = re.compile(
+    r"^(?P<op>beq|bne|bhi|bls)\s+([A-Za-z_.][\w.]*)$",
+    re.IGNORECASE,
+)
 _SVC = re.compile(r"^svc\s+#(?P<imm>0x[0-9a-fA-F]+|\d+)$", re.IGNORECASE)
 _CPS = re.compile(r"^cps(?P<effect>id|ie)\s+i$", re.IGNORECASE)
 _HINT = re.compile(r"^(?P<op>wfi|wfe)$", re.IGNORECASE)
@@ -466,12 +479,23 @@ def _encode_insn(text: str, address: int, labels: dict[str, int], line_no: int) 
         # LDRB (immediate) T1: 01111 imm5 Rn Rt.
         return struct.pack("<H", 0x7800 | (imm << 6) | (rn << 3) | rt)
 
+    match = _STRB.fullmatch(text)
+    if match:
+        rt = _register(match.group("rt"), line_no, low_only=True)
+        rn = _register(match.group("rn"), line_no, low_only=True)
+        imm_text = match.group("imm")
+        imm = 0 if imm_text is None else int(imm_text, 0)
+        if not 0 <= imm <= 31:
+            raise AssembleError(f"line {line_no}: strb offset must be from 0 to 31")
+        # STRB (immediate) T1: 01110 imm5 Rn Rt.
+        return struct.pack("<H", 0x7000 | (imm << 6) | (rn << 3) | rt)
+
     match = _COND_BRANCH.fullmatch(text)
     if match:
         label = match.group(2)
         if label not in labels:
             raise AssembleError(f"line {line_no}: unknown branch target {label}")
-        cond = 0x0 if match.group("op").lower() == "beq" else 0x1
+        cond = _COND_CODES[match.group("op").lower()]
         return _cond_branch(address, labels[label], cond, line_no)
 
     match = _BRANCH.fullmatch(text)

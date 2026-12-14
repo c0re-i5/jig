@@ -12,7 +12,8 @@ The walk follows the loaded value through one register-to-register move.
 Array and FIFO tags come from stride and from read/write order. Response
 policy is separate from the label: control absorbs writes, data reads
 consume the current fuzz testcase (one little-endian cursor per register
-address; a custom hook replaces that stream; no testcase returns 0), and
+address; a per-address override replaces that buffer for one register; a
+custom hook replaces the stream; no testcase returns 0), and
 status, hybrid, and unknown reads are filled by ``search_responses`` using
 ``Machine.snapshot`` and ``Machine.restore``.
 
@@ -534,23 +535,33 @@ class DataSource:
     at byte 0 on every execution. A read of ``size`` bytes consumes the
     next ``size`` bytes, little-endian. A different address does not
     share that cursor, so two data registers both see the start of the
-    testcase. Missing bytes are 0. With no testcase attached, every read
-    returns 0. Status, control, hybrid, and unknown reads do not call
-    this object.
+    testcase. ``set_streams`` overrides that for listed addresses, which
+    is how a multi-stream seed keeps two data registers on different
+    bytes. Missing bytes are 0. With no testcase and no override, every
+    read returns 0. Status, control, hybrid, and unknown reads do not
+    call this object.
     """
 
     def __init__(self) -> None:
         self._hook: DataHook | None = None
         self._input = b""
         self.bound = False
+        self._streams: dict[int, bytes] = {}
         self._cursors: dict[int, int] = {}
         self.reads = 0
+        # Optional (pc, address, size, offset, value). Grammar inference
+        # uses it. A snapshot does not store it.
+        self.on_consume: Callable[[int, int, int, int, int], None] | None = None
 
     def set_hook(self, hook: DataHook | None) -> None:
         self._hook = hook
 
     def set_input(self, data: bytes | None) -> None:
-        """Install the current testcase. ``None`` clears it."""
+        """Install the shared testcase. ``None`` clears it.
+
+        Per-address overrides from ``set_streams`` are left in place.
+        ``RegisterModel.attach_input`` clears those overrides first.
+        """
         if data is None:
             self._input = b""
             self.bound = False
@@ -561,26 +572,58 @@ class DataSource:
             self.bound = True
         self._cursors.clear()
 
+    def set_streams(self, streams: dict[int, bytes] | None) -> None:
+        """Per-address byte strings. ``None`` clears the overrides.
+
+        An address in the map reads that buffer from its own cursor. Every
+        other data register still reads the shared testcase. The shared
+        testcase is not cleared here.
+        """
+        self._streams = {}
+        if streams:
+            for address, data in streams.items():
+                if not isinstance(data, (bytes, bytearray)):
+                    raise ConfigError("register-model stream input must be bytes")
+                self._streams[int(address) & 0xFFFFFFFF] = bytes(data)
+        self._cursors.clear()
+
     def rewind(self) -> None:
         """Start every register cursor at byte 0. The testcase stays."""
         self._cursors.clear()
 
     def read(self, pc: int, address: int, size: int) -> int:
         self.reads += 1
+        address &= 0xFFFFFFFF
         if self._hook is not None:
             try:
                 value = int(self._hook(pc, address, size))
             except Exception as exc:  # noqa: BLE001  (a hook bug should not look like a guest fault)
                 raise ConfigError(f"data hook failed at {address:#x}: {exc}") from exc
-            return value & _lane(size)
-        if not self.bound or size not in (1, 2, 4):
+            value &= _lane(size)
+            self._emit(pc, address, size, 0, value)
+            return value
+        if size not in (1, 2, 4):
             return 0
+        source = self._streams.get(address)
+        if source is None:
+            if not self.bound:
+                self._emit(pc, address, size, 0, 0)
+                return 0
+            source = self._input
         cursor = self._cursors.get(address, 0)
-        raw = self._input[cursor : cursor + size]
+        raw = source[cursor : cursor + size]
         self._cursors[address] = cursor + size
         if len(raw) < size:
             raw = raw + bytes(size - len(raw))
-        return int.from_bytes(raw, "little")
+        value = int.from_bytes(raw, "little")
+        self._emit(pc, address, size, cursor, value)
+        return value
+
+    def _emit(self, pc: int, address: int, size: int, offset: int, value: int) -> None:
+        listener = self.on_consume
+        if listener is None:
+            return
+        listener(pc & ~1, address, size, offset, value & _lane(size))
 
 
 class RegisterModel:
@@ -633,12 +676,39 @@ class RegisterModel:
     def attach_input(self, data: bytes | None) -> None:
         """Use ``data`` as the per-register data stream for later executions.
 
-        ``None`` clears the testcase. Cursors rewind at the start of each
-        ``Machine.run`` via ``begin_execution``, so one testcase is
-        deterministic across restores. Passing a new testcase replaces the
-        previous one.
+        ``None`` clears the testcase. Per-address overrides are cleared too,
+        so a later raw seed does not keep a previous multi-stream map.
+        Cursors rewind at the start of each ``Machine.run`` via
+        ``begin_execution``, so one testcase is deterministic across
+        restores. Passing a new testcase replaces the previous one.
         """
+        self.data.set_streams(None)
         self.data.set_input(data)
+
+    def attach_streams(self, streams: dict[int, bytes] | None) -> None:
+        """Read each listed data address from its own buffer.
+
+        The shared testcase is cleared. An address that is not listed
+        returns 0. ``None`` clears the map. Cursors still rewind on
+        ``begin_execution``.
+        """
+        self.data.set_input(None)
+        self.data.set_streams(streams)
+
+    def set_stream_inputs(
+        self,
+        shared: bytes | None,
+        streams: dict[int, bytes] | None,
+    ) -> None:
+        """Shared fallback plus per-address overrides.
+
+        A listed address reads its own buffer. Every other data register
+        reads ``shared`` from its own cursor, or returns 0 when ``shared``
+        is ``None``. Used by grammar inference, which starts from one probe
+        and then lets streams diverge.
+        """
+        self.data.set_streams(streams)
+        self.data.set_input(shared)
 
     def begin_execution(self) -> None:
         """Reset per-run context and data cursors. Classes and the cache stay."""
@@ -917,6 +987,7 @@ class RegisterModel:
                 "endian": "little",
                 "source": "fuzz-input",
                 "when_absent": "zero",
+                "overrides": "per-address",
             },
             "summary": {"registers": len(registers), "counts": self.summary_counts()},
             "registers": registers,
