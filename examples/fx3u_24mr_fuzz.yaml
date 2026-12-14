@@ -1,0 +1,68 @@
+# FX3U-24MR-style eval harness.
+#
+# Board config only. The engine stays generic: no board constants live under
+# src/rehost. This file turns on the two opt-in policies for a run of this
+# target (`run.irq_policy`, `run.devstate`). Clear those two keys for the
+# policies-off measurement. See docs/fx3u-policy-delta.md.
+#
+# There is no flash image in this repository. `.gitignore` excludes `*.bin`,
+# `*.elf`, and `*.rom`. Pass the dump you already have with `-f`.
+#
+# The chip and the RS485 pins are the placeholders already documented in
+# examples/stm32f103_rs485_modbus.yaml and docs/rs485-modbus.md: an F103-class
+# part, USART3, PA14 as driver enable, /RE tied to DE, 9600 8E1. A public
+# note of 38400 8E1 is a hint, not a value this file asserts. Confirm the
+# USART, the DE pin, and the baud against the dump before treating a
+# coverage number as the campaign number.
+#
+# `fuzz.checkpoint.mode` is `boot` because the retired-instruction count from
+# any existing harness is not in this repo. A silent PLC usually wants
+# `mode: instructions` and that count, so each case starts after init
+# instead of queueing RX before the USART is enabled.
+
+name: fx3u-24mr-fuzz
+description: >
+  STM32F103 eval harness for an FX3U-24MR-style board. USART3 plus an RS485
+  transceiver, block execution with rejoin, and the IRQ and device-state
+  policies on. The flash image is not in this repository.
+arch: cortex-m
+chip: stm32f103
+chip_config:
+  hse_hz: 8000000
+
+devices:
+  - name: rs485
+    kind: uart_rs485
+    peripheral: usart3
+    de: PA14
+    re: tied
+    baud: 9600
+    format: 8E1
+
+run:
+  execution: block
+  block_rejoin: true
+  # Short-delta caps. Each execution stops at 100000 retired instructions
+  # or 2 seconds of wall clock, whichever comes first. Raise both to the
+  # limits an existing harness already uses before comparing campaigns.
+  # The device-state search itself stops after 48 executions.
+  timeout_ms: 2000
+  max_instructions: 100000
+  halt_on_bkpt: true
+  irq_policy: true
+  devstate: true
+
+fuzz:
+  mode: uart
+  uart:
+    name: usart3
+    # One Modbus RTU ADU is at most 256 bytes.
+    max_size: 256
+  checkpoint:
+    mode: boot
+  exec:
+    max_instructions: 100000
+    timeout_ms: 2000
+  # A UART command loop does not halt. The instruction cap is a finished
+  # case, and its edges still count. A wall-clock timeout is a hang.
+  hang_on_limit: false
