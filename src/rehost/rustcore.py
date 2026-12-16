@@ -2,11 +2,11 @@
 """Rust Cortex-M block, clock, and MMIO core.
 
 ``crates/jig-core`` is loaded as a cdylib. Unicorn's block hook, coverage
-bitmap, dirty-granule SRAM restore, NVIC/SysTick/TIM/DWT/USART clocks, and
-the hot STM32F1/GD32F1 (and shared F4) MMIO path stay in that library.
-``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0`` skips it as well and
-keeps the pure-Python block hook. A missing toolchain or a failed build
-falls back to the C block hook, then to Python.
+bitmap, dirty-granule SRAM restore, NVIC/SysTick/TIM/DWT/USART clocks, the
+Cortex-M bit-band aliases, and the hot STM32F1/GD32F1 (and shared F4) MMIO
+path stay in that library. ``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0``
+skips it as well and keeps the pure-Python block hook. A missing toolchain
+or a failed build falls back to the C block hook, then to Python.
 """
 
 from __future__ import annotations
@@ -325,6 +325,8 @@ def load_library():
         ("jig_core_set_halts", [void_p, ctypes.POINTER(u32), u32, u32], i32),
         ("jig_core_add_rx", [void_p, u32, u32], i32),
         ("jig_core_add_ram", [void_p, u32, u32], i32),
+        ("jig_core_add_bitband", [void_p, u32, u32, u32], i32),
+        ("jig_core_collect_dirty", [ctypes.c_void_p, u32, ctypes.POINTER(u32), u32], i32),
         ("jig_core_add_usart", [void_p, ctypes.POINTER(_UsartInfo)], i32),
         ("jig_core_add_gpio", [void_p, ctypes.POINTER(_GpioInfo)], i32),
         ("jig_core_add_rcc", [void_p, ctypes.POINTER(_RccInfo)], i32),
@@ -434,7 +436,13 @@ class RustEngine:
         self.mmio_tracing = False
         self._fast_cleared = False
         self._devices: list[tuple[str, object, int]] = []
+        self._bitbands: list = []
         self._by_plugin: dict[int, int] = {}
+        self.mmio_fallback = 0
+        self.mmio_fallback_addrs: list[int] = []
+        self.mmio_fallback_truncated = False
+        self.native_dirty = False
+        self._dirty_found = None
         self._callbacks: list = []
         self._cov_view = None
         self.slow_trips = 0
@@ -551,6 +559,11 @@ class RustEngine:
         for _kind, plugin, _index in self._devices:
             for start in pages_touched(plugin.base, plugin.size, page):
                 pages.add(start)
+        # Claim the alias pages so Unicorn calls this core instead of the
+        # Python MMIO hook. A 32 MiB window is one contiguous span.
+        for plugin in self._bitbands:
+            for start in pages_touched(plugin.base, plugin.size, page):
+                pages.add(start)
         if getattr(machine.backend, "nvic", None) is not None:
             self.owns_scs = True
             pages.add(_SCS)
@@ -607,6 +620,13 @@ class RustEngine:
         for region in machine.memory.regions:
             plugin = region.peripheral
             if plugin is None:
+                continue
+            if type(plugin).__name__ == "Bitband":
+                target = int(getattr(plugin, "target", 0)) & 0xFFFFFFFF
+                if self.lib.jig_core_add_bitband(
+                    self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF, target
+                ) == 0:
+                    self._bitbands.append(plugin)
                 continue
             kind = _claim_kind(plugin)
             if kind is None:
@@ -704,6 +724,10 @@ class RustEngine:
         self._fast_cleared = False
         self.slow_trips = 0
         self.defer_used = False
+        self.mmio_fallback = 0
+        self.mmio_fallback_addrs.clear()
+        self.mmio_fallback_truncated = False
+        self.native_dirty = False
         self.lib.jig_core_arm(self.handle, 1)
         self._configure(machine)
         self._set_coverage(machine)
@@ -740,7 +764,8 @@ class RustEngine:
         self._fast_cleared = True
         coverage = machine._coverage_map
         if coverage is not None and added:
-            coverage.rebuild_dirty()
+            if not self._collect_dirty(coverage):
+                coverage.rebuild_dirty()
         if self.trace_on:
             self._drain_trace(machine)
         if self.mmio_tracing:
@@ -750,7 +775,57 @@ class RustEngine:
             self._finish_idle(machine)
         self.trace_on = False
         self.lib.jig_core_arm(self.handle, 0)
+        self._warn_mmio_fallback()
         self.active = False
+
+    def note_mmio_fallback(self, address: int) -> None:
+        """Count one fast-path access the core handed to Python."""
+        self.mmio_fallback += 1
+        addr = int(address) & 0xFFFFFFFF
+        addrs = self.mmio_fallback_addrs
+        if addr in addrs:
+            return
+        if len(addrs) < 16:
+            addrs.append(addr)
+        else:
+            self.mmio_fallback_truncated = True
+
+    def _warn_mmio_fallback(self) -> None:
+        count = self.mmio_fallback
+        if count <= 0:
+            return
+        shown = ", ".join(f"{addr:#x}" for addr in self.mmio_fallback_addrs)
+        suffix = "; further addresses omitted" if self.mmio_fallback_truncated else ""
+        logger.warning(
+            "MMIO fell through to Python %d time%s during fast execution at %s%s",
+            count,
+            "" if count == 1 else "s",
+            shown,
+            suffix,
+        )
+
+    def _collect_dirty(self, coverage) -> bool:
+        """Fill ``coverage.dirty`` from the native bitmap scan.
+
+        Same contract as the C hook's ``jig_collect_dirty``. Returns false
+        when the export is missing or the output buffer is too small, so
+        the caller can scan the map in Python.
+        """
+        view = self._cov_view
+        collect = getattr(self.lib, "jig_core_collect_dirty", None)
+        if view is None or collect is None:
+            return False
+        cap = len(coverage.buf)
+        found = self._dirty_found
+        if found is None or len(found) < cap:
+            found = (ctypes.c_uint32 * cap)()
+            self._dirty_found = found
+        count = int(collect(ctypes.addressof(view), cap, found, cap))
+        if count < 0:
+            return False
+        coverage.dirty[:] = found[:count]
+        self.native_dirty = True
+        return True
 
     def prepare_snapshot(self) -> None:
         machine = self._machine()
@@ -937,23 +1012,31 @@ class RustEngine:
         machine = self._machine()
         if machine is None:
             return
-        addr = int(address)
-        size_n = int(size)
-        if _SCS <= addr < _SCS + 0x1000 and not (0xE000E010 <= addr < 0xE000E020):
+        # The fast path's shadow is ahead of the Python plugins. Publish it
+        # before a fallback read-modify-write, then take the result back.
+        # Stepped blocks already own the Python copy; before/after no-op there.
+        self.before_mmio()
+        try:
+            addr = int(address)
+            size_n = int(size)
+            if _SCS <= addr < _SCS + 0x1000 and not (0xE000E010 <= addr < 0xE000E020):
+                machine._note_fast_mmio_fallback(addr)
+                if int(is_write):
+                    machine.backend._on_scs_write(addr, size_n, int(value))
+                    machine._note_mmio("write", addr, size_n, int(value))
+                else:
+                    machine.backend._on_scs_read(addr, size_n, 0)
+                    observed = 0
+                    if machine._mmio_owner is not None and size_n in (1, 2, 4):
+                        observed = int.from_bytes(machine.backend.read_memory(addr, size_n), "little")
+                    machine._note_mmio("read", addr, size_n, observed)
+                return
             if int(is_write):
-                machine.backend._on_scs_write(addr, size_n, int(value))
-                machine._note_mmio("write", addr, size_n, int(value))
+                machine._on_write_body(addr, int(size), int(value))
             else:
-                machine.backend._on_scs_read(addr, size_n, 0)
-                observed = 0
-                if machine._mmio_owner is not None and size_n in (1, 2, 4):
-                    observed = int.from_bytes(machine.backend.read_memory(addr, size_n), "little")
-                machine._note_mmio("read", addr, size_n, observed)
-            return
-        if int(is_write):
-            machine._on_write_body(addr, int(size), int(value))
-        else:
-            machine._on_read_body(addr, int(size), 0)
+                machine._on_read_body(addr, int(size), 0)
+        finally:
+            self.after_mmio()
 
     def _pull_cpu(self) -> _Cpu:
         cpu = _Cpu()
@@ -1229,6 +1312,11 @@ class RustEngine:
         got = int(self.lib.jig_core_get_cells(self.handle, index, arr, count))
         for slot in range(max(got, 0)):
             plugin.cells[int(arr[slot].off)] = int(arr[slot].val) & 0xFFFFFFFF
+        # Python ``Rcc.write`` recomputes ``clocks``. A native store, including
+        # a bit-band alias of CR or CSR, never calls that method, so derive
+        # the clock tree again when the cells are published.
+        if type(plugin).__name__ in ("Rcc", "RccF1"):
+            plugin.clocks = plugin._recompute()
         if type(plugin).__name__ == "Dwt":
             self._apply_dwt_words(plugin, index)
 

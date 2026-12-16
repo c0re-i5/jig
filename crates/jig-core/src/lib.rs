@@ -3,8 +3,10 @@
 //!
 //! Unicorn calls the hooks below directly. Straight-line blocks update
 //! coverage, clocks, and the instruction count here. Hot peripheral
-//! accesses never enter Python. Anything this crate does not model
-//! returns to the Python callback the bridge registered.
+//! accesses, including Cortex-M bit-band aliases, never enter Python.
+//! Anything this crate does not model returns to the Python callback
+//! the bridge registered. ``jig_core_collect_dirty`` lists the coverage
+//! bytes a run touched, the same contract as the C hook.
 
 mod engine;
 mod mmio_trace;
@@ -306,6 +308,17 @@ pub extern "C" fn jig_core_add_ram(eng: *mut Engine, base: u32, size: u32) -> i3
         Some(index) => index as i32,
         None => -1,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_bitband(eng: *mut Engine, base: u32, size: u32, target: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.add_bitband(base, size, target) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_collect_dirty(map: *const u8, size: u32, out: *mut u32, cap: u32) -> i32 {
+    engine::collect_dirty(map, size, out, cap)
 }
 
 #[no_mangle]

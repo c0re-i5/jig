@@ -518,6 +518,11 @@ class Machine:
             self.backend.set_insn_step(False)
         elif self._execution == "block" and self._use_insn:
             self.backend.set_insn_step(True)
+        if self._execution == "block" and not self.config.run.block_rejoin:
+            logger.warning(
+                "run.block_rejoin is false: the first sensitive block keeps the rest of "
+                "this run on the Python per-instruction path"
+            )
         self._fast_block_count = 0
         timeout_us = self.config.run.timeout_ms * 1000
         timed_out = False
@@ -1367,7 +1372,27 @@ class Machine:
             if native is not None and native.active:
                 native.after_mmio()
 
+    def _note_fast_mmio_fallback(self, address: int) -> None:
+        """Count a fast-block MMIO access that reached Python.
+
+        The Rust core handles the accesses it models, including bit-band
+        aliases of those devices and of RAM. What remains is the slow
+        per-access callback. Stepped blocks are the explicit instruction
+        path and are not counted here.
+        """
+        native = self._native
+        if native is None or not getattr(native, "active", False):
+            return
+        note = getattr(native, "note_mmio_fallback", None)
+        if note is None:
+            return
+        fast = getattr(native, "in_fast_block", None)
+        if fast is None or not fast():
+            return
+        note(address)
+
     def _on_read_body(self, address: int, size: int, _value: int) -> None:
+        self._note_fast_mmio_fallback(address)
         if size not in (1, 2, 4):
             logger.info("unsupported MMIO read size %d at %#x", size, address)
             self.backend.write_memory(address, bytes(size))
@@ -1421,6 +1446,7 @@ class Machine:
                 native.after_mmio()
 
     def _on_write_body(self, address: int, size: int, value: int) -> None:
+        self._note_fast_mmio_fallback(address)
         if size not in (1, 2, 4):
             logger.info("unsupported MMIO write size %d at %#x", size, address)
             self._record("write", address, size, value)
