@@ -11,7 +11,7 @@
 mod engine;
 mod mmio_trace;
 
-use engine::{Engine, TraceItem};
+pub use engine::{Cbs, Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
 
 type MemRead = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> u32;

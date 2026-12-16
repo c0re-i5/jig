@@ -70,6 +70,7 @@ src/rehost/
   cli.py
 crates/jig-core/    native block, coverage, and MMIO core (cdylib)
 crates/jig/         `jig monitor`, the AFL++ campaign dashboard
+crates/jig-libafl/  LibAFL in-process spike over jig-core. Not the AFL++ path. See docs/libafl-spike.md.
 examples/           fixture sources, the STM32F4 map, a generic F407 board, and the P2IM smoke maps
 tests/              includes tests/fw/stm32f407, a small boot image built with ARM GCC
 ```
@@ -560,7 +561,7 @@ The artifact records schema `jig.baseline.v1`, the firmware and config SHA-256, 
 * **In-process campaign**, used when you run `jig-emu fuzz` yourself. No AFL++ install is required. This is the driver to use for the planted-crash demo.
 * **AFL++ persistent-mode forkserver**, used when `afl-fuzz` has attached the control pipes. The same process then stops between cases and lets afl-fuzz mutate.
 
-libAFL is not a dependency. Its Python bindings (`pylibafl`) are a PyO3 extension over `libafl_sugar` and QEMU mode; they cannot host an existing Unicorn `Machine`, and they would add a Rust toolchain to this package. The campaign is the in-process shape (call the harness, observe a map, keep crashes) implemented in Python so one person can maintain it. The bitmap and the forkserver handshake follow AFL++.
+The Python package does not depend on LibAFL. `pylibafl` is a PyO3 extension over `libafl_sugar` and QEMU mode, and it cannot host an existing Unicorn `Machine`. The campaign is that shape (call the harness, observe a map, keep crashes) in Python. The bitmap and the forkserver handshake follow AFL++. `crates/jig-libafl` is a separate spike that links `jig-core` into a Rust LibAFL executor. It does not replace `jig-emu fuzz` or the AFL++ forkserver. The findings are in [docs/libafl-spike.md](docs/libafl-spike.md).
 
 ### Run the planted crash
 

@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: MIT */
+//! The Unicorn C entry points jig-core already calls through `JigBind`.
+//!
+//! Constants match Unicorn 2.1 (`UC_ARCH_ARM` through `UC_ARM_REG_*`). Register
+//! ids are the ones `unicorn.arm_const` exposes; general-purpose registers are
+//! a contiguous run starting at `R0`, which is what `Engine::gpr` assumes.
+
+use std::os::raw::c_void;
+
+pub const UC_ARCH_ARM: i32 = 1;
+pub const UC_MODE_THUMB: i32 = 1 << 4;
+pub const UC_MODE_MCLASS: i32 = 1 << 5;
+pub const UC_MODE_LITTLE_ENDIAN: i32 = 0;
+
+pub const UC_PROT_READ: u32 = 1;
+pub const UC_PROT_WRITE: u32 = 2;
+pub const UC_PROT_EXEC: u32 = 4;
+
+pub const UC_HOOK_BLOCK: i32 = 1 << 3;
+pub const UC_HOOK_MEM_READ: i32 = 1 << 10;
+pub const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
+
+pub const UC_ERR_OK: u32 = 0;
+
+pub const UC_CPU_ARM_CORTEX_M3: i32 = 8;
+pub const UC_CTL_CPU_MODEL: u32 = 7;
+pub const UC_CTL_IO_WRITE: u32 = 1;
+
+pub const UC_ARM_REG_R0: u32 = 66;
+pub const UC_ARM_REG_SP: u32 = 12;
+pub const UC_ARM_REG_LR: u32 = 10;
+pub const UC_ARM_REG_PC: u32 = 11;
+pub const UC_ARM_REG_XPSR: u32 = 120;
+pub const UC_ARM_REG_MSP: u32 = 115;
+pub const UC_ARM_REG_PSP: u32 = 116;
+pub const UC_ARM_REG_CONTROL: u32 = 117;
+pub const UC_ARM_REG_PRIMASK: u32 = 123;
+pub const UC_ARM_REG_BASEPRI: u32 = 124;
+pub const UC_ARM_REG_FAULTMASK: u32 = 126;
+
+/// `UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1)` from unicorn.h.
+pub const fn ctl_set_cpu_model() -> u32 {
+    UC_CTL_CPU_MODEL | (1 << 26) | (UC_CTL_IO_WRITE << 30)
+}
+
+extern "C" {
+    pub fn uc_open(arch: i32, mode: i32, uc: *mut *mut c_void) -> u32;
+    pub fn uc_close(uc: *mut c_void) -> u32;
+    pub fn uc_mem_map(uc: *mut c_void, address: u64, size: usize, perms: u32) -> u32;
+    pub fn uc_mem_write(uc: *mut c_void, address: u64, bytes: *const c_void, size: usize) -> u32;
+    pub fn uc_mem_read(uc: *mut c_void, address: u64, bytes: *mut c_void, size: usize) -> u32;
+    pub fn uc_reg_write(uc: *mut c_void, regid: i32, value: *const u64) -> u32;
+    pub fn uc_reg_read(uc: *mut c_void, regid: i32, value: *mut u64) -> u32;
+    pub fn uc_emu_start(uc: *mut c_void, begin: u64, until: u64, timeout: u64, count: usize)
+        -> u32;
+    pub fn uc_emu_stop(uc: *mut c_void) -> u32;
+    pub fn uc_hook_add(
+        uc: *mut c_void,
+        hh: *mut u64,
+        kind: i32,
+        callback: *mut c_void,
+        user: *mut c_void,
+        begin: u64,
+        end: u64,
+        ...
+    ) -> u32;
+    pub fn uc_ctl(uc: *mut c_void, control: u32, ...) -> u32;
+}
+
+pub fn check(status: u32, what: &str) -> Result<(), String> {
+    if status == UC_ERR_OK {
+        Ok(())
+    } else {
+        Err(format!("{what} failed with unicorn status {status}"))
+    }
+}

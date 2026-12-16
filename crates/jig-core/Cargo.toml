@@ -8,4 +8,6 @@ publish = false
 
 [lib]
 name = "jig_core"
-crate-type = ["cdylib"]
+# rlib is how crates/jig-libafl links the same engine the cdylib exports to
+# Python. The cdylib stays the artifact rustcore.py loads.
+crate-type = ["cdylib", "rlib"]

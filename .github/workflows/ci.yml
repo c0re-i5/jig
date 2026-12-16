@@ -47,9 +47,13 @@ jobs:
       - name: Test the Rust workspace
         run: cargo test --workspace --all-targets
 
-      - name: Lint the campaign monitor
-        # jig-core predates this lint gate. The new binary is crates/jig.
-        run: cargo clippy -p jig --all-targets -- -D warnings
+      - name: Lint the campaign monitor and the LibAFL spike
+        # jig-core predates this lint gate. crates/jig is the monitor.
+        # The spike is held to the same bar. --no-deps keeps that from
+        # reaching back into jig-core, which the spike links.
+        run: |
+          cargo clippy -p jig --all-targets -- -D warnings
+          cargo clippy -p jig-libafl --all-targets --no-deps -- -D warnings
 
       - name: Build the Rust workspace
         # jig-core's cdylib is what the Python loader opens. The monitor
