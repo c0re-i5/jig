@@ -114,6 +114,7 @@ def _observe(machine: Machine) -> dict:
     adc = machine.peripheral("adc1")
     dma = machine.peripheral("dma1")
     gpio = machine.peripheral("gpioa")
+    _assert_native_dirty(machine)
     return {
         "status": result.status,
         "detail": result.detail,
@@ -133,6 +134,19 @@ def _observe(machine: Machine) -> dict:
         "fast": machine.fast_block_count,
         "native": type(machine._native).__name__ if machine._native is not None else None,
     }
+
+
+def _assert_native_dirty(machine: Machine) -> None:
+    """The native dirty list must match a full Python rescan of the bitmap."""
+    coverage = machine._coverage_map
+    if coverage is None or type(machine._native).__name__ != "RustEngine":
+        return
+    if not machine.fast_block_count:
+        return
+    assert machine._native.native_dirty, "end_run did not use the native dirty scan"
+    collected = list(coverage.dirty)
+    coverage.rebuild_dirty()
+    assert collected == list(coverage.dirty)
 
 
 def test_rust_core_matches_pure_python(monkeypatch):
@@ -207,6 +221,125 @@ def test_mmio_scan_is_much_faster_than_main(monkeypatch):
     assert rust["coverage"] == python["coverage"]
     assert rust["sram"] == python["sram"]
     assert rust["elapsed"] * 10 < python["elapsed"]
+
+
+def test_bitband_alias_stays_native_and_matches_python(monkeypatch):
+    """GPIO ODR and SRAM bit-band aliases stay out of the Python callback.
+
+    The pure-Python block hook is the oracle (``JIG_RUST_CORE=0``). A run
+    that stops on the instruction cap may step one tail block, so a handful
+    of Python callbacks can remain. The fast path itself must not fall through.
+    """
+    _require_rust()
+    from rehost.peripherals.bitband import Bitband
+
+    alias = 0x42000000 + (0x4001080C - 0x40000000) * 32
+    assert alias == 0x42210180
+    source = f"""
+        .word 0x20001000
+        .thumb_word reset
+reset:
+        movw r0, #{alias & 0xFFFF}
+        movt r0, #{(alias >> 16) & 0xFFFF}
+        movw r2, #0
+        movt r2, #0x2200
+        movw r4, #0x0100
+        movt r4, #0x2000
+        movs r1, #1
+loop:
+        str r1, [r0]
+        str r1, [r2]
+        ldr r3, [r0]
+        str r3, [r4]
+        b loop
+"""
+    original_write = Bitband.write
+    original_read = Bitband.read
+
+    def _run(rust: bool, instructions: int) -> dict:
+        calls = {"n": 0}
+
+        def write(self, offset, size, value):
+            calls["n"] += 1
+            return original_write(self, offset, size, value)
+
+        def read(self, offset, size):
+            calls["n"] += 1
+            return original_read(self, offset, size)
+
+        monkeypatch.setattr(Bitband, "write", write)
+        monkeypatch.setattr(Bitband, "read", read)
+        monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+        monkeypatch.setenv("JIG_NATIVE_BLOCK", "1" if rust else "0")
+        image, _labels = assemble_image(source, base=0x08000000)
+        config = parse_config(
+            {
+                "name": "bitband",
+                "arch": "cortex-m",
+                "chip": "stm32f103",
+                "chip_config": {"sram_kb": 64, "flash_kb": 64},
+                "boot": {"mode": "vector", "vector_base": 0x08000000},
+                "run": {
+                    "execution": "block",
+                    "block_rejoin": True,
+                    "timeout_ms": 0,
+                    "max_instructions": instructions,
+                    "halt_on_bkpt": True,
+                    "trace_limit": 0,
+                },
+                "unmapped": {"action": "log", "read_default": 0, "log": False},
+            }
+        )
+        machine = Machine(config)
+        machine.load_image(image, base=0x08000000)
+        machine.boot()
+        machine.attach_coverage(CoverageMap())
+        started = time.perf_counter()
+        result = machine.run()
+        elapsed = time.perf_counter() - started
+        _assert_native_dirty(machine)
+        native = machine._native
+        return {
+            "instructions": result.instructions,
+            "pc": result.pc & ~1,
+            "odr": machine.peripheral("gpioa").cells.get(0x0C, 0),
+            "sram": machine.read_memory(0x20000000, 4),
+            "seen": machine.read_memory(0x20000100, 4),
+            "coverage": machine._coverage_map.snapshot_bytes(),
+            "calls": calls["n"],
+            "fallback": 0 if native is None else int(getattr(native, "mmio_fallback", 0)),
+            "fallback_addrs": [] if native is None else list(getattr(native, "mmio_fallback_addrs", ())),
+            "elapsed": elapsed,
+            "fast": machine.fast_block_count,
+        }
+
+    python = _run(False, 8000)
+    rust = _run(True, 8000)
+    assert rust["fast"] > 100
+    assert rust["instructions"] == python["instructions"] == 8000
+    assert rust["pc"] == python["pc"]
+    assert rust["odr"] == python["odr"] == 1
+    assert rust["sram"] == python["sram"]
+    assert rust["seen"] == python["seen"] == b"\x01\x00\x00\x00"
+    assert rust["coverage"] == python["coverage"]
+    assert rust["fallback"] == 0
+    assert rust["fallback_addrs"] == []
+    assert python["calls"] > 1000
+    assert rust["calls"] < 32
+
+    python_fast = _run(False, 50000)
+    rust_fast = _run(True, 50000)
+    print(
+        f"\nbitband 50000 insns: "
+        f"python {python_fast['elapsed']*1000:.1f} ms, "
+        f"rust {rust_fast['elapsed']*1000:.1f} ms, "
+        f"python callbacks {python_fast['calls']} -> {rust_fast['calls']}"
+    )
+    assert rust_fast["coverage"] == python_fast["coverage"]
+    assert rust_fast["odr"] == python_fast["odr"]
+    assert rust_fast["fallback"] == 0
+    assert rust_fast["calls"] < 32
+    assert rust_fast["elapsed"] * 1.2 < python_fast["elapsed"]
 
 
 # Interrupt-driven STM32F103 / GD32F103 shape: USART1 RXNE (IRQ 37), TIM2

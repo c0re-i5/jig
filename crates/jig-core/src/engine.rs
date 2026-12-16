@@ -3,6 +3,9 @@
 //!
 //! Behavioral reference is the Python plugins and ``native/blockfast.c``. A
 //! modeled access stays here. ``None`` means the Python machine handles it.
+//! Cortex-M bit-band aliases are a one-bit read-modify-write of the target
+//! byte, so a GPIO ``ODR`` alias never enters Python. ``collect_dirty`` lists
+//! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::{
@@ -45,6 +48,13 @@ struct Ram {
     size: u32,
     bits: Vec<u8>,
     baseline: u64,
+}
+
+/// One Cortex-M bit-band alias window. ``target`` is the first real byte.
+struct BitWindow {
+    base: u32,
+    size: u32,
+    target: u32,
 }
 
 struct CacheEnt {
@@ -314,6 +324,7 @@ pub struct Engine {
     halts: Vec<u32>,
     rx_ranges: Vec<(u32, u32)>,
     rams: Vec<Ram>,
+    bitbands: Vec<BitWindow>,
     devs: Vec<Dev>,
     tim_index: Vec<usize>,
     adc_index: Vec<usize>,
@@ -420,6 +431,7 @@ impl Engine {
             halts: Vec::new(),
             rx_ranges: Vec::new(),
             rams: Vec::new(),
+            bitbands: Vec::new(),
             devs: Vec::new(),
             tim_index: Vec::new(),
             adc_index: Vec::new(),
@@ -512,6 +524,33 @@ impl Engine {
             baseline: 0,
         });
         Some(self.rams.len() - 1)
+    }
+
+    /// Register a bit-band alias. ``size`` is the alias span in bytes.
+    /// Returns false when the window is not a legal Cortex-M alias.
+    pub fn add_bitband(&mut self, base: u32, size: u32, target: u32) -> bool {
+        if size == 0 || size % 32 != 0 {
+            return false;
+        }
+        let span = size / 32;
+        let alias_end = base as u64 + size as u64;
+        let target_end = target as u64 + span as u64;
+        if alias_end > 0x1_0000_0000 || target_end > 0x1_0000_0000 {
+            return false;
+        }
+        // The alias must not overlap the bytes it rewrites, or a store
+        // would recurse into itself.
+        if !(alias_end <= target as u64 || target_end <= base as u64) {
+            return false;
+        }
+        for win in &self.bitbands {
+            let end = win.base as u64 + win.size as u64;
+            if !(alias_end <= win.base as u64 || end <= base as u64) {
+                return false;
+            }
+        }
+        self.bitbands.push(BitWindow { base, size, target });
+        true
     }
 
     pub fn add_usart(&mut self, info: &JigUsartInfo) -> usize {
@@ -2457,6 +2496,11 @@ impl Engine {
     }
 
     fn dev_read(&mut self, addr: u32, size: u32) -> Option<u32> {
+        if self.in_bitband(addr) {
+            let (byte, bit) = self.bitband_locate(addr, size)?;
+            let current = self.load_target_byte(byte)?;
+            return Some(u32::from((current >> bit) & 1));
+        }
         if !(1..=4).contains(&size) { return None; }
         if let Some(index) = self.find_dev(addr) {
             let offset = addr - self.devs[index].base_size().0;
@@ -2469,6 +2513,9 @@ impl Engine {
     }
 
     fn dev_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
+        if self.in_bitband(addr) {
+            return self.write_bitband(addr, size, value);
+        }
         if !(1..=4).contains(&size) { return Effect::Fallback; }
         if let Some(index) = self.find_dev(addr) {
             let offset = addr - self.devs[index].base_size().0;
@@ -2478,6 +2525,110 @@ impl Engine {
             return if self.scs_write(addr, size, value & mask(size)) { Effect::Done } else { Effect::Fallback };
         }
         Effect::Fallback
+    }
+
+    fn in_bitband(&self, addr: u32) -> bool {
+        let addr = addr as u64;
+        self.bitbands.iter().any(|win| {
+            let end = win.base as u64 + win.size as u64;
+            addr >= win.base as u64 && addr < end
+        })
+    }
+
+    /// ``(target_byte, bit_in_byte)`` for a contained alias access.
+    /// ``None`` when ``addr`` is in a window but the access is not a legal
+    /// contained 1/2/4-byte reference: the caller falls back to Python.
+    fn bitband_locate(&self, addr: u32, size: u32) -> Option<(u32, u32)> {
+        if !(1..=4).contains(&size) {
+            return None;
+        }
+        let start = addr as u64;
+        let access_end = start + size as u64;
+        for win in &self.bitbands {
+            let win_end = win.base as u64 + win.size as u64;
+            if start < win.base as u64 || start >= win_end {
+                continue;
+            }
+            if access_end > win_end {
+                return None;
+            }
+            let offset = addr - win.base;
+            let byte = win.target.wrapping_add(offset / 32);
+            let bit = (offset % 32) / 4;
+            return Some((byte, bit));
+        }
+        None
+    }
+
+    fn write_bitband(&mut self, addr: u32, size: u32, value: u32) -> Effect {
+        let Some((byte, bit)) = self.bitband_locate(addr, size) else {
+            return Effect::Fallback;
+        };
+        // A target that is itself an alias stores nothing. Python returns
+        // before the read-modify-write.
+        if self.in_bitband(byte) {
+            return Effect::Done;
+        }
+        let Some(current) = self.load_target_byte(byte) else {
+            return Effect::Fallback;
+        };
+        let updated = if value & 1 != 0 {
+            current | (1 << bit)
+        } else {
+            current & !(1 << bit)
+        };
+        self.store_target_byte(byte, updated)
+    }
+
+    /// Byte a bit-band alias reads. Rust devices and plain RAM stay here.
+    /// Anything else (a Python-only peripheral, an unmapped hole) is
+    /// ``None`` so the whole alias access falls back.
+    fn load_target_byte(&mut self, addr: u32) -> Option<u8> {
+        if self.in_bitband(addr) {
+            return Some(0);
+        }
+        if self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr) {
+            return self.dev_read(addr, 1).map(|value| (value & 0xFF) as u8);
+        }
+        if self.ram_contains(addr) {
+            let mut buf = [0u8; 1];
+            if self.mem_read(addr as u64, buf.as_mut_ptr() as *mut c_void, 1) {
+                return Some(buf[0]);
+            }
+            return None;
+        }
+        None
+    }
+
+    fn store_target_byte(&mut self, addr: u32, value: u8) -> Effect {
+        let modeled = self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr);
+        if modeled {
+            let effect = self.dev_write(addr, 1, value as u32);
+            if matches!(effect, Effect::Fallback) {
+                return Effect::Fallback;
+            }
+            // Python mirrors the updated byte into guest memory after the
+            // plugin write. The device cell remains the source of truth.
+            self.mirror_byte(addr, value);
+            return effect;
+        }
+        if self.ram_contains(addr) && self.mirror_byte(addr, value) {
+            self.mark_dirty(addr, 1);
+            return Effect::Done;
+        }
+        Effect::Fallback
+    }
+
+    fn mirror_byte(&self, addr: u32, value: u8) -> bool {
+        let byte = [value];
+        self.mem_write(addr as u64, byte.as_ptr() as *const c_void, 1)
+    }
+
+    fn ram_contains(&self, addr: u32) -> bool {
+        self.rams.iter().any(|ram| {
+            let end = ram.base as u64 + ram.size as u64;
+            addr as u64 >= ram.base as u64 && (addr as u64) < end
+        })
     }
 
     fn find_dev(&self, addr: u32) -> Option<usize> {
@@ -4083,6 +4234,34 @@ pub fn step_hook_addr() -> u64 {
     on_step as usize as u64
 }
 
+/// Indexes whose hit count changed this execution.
+///
+/// ``begin_run`` leaves every byte 0 except byte 0, which is 1. Any other
+/// non-zero byte was incremented. Same contract as ``jig_collect_dirty``:
+/// -1 when ``map`` or ``out`` is null, or when more dirty indexes exist
+/// than ``cap``.
+pub fn collect_dirty(map: *const u8, size: u32, out: *mut u32, cap: u32) -> i32 {
+    if map.is_null() || out.is_null() {
+        return -1;
+    }
+    let map = unsafe { std::slice::from_raw_parts(map, size as usize) };
+    let mut count = 0u32;
+    for (index, slot) in map.iter().enumerate() {
+        if *slot == 0 {
+            continue;
+        }
+        if index == 0 && *slot == 1 {
+            continue;
+        }
+        if count >= cap {
+            return -1;
+        }
+        unsafe { *out.add(count as usize) = index as u32 };
+        count += 1;
+    }
+    count as i32
+}
+
 extern "C" fn on_step(_uc: *mut c_void, address: u64, size: u32, user: *mut c_void) {
     if user.is_null() {
         return;
@@ -4242,5 +4421,77 @@ mod tests {
         }
         let extended = exc_return_error(0xFFFFFFE9, false).unwrap();
         assert!(extended.contains("extended floating-point"));
+    }
+
+    fn gpio_bitband() -> Engine {
+        let mut eng = Engine::new();
+        let info = JigGpioInfo {
+            base: 0x4001_0800,
+            size: 0x400,
+            kind: 0,
+            level_set: 0,
+            level_bits: 0,
+        };
+        eng.add_gpio(&info);
+        assert!(eng.add_bitband(0x4200_0000, 0x0200_0000, 0x4000_0000));
+        eng
+    }
+
+    fn odr_alias(bit: u32) -> u32 {
+        let byte = 0x4001_080Cu32;
+        let offset = byte - 0x4000_0000;
+        0x4200_0000 + offset * 32 + bit * 4
+    }
+
+    #[test]
+    fn bitband_sets_and_clears_one_gpio_odr_bit() {
+        let mut eng = gpio_bitband();
+        if let Dev::Gpio(gpio) = &mut eng.devs[0] {
+            gpio.cells.set(0x0C, 0x00F0);
+        }
+        let alias = odr_alias(0);
+        assert_eq!(eng.on_mmio_read(alias, 4), Some(0));
+        assert!(matches!(eng.on_mmio_write(alias, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_080C, 4), Some(0x00F1));
+        assert_eq!(eng.on_mmio_read(alias, 4), Some(1));
+        assert!(matches!(eng.on_mmio_write(odr_alias(4), 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_080C, 4), Some(0x00E1));
+        assert_eq!(eng.on_mmio_read(odr_alias(4), 2), Some(0));
+        assert_eq!(eng.on_mmio_read(odr_alias(0), 1), Some(1));
+    }
+
+    #[test]
+    fn bitband_of_an_unmodeled_target_falls_back() {
+        let mut eng = gpio_bitband();
+        // Byte 0 of the peripheral region is not a claimed device.
+        let alias = 0x4200_0000u32;
+        assert!(matches!(eng.on_mmio_write(alias, 4, 1), Effect::Fallback));
+        assert!(eng.on_mmio_read(alias, 4).is_none());
+    }
+
+    #[test]
+    fn bitband_rejects_a_window_that_overlaps_its_target() {
+        let mut eng = Engine::new();
+        assert!(!eng.add_bitband(0x4200_0000, 32, 0x4200_0000));
+        assert!(!eng.add_bitband(0x4200_0000, 31, 0x4000_0000));
+        assert!(eng.add_bitband(0x4200_0000, 32, 0x4000_0000));
+    }
+
+    #[test]
+    fn collect_dirty_skips_zeros_and_the_virgin_byte() {
+        let mut map = [0u8; 8];
+        map[0] = 1;
+        map[3] = 2;
+        map[7] = 255;
+        let mut out = [0u32; 4];
+        let count = collect_dirty(map.as_ptr(), map.len() as u32, out.as_mut_ptr(), 4);
+        assert_eq!(count, 2);
+        assert_eq!(&out[..2], &[3, 7]);
+        map[0] = 4;
+        let count = collect_dirty(map.as_ptr(), map.len() as u32, out.as_mut_ptr(), 4);
+        assert_eq!(count, 3);
+        assert_eq!(&out[..3], &[0, 3, 7]);
+        assert_eq!(collect_dirty(map.as_ptr(), map.len() as u32, out.as_mut_ptr(), 1), -1);
+        assert_eq!(collect_dirty(std::ptr::null(), 8, out.as_mut_ptr(), 4), -1);
     }
 }
