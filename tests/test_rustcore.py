@@ -824,7 +824,138 @@ inner:
     assert native.link_syncs < 64
     assert machine._fast_block_count > native.link_syncs * 100
     assert 0x40004800 not in addrs and 0x40004804 not in addrs
-    assert 0x40007400 in addrs
+    # DAC and the flash controller are claimed. AFIO and the watched GPIO
+    # port still fall through; RCC is not touched by this guest.
+    assert 0x40007400 not in addrs
+    assert 0x40022000 not in addrs
     assert 0x40010000 in addrs
-    assert 0x40022000 in addrs
     assert any(0x40010800 <= addr < 0x40010C00 for addr in addrs)
+
+
+# Readback of DAC.CR / SWTRIGR and FLASH_ACR, then the unmodeled ready-bit
+# loops GCC emits for ``while (!(reg & 1))``. A store after the DAC poll
+# must stick: the word is modeled and the poll does not set the bit again.
+_DAC_FLASH = """
+        .word 0x20001000
+        .thumb_word reset
+reset:
+        movs r2, #1
+        movw r1, #0x7400
+        movt r1, #0x4000
+        movs r3, #0x44
+        str r3, [r1, #4]
+        movs r3, #0x11
+        strb r3, [r1, #1]
+dac:
+        ldr r0, [r1]
+        ands r0, r2
+        beq dac
+        movw r4, #0
+        movt r4, #0x2000
+        str r0, [r4, #0]
+        ldr r0, [r1, #4]
+        str r0, [r4, #4]
+        ldrb r0, [r1, #1]
+        str r0, [r4, #8]
+        movs r3, #0
+        str r3, [r1]
+        ldr r0, [r1]
+        str r0, [r4, #12]
+        movw r1, #0x2000
+        movt r1, #0x4002
+        movs r3, #5
+        str r3, [r1]
+        ldr r0, [r1]
+        str r0, [r4, #16]
+        adds r1, #12
+flash:
+        ldr r0, [r1]
+        ands r0, r2
+        beq flash
+        str r0, [r4, #20]
+        bkpt #0
+"""
+
+
+def _dac_flash_machine(monkeypatch, *, rust: bool) -> Machine:
+    monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+    monkeypatch.setenv("JIG_NATIVE_BLOCK", "1")
+    image, _labels = assemble_image(_DAC_FLASH, base=0x08000000)
+    config = parse_config(
+        {
+            "name": "dac-flash",
+            "arch": "cortex-m",
+            "chip": "gd32f103",
+            "chip_config": {"sram_kb": 64, "flash_kb": 64},
+            "boot": {"mode": "vector", "vector_base": 0x08000000},
+            "run": {
+                "execution": "block",
+                "block_rejoin": True,
+                "timeout_ms": 2000,
+                "max_instructions": 5000,
+                "halt_on_bkpt": True,
+                "trace_limit": 0,
+            },
+        }
+    )
+    machine = Machine(config)
+    machine.load_image(image, base=0x08000000)
+    machine.boot()
+    return machine
+
+
+def _dac_flash_view(machine: Machine) -> dict:
+    native = machine._native
+    return {
+        "sram": machine.read_memory(0x20000000, 24),
+        "cr": machine.peripheral("dac").cells.get(0, 0),
+        "swtrig": machine.peripheral("dac").cells.get(4, 0),
+        "acr": machine.peripheral("flash_if").cells.get(0, 0),
+        "sr": machine.peripheral("flash_if").cells.get(0x0C, 0),
+        "sticky": dict(machine.poll.sticky),
+        "events": list(machine.poll.events),
+        "fallback": list(getattr(native, "mmio_fallback_addrs", []) or []),
+    }
+
+
+def test_dac_and_flash_match_python_and_leave_the_fallback_log(monkeypatch, caplog):
+    """DAC and the flash controller stay in Rust, including their ready-bit poll."""
+    import logging
+
+    _require_rust()
+    caplog.set_level(logging.INFO, logger="rehost.poll")
+    python = _dac_flash_machine(monkeypatch, rust=False)
+    python_result = python.run()
+    assert python_result.status == "halted", python_result.detail
+    python_view = _dac_flash_view(python)
+
+    rust = _dac_flash_machine(monkeypatch, rust=True)
+    assert type(rust._native).__name__ == "RustEngine"
+    assert id(rust.peripheral("dac")) in rust._native._by_plugin
+    assert id(rust.peripheral("flash_if")) in rust._native._by_plugin
+    rust_result = rust.run()
+    assert rust_result.status == "halted", rust_result.detail
+    rust_view = _dac_flash_view(rust)
+
+    assert rust_view["sram"] == python_view["sram"]
+    assert rust_view["sram"] == bytes.fromhex("01000000 44000000 11000000 00000000 05000000 01000000".replace(" ", ""))
+    assert rust_view["cr"] == python_view["cr"] == 0
+    assert rust_view["swtrig"] == python_view["swtrig"] == 0x44
+    assert rust_view["acr"] == python_view["acr"] == 5
+    assert rust_view["sr"] == python_view["sr"] == 1
+    assert rust_view["sticky"] == python_view["sticky"] == {0x4002200C: 1}
+    assert rust_view["events"] == python_view["events"]
+    assert "spinning on DAC.CR bit 0, satisfied after 8 reads" in rust_view["events"]
+    assert "spinning on FLASH_IF.SR bit 0, satisfied after 8 reads" in rust_view["events"]
+    for addr in (0x40007400, 0x40007404, 0x40022000, 0x4002200C):
+        assert addr not in rust_view["fallback"]
+    # Stage 3 leftovers are not on this guest. The claim must not invent any.
+    assert rust_view["fallback"] == []
+
+    snap = rust.snapshot()
+    rust.write_mmio(0x4002200C, 0, 4)
+    assert rust.read_mmio(0x4002200C, 4) == 0
+    rust.restore(snap)
+    assert rust.read_mmio(0x4002200C, 4) == 1
+    assert rust.poll.sticky[0x4002200C] == 1
+    assert rust.peripheral("dac").cells.get(4, 0) == 0x44

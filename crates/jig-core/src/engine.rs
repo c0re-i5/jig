@@ -8,9 +8,10 @@
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
+use super::poll::{self, Hit as PollHit};
 use super::{
     JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo,
-    JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState,
+    JigNvic, JigPollRun, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState,
 };
 use std::os::raw::c_void;
 
@@ -42,6 +43,7 @@ pub struct Cbs {
     pub redirect: u64,
     pub link: u64,
     pub policy: u64,
+    pub poll: u64,
     pub user: *mut c_void,
 }
 
@@ -212,6 +214,19 @@ struct DwtDev {
     cells: Cells,
 }
 
+/// Sticky register file for an unmodeled window (`stm32_mmio`).
+///
+/// Writes read back. Reads stay unmodeled until the poll satisfier stores
+/// a value, which is the Python ``RegFile`` contract for DAC and the F1
+/// flash controller. The 64-word ``Cells`` map is too small for a 1 KiB
+/// window, so this one is sparse.
+struct Sticky {
+    base: u32,
+    size: u32,
+    cells: std::collections::BTreeMap<u32, u32>,
+    modeled: std::collections::BTreeSet<u32>,
+}
+
 enum Dev {
     Usart(Usart),
     Gpio(Gpio),
@@ -221,6 +236,7 @@ enum Dev {
     Tim(Tim),
     SysTick(SysTickDev),
     Dwt(DwtDev),
+    Sticky(Sticky),
 }
 
 impl Dev {
@@ -234,6 +250,7 @@ impl Dev {
             Dev::Tim(d) => (d.base, d.size),
             Dev::SysTick(d) => (d.base, d.size),
             Dev::Dwt(d) => (d.base, d.size),
+            Dev::Sticky(d) => (d.base, d.size),
         }
     }
 }
@@ -383,6 +400,7 @@ pub struct Engine {
     pub exc_returns: u64,
     pub fault_text: String,
     mmio_log: Option<mmio_trace::MmioLog>,
+    poll: poll::PollState,
 }
 
 impl Engine {
@@ -396,6 +414,7 @@ impl Engine {
                 redirect: 0,
                 link: 0,
                 policy: 0,
+                poll: 0,
                 user: std::ptr::null_mut(),
             },
             uc: 0,
@@ -500,6 +519,7 @@ impl Engine {
             exc_returns: 0,
             fault_text: String::new(),
             mmio_log: None,
+            poll: poll::PollState::new(),
         }
     }
 
@@ -536,6 +556,10 @@ impl Engine {
         self.denom = if cfg.denom == 0 { 1_000_000 } else { cfg.denom };
         self.max_instructions = cfg.max_instructions;
         self.trace_limit = cfg.trace_limit as usize;
+        self.poll.enabled = cfg.poll_enabled != 0;
+        // An unset threshold keeps the Python default. ``PollTracker``
+        // also refuses a threshold below 2.
+        self.poll.threshold = if cfg.poll_threshold < 2 { 8 } else { cfg.poll_threshold };
     }
 
     pub fn add_ram(&mut self, base: u32, size: u32) -> Option<usize> {
@@ -740,6 +764,95 @@ impl Engine {
             self.dwt_index = Some(index);
         }
         index
+    }
+
+    pub fn add_sticky(&mut self, base: u32, size: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Sticky(Sticky {
+            base,
+            size,
+            cells: std::collections::BTreeMap::new(),
+            modeled: std::collections::BTreeSet::new(),
+        }));
+        Some(index)
+    }
+
+    pub fn sticky_modeled(&self, index: u32, dst: *mut u32, cap: u32) -> i32 {
+        let Some(Dev::Sticky(dev)) = self.devs.get(index as usize) else { return -1 };
+        if dst.is_null() {
+            return dev.modeled.len() as i32;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+        let mut n = 0usize;
+        for off in &dev.modeled {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = *off;
+            n += 1;
+        }
+        n as i32
+    }
+
+    pub fn sticky_set_modeled(&mut self, index: u32, offs: &[u32]) -> bool {
+        let Some(Dev::Sticky(dev)) = self.devs.get_mut(index as usize) else { return false };
+        dev.modeled.clear();
+        for off in offs {
+            let word = off & !3;
+            if word < dev.size {
+                dev.modeled.insert(word);
+            }
+        }
+        true
+    }
+
+    pub fn poll_sticky_copy(&self, dst: *mut JigCell, cap: u32) -> i32 {
+        if dst.is_null() {
+            return self.poll.sticky.len() as i32;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+        let mut n = 0usize;
+        for (addr, value) in &self.poll.sticky {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = JigCell { off: *addr, val: *value };
+            n += 1;
+        }
+        n as i32
+    }
+
+    pub fn poll_runs_copy(&self, dst: *mut JigPollRun, cap: u32) -> i32 {
+        if dst.is_null() {
+            return self.poll.runs.len() as i32;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+        let mut n = 0usize;
+        for ((pc, addr), run) in &self.poll.runs {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = JigPollRun { pc: *pc, addr: *addr, count: run.count, value: run.value };
+            n += 1;
+        }
+        n as i32
+    }
+
+    pub fn poll_load(&mut self, sticky: &[JigCell], runs: &[JigPollRun]) {
+        self.poll.sticky.clear();
+        for cell in sticky {
+            self.poll.sticky.insert(cell.off & !3, cell.val);
+        }
+        self.poll.runs.clear();
+        for run in runs {
+            if run.count == 0 {
+                continue;
+            }
+            self.poll.runs.insert((run.pc & !1, run.addr & !3), poll::Run { count: run.count, value: run.value });
+        }
     }
 
     pub fn install_block(&mut self, hook_type: i32) -> bool {
@@ -989,6 +1102,7 @@ impl Engine {
                 Dev::Dma(d) => d.modeled(word),
                 Dev::Tim(d) => d.modeled(word),
                 Dev::Dwt(_) => true,
+                Dev::Sticky(d) => word < d.size,
                 _ => false,
             }
         }).collect();
@@ -1007,6 +1121,12 @@ impl Engine {
                 d.ctrl = d.cells.get(0);
                 d.cyccnt = d.cells.get(4);
             }
+            Dev::Sticky(d) => {
+                d.cells.clear();
+                for cell in &filtered {
+                    d.cells.insert(cell.off & !3, cell.val);
+                }
+            }
             _ => return false,
         }
         true
@@ -1014,6 +1134,21 @@ impl Engine {
 
     pub fn get_cells(&self, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
         let Some(dev) = self.devs.get(index as usize) else { return -1 };
+        if let Dev::Sticky(dev) = dev {
+            if dst.is_null() {
+                return dev.cells.len() as i32;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+            let mut n = 0usize;
+            for (off, val) in &dev.cells {
+                if n >= out.len() {
+                    break;
+                }
+                out[n] = JigCell { off: *off, val: *val };
+                n += 1;
+            }
+            return n as i32;
+        }
         let cells = match dev {
             Dev::Gpio(d) => &d.cells,
             Dev::Rcc(d) => &d.cells,
@@ -2071,12 +2206,24 @@ impl Engine {
         if self.delegate {
             return None;
         }
+        // Bit-band aliases of these windows stay on the Python poll path.
+        // A direct access is answered here, including the ready-bit satisfier.
+        if !self.in_bitband(addr) {
+            if let Some(index) = self.sticky_at(addr) {
+                return self.read_sticky_guest(index, addr, size);
+            }
+        }
         self.dev_read(addr, size)
     }
 
     fn on_mmio_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
         if self.delegate {
             return Effect::Fallback;
+        }
+        if !self.in_bitband(addr) {
+            if let Some(index) = self.sticky_at(addr) {
+                return self.write_sticky_guest(index, addr, size, value);
+            }
         }
         let mut effect = self.dev_write(addr, size, value);
         let mut guard = 0;
@@ -2828,6 +2975,10 @@ impl Engine {
         if self.in_bitband(addr) {
             return Some(0);
         }
+        // Python polls the alias address, not the DAC or flash word under it.
+        if self.sticky_at(addr).is_some() {
+            return None;
+        }
         if self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr) {
             return self.dev_read(addr, 1).map(|value| (value & 0xFF) as u8);
         }
@@ -2842,6 +2993,9 @@ impl Engine {
     }
 
     fn store_target_byte(&mut self, addr: u32, value: u8) -> Effect {
+        if self.sticky_at(addr).is_some() {
+            return Effect::Fallback;
+        }
         let modeled = self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr);
         if modeled {
             let effect = self.dev_write(addr, 1, value as u32);
@@ -2899,6 +3053,7 @@ impl Engine {
             Dev::Tim(tim) => tim.read(offset, size),
             Dev::SysTick(st) => st.read(offset, size),
             Dev::Dwt(dwt) => dwt.read(offset, size),
+            Dev::Sticky(dev) => dev.read(offset, size).map(|(value, _modeled)| value),
         };
         if let Some((data_off, before)) = usart_before {
             let shrunk = match &self.devs[index] {
@@ -2922,6 +3077,7 @@ impl Engine {
             Dev::Tim(_) => 5,
             Dev::SysTick(_) => 6,
             Dev::Dwt(_) => 7,
+            Dev::Sticky(_) => 8,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -2943,8 +3099,120 @@ impl Engine {
             4 => self.write_dma(index, offset, size, value),
             5 => self.write_tim(index, offset, size, value),
             6 => self.write_systick(index, offset, size, value),
+            8 => self.write_sticky_raw(index, offset, size, value),
             _ => self.write_simple(index, offset, size, value),
         }
+    }
+
+    fn sticky_at(&self, addr: u32) -> Option<usize> {
+        let index = self.find_dev(addr)?;
+        if matches!(self.devs[index], Dev::Sticky(_)) {
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    fn read_sticky_guest(&mut self, index: usize, addr: u32, size: u32) -> Option<u32> {
+        let base = self.devs[index].base_size().0;
+        let offset = addr.wrapping_sub(base);
+        let (value, modeled) = match &self.devs[index] {
+            Dev::Sticky(dev) => dev.read(offset, size)?,
+            _ => return None,
+        };
+        let updated = self.satisfy_sticky_read(addr, size, value, modeled);
+        if updated != value {
+            if let Dev::Sticky(dev) = &mut self.devs[index] {
+                dev.accept(offset, size, updated);
+            }
+        }
+        Some(updated)
+    }
+
+    fn write_sticky_guest(&mut self, index: usize, addr: u32, size: u32, value: u32) -> Effect {
+        let base = self.devs[index].base_size().0;
+        let offset = addr.wrapping_sub(base);
+        let ok = match &mut self.devs[index] {
+            Dev::Sticky(dev) => dev.write(offset, size, value),
+            _ => false,
+        };
+        if !ok {
+            return Effect::Fallback;
+        }
+        self.poll.observe_write(addr, size);
+        Effect::Done
+    }
+
+    /// DMA and other internal copies update the cell and do not count as a guest poll.
+    fn write_sticky_raw(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let ok = match &mut self.devs[index] {
+            Dev::Sticky(dev) => dev.write(offset, size, value),
+            _ => false,
+        };
+        if ok { Effect::Done } else { Effect::Fallback }
+    }
+
+    fn satisfy_sticky_read(&mut self, addr: u32, size: u32, value: u32, modeled: bool) -> u32 {
+        let pc = self.guest_pc();
+        let mem_fn = self.mem_read;
+        let uc = self.uc;
+        let reg_fn = self.reg_read;
+        let reg_pc = self.reg_pc;
+        let reg_lr = self.reg_lr;
+        let reg_sp = self.reg_sp;
+        let reg_r0 = self.reg_r0;
+        let read_half = |at: u32| -> Option<u32> {
+            if mem_fn == 0 {
+                return None;
+            }
+            let read: super::MemRead = unsafe { std::mem::transmute(mem_fn) };
+            let mut buf = [0u8; 2];
+            let ok = unsafe { read(uc as *mut c_void, at as u64, buf.as_mut_ptr() as *mut c_void, 2) };
+            if ok != 0 {
+                return None;
+            }
+            Some(u16::from_le_bytes(buf) as u32)
+        };
+        let read_reg = |index: u32| -> u32 {
+            if reg_fn == 0 {
+                return 0;
+            }
+            let id = if index == 15 {
+                reg_pc
+            } else if index == 14 {
+                reg_lr
+            } else if index == 13 {
+                reg_sp
+            } else if index <= 12 {
+                reg_r0.wrapping_add(index)
+            } else {
+                return 0;
+            };
+            if id == 0 {
+                return 0;
+            }
+            let read: super::RegRead = unsafe { std::mem::transmute(reg_fn) };
+            let mut out = 0u64;
+            let ok = unsafe { read(uc as *mut c_void, id as i32, &mut out) };
+            if ok != 0 { 0 } else { out as u32 }
+        };
+        let hit: PollHit = self.poll.observe_read(pc, addr, size, value, modeled, read_half, read_reg);
+        if let Some(fresh) = hit.fresh {
+            self.call_poll(addr, size, fresh.old, fresh.new, fresh.count);
+        }
+        hit.value
+    }
+
+    fn guest_pc(&self) -> u32 {
+        self.reg_read(self.reg_pc).unwrap_or(0) as u32 & !1
+    }
+
+    fn call_poll(&self, addr: u32, size: u32, old: u32, new: u32, count: u32) {
+        if self.cbs.poll == 0 {
+            return;
+        }
+        let cb: super::PollFn = unsafe { std::mem::transmute(self.cbs.poll) };
+        unsafe { cb(addr, size, old, new, count, self.cbs.user) };
     }
 
     fn write_simple(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
@@ -4489,6 +4757,33 @@ impl DwtDev {
     }
 }
 
+impl Sticky {
+    fn owns(&self, offset: u32, size: u32) -> Option<u32> {
+        word_of(offset, size, self.size)
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<(u32, bool)> {
+        let word = self.owns(offset, size)?;
+        let stored = self.cells.get(&word).copied().unwrap_or(0);
+        Some((extract(stored, offset, size, word), self.modeled.contains(&word)))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = self.owns(offset, size) else { return false };
+        let old = self.cells.get(&word).copied().unwrap_or(0);
+        self.cells.insert(word, insert(old, offset, size, word, value));
+        true
+    }
+
+    fn accept(&mut self, offset: u32, size: u32, value: u32) {
+        if self.write(offset, size, value) {
+            if let Some(word) = self.owns(offset, size) {
+                self.modeled.insert(word);
+            }
+        }
+    }
+}
+
 pub fn step_hook_addr() -> u64 {
     on_step as *const () as usize as u64
 }
@@ -4615,6 +4910,7 @@ extern "C" fn on_ram(_uc: *mut c_void, _access: i32, address: u64, size: i32, _v
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::raw::c_void;
 
     fn usart(rx: &[u8], tx: &[u8]) -> Engine {
         let mut eng = Engine::new();
@@ -4766,5 +5062,85 @@ mod tests {
         assert_eq!(&out[..3], &[0, 3, 7]);
         assert_eq!(collect_dirty(map.as_ptr(), map.len() as u32, out.as_mut_ptr(), 1), -1);
         assert_eq!(collect_dirty(std::ptr::null(), 8, out.as_mut_ptr(), 4), -1);
+    }
+
+    /// ldr r0, [r1]; ands r0, r2; beq .-8. r2 is 1, so the eighth read sets bit 0.
+    static POLL_LOOP: [u8; 6] = [0x08, 0x68, 0x10, 0x40, 0xFC, 0xD0];
+
+    extern "C" fn poll_mem_read(_uc: *mut c_void, addr: u64, buf: *mut c_void, size: usize) -> u32 {
+        if addr < 0x1000 || addr + size as u64 > 0x1000 + POLL_LOOP.len() as u64 {
+            return 1;
+        }
+        let off = (addr - 0x1000) as usize;
+        unsafe { std::ptr::copy_nonoverlapping(POLL_LOOP.as_ptr().add(off), buf as *mut u8, size) };
+        0
+    }
+
+    extern "C" fn poll_reg_read(_uc: *mut c_void, reg: i32, out: *mut u64) -> u32 {
+        if out.is_null() {
+            return 1;
+        }
+        // PC is 11 in this test's bind. R0 is 66, so r2 is 68 and holds 1.
+        let value = if reg == 11 { 0x1000 } else if reg == 68 { 1 } else { 0 };
+        unsafe { *out = value };
+        0
+    }
+
+    fn polled_sticky() -> Engine {
+        let mut eng = Engine::new();
+        eng.add_sticky(0x4000_7400, 0x400).unwrap();
+        eng.add_sticky(0x4002_2000, 0x400).unwrap();
+        eng.mem_read = poll_mem_read as usize as u64;
+        eng.reg_read = poll_reg_read as usize as u64;
+        eng.reg_pc = 11;
+        eng.reg_r0 = 66;
+        eng.uc = 1;
+        eng
+    }
+
+    #[test]
+    fn sticky_window_reads_back_partial_stores() {
+        let mut eng = polled_sticky();
+        assert!(matches!(eng.on_mmio_write(0x4000_7400, 4, 0x1122_3344), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0x1122_3344));
+        assert!(matches!(eng.on_mmio_write(0x4000_7401, 1, 0xAB), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0x1122_AB44));
+        assert_eq!(eng.on_mmio_read(0x4000_7404, 2), Some(0));
+        assert!(matches!(eng.on_mmio_write(0x4002_2000, 4, 5), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_2000, 4), Some(5));
+        assert_eq!(eng.on_mmio_read(0x4002_200C, 4), Some(0));
+        // Past the window, and a store that straddles two words, stay unclaimed.
+        assert!(eng.on_mmio_read(0x4000_7800, 4).is_none());
+        assert!(matches!(eng.on_mmio_write(0x4000_7403, 2, 0xFFFF), Effect::Fallback));
+    }
+
+    #[test]
+    fn sticky_poll_sets_a_ready_bit_then_a_write_keeps_it_modeled() {
+        let mut eng = polled_sticky();
+        for n in 1..8 {
+            assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0), "read {n}");
+        }
+        assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(1));
+        assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(1));
+        assert!(matches!(eng.on_mmio_write(0x4000_7400, 4, 0), Effect::Done));
+        for _ in 0..8 {
+            assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0));
+        }
+        // The flash status word is a separate poll from DAC.CR.
+        for _ in 0..7 {
+            assert_eq!(eng.on_mmio_read(0x4002_200C, 4), Some(0));
+        }
+        assert_eq!(eng.on_mmio_read(0x4002_200C, 4), Some(1));
+        assert_eq!(eng.on_mmio_read(0x4002_2000, 4), Some(0));
+    }
+
+    #[test]
+    fn bitband_of_a_sticky_window_falls_back() {
+        let mut eng = polled_sticky();
+        assert!(eng.add_bitband(0x4200_0000, 0x0200_0000, 0x4000_0000));
+        let alias = 0x4200_0000 + (0x7400 * 32);
+        assert!(eng.on_mmio_read(alias, 4).is_none());
+        assert!(matches!(eng.on_mmio_write(alias, 4, 1), Effect::Fallback));
+        assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0));
     }
 }
