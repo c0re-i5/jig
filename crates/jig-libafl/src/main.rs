@@ -1,39 +1,223 @@
 /* SPDX-License-Identifier: MIT */
-//! `jig-libafl [N]` runs N inputs through the in-process executor and prints
-//! the per-exec Rust-vs-Python counts. Default N is 8.
+//! `jig-libafl replay` boots a YAML campaign and runs seeds.
+//! `jig-libafl fuzz` mutates those seeds from the checkpoint.
+//! `jig-libafl [N]` is the original USART echo smoke.
 
-fn main() {
-    let n = std::env::args()
-        .nth(1)
-        .and_then(|arg| arg.parse().ok())
-        .unwrap_or(8);
-    let summary = match jig_libafl::run(n) {
-        Ok(summary) => summary,
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use jig_libafl::campaign::Campaign;
+use jig_libafl::config::load_config;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || (args.len() == 1 && args[0].parse::<usize>().is_ok()) {
+        let n = args.first().and_then(|arg| arg.parse().ok()).unwrap_or(8);
+        return match jig_libafl::run(n) {
+            Ok(summary) => {
+                println!("execs: {}", summary.execs);
+                for (index, report) in summary.reports.iter().enumerate() {
+                    println!(
+                        "  [{index}] input {} bytes  tx {} bytes  insns {}  fast_blocks {}  edges {}  idle {}  slow {}  mmio_reads {} addrs {}  uc {}",
+                        report.input.len(),
+                        report.tx.len(),
+                        report.instructions,
+                        report.fast_blocks,
+                        report.edges,
+                        report.idle_halted,
+                        report.slow_blocks,
+                        report.mmio_reads,
+                        format_addrs(&report.mmio_addrs),
+                        report.uc_status,
+                    );
+                }
+                println!("per-exec path:");
+                let mut table = String::new();
+                jig_libafl::pathmap::write_table(&mut table);
+                print!("{table}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("jig-libafl: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    match drive(&args) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("jig-libafl: {err}");
-            std::process::exit(1);
+            ExitCode::from(1)
         }
-    };
-    println!("execs: {}", summary.execs);
-    for (index, report) in summary.reports.iter().enumerate() {
-        println!(
-            "  [{index}] input {} bytes  tx {} bytes  insns {}  fast_blocks {}  edges {}  idle {}  slow {}  mmio_reads {} addrs {}  uc {}",
-            report.input.len(),
-            report.tx.len(),
-            report.instructions,
-            report.fast_blocks,
-            report.edges,
-            report.idle_halted,
-            report.slow_blocks,
-            report.mmio_reads,
-            format_addrs(&report.mmio_addrs),
-            report.uc_status,
-        );
     }
-    println!("per-exec path:");
-    let mut table = String::new();
-    jig_libafl::pathmap::write_table(&mut table);
-    print!("{table}");
+}
+
+fn drive(args: &[String]) -> Result<(), String> {
+    let mut mode = String::new();
+    let mut config: Option<PathBuf> = None;
+    let mut firmware: Option<PathBuf> = None;
+    let mut seeds: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut iters: Option<u64> = None;
+    let mut seconds: Option<u64> = None;
+    let mut verify = false;
+    let mut index = 0;
+    if let Some(first) = args.first() {
+        if first == "replay" || first == "fuzz" {
+            mode = first.clone();
+            index = 1;
+        }
+    }
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--config" => {
+                config = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--seeds" => {
+                seeds = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--iters" => {
+                iters = Some(
+                    next()?
+                        .parse()
+                        .map_err(|_| "--iters must be an integer".to_string())?,
+                );
+                index += 2;
+            }
+            "--seconds" => {
+                seconds = Some(
+                    next()?
+                        .parse()
+                        .map_err(|_| "--seconds must be an integer".to_string())?,
+                );
+                index += 2;
+            }
+            "--verify" => {
+                verify = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if mode.is_empty() {
+        mode = if verify {
+            "replay".into()
+        } else if out.is_some() {
+            "fuzz".into()
+        } else {
+            return Err("pass replay, fuzz, or --verify".into());
+        };
+    }
+    let config_path = config.ok_or("pass --config <yaml>")?;
+    let cfg = load_config(&config_path)?;
+    let firmware_path = cfg.resolve_firmware(&config_path, firmware.as_deref())?;
+    let image = fs::read(&firmware_path)
+        .map_err(|err| format!("cannot read {}: {err}", firmware_path.display()))?;
+    let mut campaign = Campaign::boot(&cfg, &image)?;
+    let boot = &campaign.boot;
+    println!("checkpoint_pc: {:#010x}", boot.checkpoint_pc);
+    println!("boot_instructions: {}", boot.boot_instructions);
+    println!("boot_fallbacks: {}", format_list(&boot.boot_fallbacks));
+    println!("boot_slow: {}", boot.boot_slow);
+    println!("boot_ms: {:.3}", boot.boot_ms);
+    let seed_dir = seeds.ok_or("pass --seeds <dir>")?;
+    let files = read_seeds(&seed_dir)?;
+    if mode == "replay" {
+        for (name, bytes) in &files {
+            let report = campaign.exec_one(bytes)?;
+            println!(
+                "seed {name}: status {} instructions {} edges {} wall_ms {:.3} fallbacks {} slow {} pc {:#010x} tx {}",
+                report.status,
+                report.instructions,
+                report.edges,
+                report.wall_ms,
+                report.fallbacks,
+                report.slow,
+                report.pc,
+                hex_bytes(&report.tx),
+            );
+        }
+        return Ok(());
+    }
+    let out = out.ok_or("fuzz needs --out <dir>")?;
+    fs::create_dir_all(&out).map_err(|err| format!("cannot create {}: {err}", out.display()))?;
+    let bodies: Vec<Vec<u8>> = files.into_iter().map(|(_, bytes)| bytes).collect();
+    let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, iters, seconds)?;
+    println!("execs: {}", summary.execs);
+    println!("exec_per_sec: {:.1}", summary.exec_per_sec);
+    println!("corpus: {}", summary.corpus);
+    println!("coverage: {}", summary.coverage);
+    println!("crashes: {}", summary.crashes);
+    println!("hangs: {}", summary.hangs);
+    Ok(())
+}
+
+fn read_seeds(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !dir.is_dir() {
+        return Err(format!("seeds directory not found: {}", dir.display()));
+    }
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .map_err(|err| err.to_string())?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no seeds in {}", dir.display()));
+    }
+    let mut out = Vec::new();
+    for path in names {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seed")
+            .to_string();
+        let bytes =
+            fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        out.push((name, bytes));
+    }
+    Ok(out)
+}
+
+fn format_list(addrs: &[u32]) -> String {
+    if addrs.is_empty() {
+        return "[]".to_string();
+    }
+    let body = addrs
+        .iter()
+        .map(|addr| format!("{addr:#x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{body}]")
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".to_string();
+    }
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn format_addrs(addrs: &[u32]) -> String {

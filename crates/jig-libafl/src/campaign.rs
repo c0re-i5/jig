@@ -1,0 +1,1341 @@
+/* SPDX-License-Identifier: MIT */
+//! Standalone Cortex-M3 campaign: YAML machine, cold boot, checkpoint, replay.
+//!
+//! The memory map matches `Stm32F1.build`. Claimed peripherals are the same
+//! set `rustcore._claim_kind` keeps in `jig-core`. The step gate is the x86_64
+//! trampoline, so a return block does not leave the process. WFI, WFE, SVC,
+//! IT, the instruction cap, and halt addresses are handled here.
+
+use std::collections::BTreeMap;
+use std::os::raw::c_void;
+use std::time::Instant;
+
+use jig_core::{
+    Engine, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState,
+    JigGpioInfo, JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo,
+    JigUsartState, StepGate,
+};
+use serde_yaml::Value;
+
+use crate::config::{perm_uc, MachineConfig, Region};
+use crate::unicorn_ffi::{
+    self, check, uc_close, uc_emu_start, uc_mem_map, uc_mem_protect, uc_mem_read, uc_mem_write,
+    uc_open, uc_query, uc_reg_read, uc_reg_write,
+};
+use crate::MAP_SIZE;
+
+const PAGE: u32 = 0x1000;
+const SCS: u32 = 0xE000_E000;
+
+#[derive(Clone, Debug)]
+pub struct BootReport {
+    pub checkpoint_pc: u32,
+    pub boot_instructions: u64,
+    pub boot_fallbacks: Vec<u32>,
+    pub boot_slow: u64,
+    pub boot_ms: f64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SeedReport {
+    pub status: String,
+    pub detail: String,
+    pub instructions: u64,
+    pub edges: usize,
+    pub wall_ms: f64,
+    pub fallbacks: u64,
+    pub slow: u64,
+    pub pc: u32,
+    pub tx: Vec<u8>,
+}
+
+struct Host {
+    eng: *mut Engine,
+    fallbacks: Vec<u32>,
+    slow: u64,
+    read_default: u32,
+    action_log: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DevKind {
+    Usart,
+    Cells,
+    SysTick,
+    Dwt,
+    Adc,
+    Tim,
+}
+
+enum DevSnap {
+    Usart {
+        state: JigUsartState,
+        ctrl: Vec<JigCell>,
+        tx: Vec<u8>,
+        rx: Vec<u8>,
+    },
+    Cells(Vec<JigCell>),
+    Tick(JigSystickState),
+    Dwt(JigDwtState),
+    Adc {
+        state: JigAdcState,
+        seq: Vec<u32>,
+        cells: Vec<JigCell>,
+    },
+    Tim {
+        acc: u64,
+        cells: Vec<JigCell>,
+    },
+}
+
+struct GuestSnap {
+    regs: Vec<(u32, u64)>,
+    nvic: JigNvic,
+    it_end: u32,
+    devices: Vec<DevSnap>,
+}
+
+pub struct Campaign {
+    uc: *mut c_void,
+    eng: Box<Engine>,
+    #[allow(dead_code)]
+    gate: StepGate,
+    host: Box<Host>,
+    edges: Box<[u8; MAP_SIZE]>,
+    baseline: Vec<u8>,
+    sram_base: u32,
+    snap: GuestSnap,
+    kinds: Vec<DevKind>,
+    uart: Option<u32>,
+    uart_max: usize,
+    exec_max: u64,
+    exec_timeout_ms: u64,
+    exec_idle: Option<u64>,
+    rejoin: u32,
+    cpi: u32,
+    cpu_hz: u32,
+    denom: u32,
+    virtual_us: u32,
+    hold: u32,
+    poll_enabled: u32,
+    poll_threshold: u32,
+    hang_on_limit: bool,
+    crash_pcs: Vec<u32>,
+    pub boot: BootReport,
+}
+
+impl Campaign {
+    pub fn boot(config: &MachineConfig, firmware: &[u8]) -> Result<Self, String> {
+        if config.arch != "cortex-m" {
+            return Err(format!(
+                "standalone runner supports cortex-m, not {}",
+                config.arch
+            ));
+        }
+        if config.run.execution != "block" {
+            return Err("standalone runner needs run.execution block".to_string());
+        }
+        if !matches!(
+            config.chip.as_deref(),
+            Some("stm32f103" | "stm32f103c8" | "gd32f103")
+        ) {
+            return Err(
+                "standalone runner needs chip stm32f103, stm32f103c8, or gd32f103".to_string(),
+            );
+        }
+        let started = Instant::now();
+        let mut uc = std::ptr::null_mut();
+        let mode = unicorn_ffi::UC_MODE_THUMB
+            | unicorn_ffi::UC_MODE_MCLASS
+            | unicorn_ffi::UC_MODE_LITTLE_ENDIAN;
+        check(
+            unsafe { uc_open(unicorn_ffi::UC_ARCH_ARM, mode, &mut uc) },
+            "uc_open",
+        )?;
+        let model = unicorn_ffi::UC_CPU_ARM_CORTEX_M3;
+        check(
+            unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_set_cpu_model(), model) },
+            "uc_ctl_set_cpu_model",
+        )?;
+        if let Err(err) = map_machine(uc, config) {
+            unsafe { uc_close(uc) };
+            return Err(err);
+        }
+        let flash = config
+            .memory
+            .iter()
+            .find(|r| r.name == "flash")
+            .ok_or("chip map has no flash")?;
+        if firmware.len() as u64 > flash.size as u64 {
+            unsafe { uc_close(uc) };
+            return Err(format!(
+                "firmware is {} bytes and flash is {} bytes",
+                firmware.len(),
+                flash.size
+            ));
+        }
+        write_mem(uc, config.load_base, firmware)?;
+        for (addr, blob) in &config.seeds {
+            write_mem(uc, *addr, blob)?;
+        }
+        seed_unclaimed(uc, config)?;
+        protect(uc, config)?;
+
+        let mut eng = Box::new(Engine::new());
+        let gate = StepGate::reserve()?;
+        let mut host = Box::new(Host {
+            eng: std::ptr::null_mut(),
+            fallbacks: Vec::new(),
+            slow: 0,
+            read_default: config.unmapped.read_default,
+            action_log: config.unmapped.action == "log",
+        });
+        host.eng = eng.as_mut() as *mut Engine;
+        let host_ptr = host.as_mut() as *mut Host;
+        eng.cbs.slow = fn_addr(on_slow as *const ());
+        eng.cbs.mmio = fn_addr(on_mmio as *const ());
+        eng.cbs.user = host_ptr as *mut c_void;
+        eng.hostless = true;
+        eng.halt_bkpt = config.run.halt_on_bkpt;
+        eng.bind(&JigBind {
+            uc: uc as u64,
+            mem_read: fn_addr(unicorn_ffi::uc_mem_read as *const ()),
+            mem_write: fn_addr(unicorn_ffi::uc_mem_write as *const ()),
+            reg_read: fn_addr(unicorn_ffi::uc_reg_read as *const ()),
+            reg_write: fn_addr(unicorn_ffi::uc_reg_write as *const ()),
+            hook_add: fn_addr(unicorn_ffi::uc_hook_add as *const ()),
+            emu_stop: fn_addr(unicorn_ffi::uc_emu_stop as *const ()),
+            reg_sp: unicorn_ffi::UC_ARM_REG_SP,
+            reg_msp: unicorn_ffi::UC_ARM_REG_MSP,
+            reg_psp: unicorn_ffi::UC_ARM_REG_PSP,
+            reg_xpsr: unicorn_ffi::UC_ARM_REG_XPSR,
+            reg_primask: unicorn_ffi::UC_ARM_REG_PRIMASK,
+            reg_basepri: unicorn_ffi::UC_ARM_REG_BASEPRI,
+            reg_faultmask: unicorn_ffi::UC_ARM_REG_FAULTMASK,
+            reg_pc: unicorn_ffi::UC_ARM_REG_PC,
+            gate: gate.py_flag_addr(),
+            step_gate: gate.step_flag_addr(),
+            reg_lr: unicorn_ffi::UC_ARM_REG_LR,
+            reg_control: unicorn_ffi::UC_ARM_REG_CONTROL,
+            reg_r0: unicorn_ffi::UC_ARM_REG_R0,
+        });
+        gate.arm(&eng)?;
+        let sram = config
+            .memory
+            .iter()
+            .find(|r| r.name == "sram")
+            .ok_or("chip map has no sram")?;
+        let mut baseline = vec![0u8; sram.size as usize];
+        let (uart, kinds) = claim(&mut eng, config, &mut baseline)?;
+        if !eng.install_block(unicorn_ffi::UC_HOOK_BLOCK) {
+            unsafe { uc_close(uc) };
+            return Err("uc_hook_add rejected the block hook".to_string());
+        }
+        hook_devices(&mut eng, config)?;
+        let eng_ptr = eng.as_mut() as *mut Engine as *mut c_void;
+        if !eng.install_hook_user(
+            unicorn_ffi::UC_HOOK_INTR,
+            on_intr as *mut c_void,
+            eng_ptr,
+            1,
+            0,
+        ) {
+            unsafe { uc_close(uc) };
+            return Err("uc_hook_add rejected the interrupt hook".to_string());
+        }
+        if !eng.install_hook_user(
+            unicorn_ffi::UC_HOOK_MEM_UNMAPPED,
+            on_unmapped as *mut c_void,
+            host_ptr as *mut c_void,
+            1,
+            0,
+        ) {
+            unsafe { uc_close(uc) };
+            return Err("uc_hook_add rejected the unmapped hook".to_string());
+        }
+        let fuzz = config.fuzz.as_ref();
+        let (exec_max, exec_timeout_ms, exec_idle, hang_on_limit, uart_max, crash_pcs) = match fuzz
+        {
+            Some(fuzz) => (
+                fuzz.exec_max_instructions
+                    .unwrap_or(config.run.max_instructions)
+                    .max(0) as u64,
+                fuzz.exec_timeout_ms.unwrap_or(config.run.timeout_ms).max(0) as u64,
+                fuzz.exec_idle,
+                fuzz.hang_on_limit,
+                fuzz.uart_max.unwrap_or(0),
+                fuzz.crash_addresses.clone(),
+            ),
+            None => (
+                config.run.max_instructions.max(0) as u64,
+                config.run.timeout_ms.max(0) as u64,
+                None,
+                true,
+                0,
+                Vec::new(),
+            ),
+        };
+        let uart_index = match (fuzz.map(|f| f.mode.as_str()), uart) {
+            (Some("uart"), Some(index)) => Some(index),
+            (Some("uart"), None) => {
+                unsafe { uc_close(uc) };
+                return Err("fuzz.uart does not name a USART on this chip".to_string());
+            }
+            _ => uart,
+        };
+        boot_cpu(uc, config)?;
+        let vtor = config.boot.vector_base & 0xFFFF_FF80;
+        eng.load_nvic(&clean_nvic(vtor));
+        let enabled = u32::from(config.run.irq_policy);
+        eng.irq_load(&[], &[], &[], enabled, 8, 32);
+        eng.set_halts(&config.run.halt_addresses, false);
+
+        let mut campaign = Campaign {
+            uc,
+            eng,
+            gate,
+            host,
+            edges: Box::new([0; MAP_SIZE]),
+            baseline,
+            sram_base: sram.base,
+            snap: GuestSnap {
+                regs: Vec::new(),
+                nvic: clean_nvic(vtor),
+                it_end: 0,
+                devices: Vec::new(),
+            },
+            kinds,
+            uart: uart_index,
+            uart_max,
+            exec_max,
+            exec_timeout_ms,
+            exec_idle,
+            rejoin: u32::from(config.run.block_rejoin),
+            cpi: config.clock.cycles_per_instruction.max(1),
+            cpu_hz: config
+                .memory
+                .iter()
+                .find(|region| region.name == "rcc")
+                .and_then(|region| num(&region.config, "hsi_hz"))
+                .unwrap_or(config.clock.cpu_hz)
+                .max(1),
+            denom: 1_000_000u32.saturating_mul(config.clock.instructions_per_us.max(1)),
+            virtual_us: u32::from(config.clock.virtual_us),
+            hold: u32::from(
+                config
+                    .clock
+                    .hold_in_handler
+                    .unwrap_or(config.clock.virtual_us),
+            ),
+            poll_enabled: u32::from(config.poll.enabled),
+            poll_threshold: config.poll.threshold.max(2),
+            hang_on_limit,
+            crash_pcs,
+            boot: BootReport {
+                checkpoint_pc: 0,
+                boot_instructions: 0,
+                boot_fallbacks: Vec::new(),
+                boot_slow: 0,
+                boot_ms: 0.0,
+                status: "boot".into(),
+            },
+        };
+        let mode = fuzz.map(|f| f.checkpoint_mode.as_str()).unwrap_or("boot");
+        let stop = match mode {
+            "instructions" => {
+                let count = fuzz
+                    .and_then(|f| f.checkpoint_instructions)
+                    .ok_or("checkpoint instructions missing")?;
+                campaign.execute(count, config.run.timeout_ms.max(0) as u64, None)?
+            }
+            "banner" => {
+                let idle = fuzz
+                    .and_then(|f| f.checkpoint_idle)
+                    .ok_or("banner checkpoint needs idle_instructions")?;
+                let cap = fuzz
+                    .and_then(|f| f.checkpoint_max)
+                    .unwrap_or(config.run.max_instructions.max(0) as u64);
+                let stop =
+                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle))?;
+                if stop.status != "halted" {
+                    return Err(format!(
+                        "banner checkpoint did not go quiet ({status}: {detail})",
+                        status = stop.status,
+                        detail = stop.detail
+                    ));
+                }
+                stop
+            }
+            _ => RunStop {
+                status: "boot".into(),
+                detail: String::new(),
+                instructions: 0,
+                pc: read_reg(uc, unicorn_ffi::UC_ARM_REG_PC)? as u32,
+            },
+        };
+        if mode == "instructions"
+            && (stop.status != "instruction_limit"
+                || stop.instructions != fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0))
+        {
+            return Err(format!(
+                "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
+                stop.instructions,
+                stop.status,
+                stop.detail,
+                fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
+            ));
+        }
+        campaign.capture()?;
+        campaign.eng.irq_finish(stop.status == "fault");
+        campaign.boot = BootReport {
+            checkpoint_pc: stop.pc,
+            boot_instructions: stop.instructions,
+            boot_fallbacks: campaign.host.fallbacks.clone(),
+            boot_slow: campaign.host.slow,
+            boot_ms: started.elapsed().as_secs_f64() * 1000.0,
+            status: stop.status,
+        };
+        Ok(campaign)
+    }
+
+    pub fn exec_one(&mut self, input: &[u8]) -> Result<SeedReport, String> {
+        let started = Instant::now();
+        self.restore()?;
+        if let Some(index) = self.uart {
+            let input = if self.uart_max > 0 && input.len() > self.uart_max {
+                &input[..self.uart_max]
+            } else {
+                input
+            };
+            let DevSnap::Usart {
+                state, ctrl, tx, ..
+            } = &self.snap.devices[index as usize]
+            else {
+                return Err("fuzz uart snapshot is not a USART".to_string());
+            };
+            let mut state = JigUsartState {
+                tx_dropped: state.tx_dropped,
+                armed: state.armed,
+                phase: state.phase,
+                txe: state.txe,
+                tc: state.tc,
+                txe_line: state.txe_line,
+                tc_line: state.tc_line,
+                quiet: state.quiet,
+                nctrl: state.nctrl,
+            };
+            state.armed = 0;
+            if !self.eng.load_usart(index, &state, ctrl, tx, input) {
+                return Err("load_usart rejected the seed".to_string());
+            }
+        }
+        let idle = self.exec_idle;
+        let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle)?;
+        self.eng.irq_finish(stop.status == "fault");
+        let tx = self
+            .uart
+            .map(|index| copy_queue(&self.eng, index, true))
+            .unwrap_or_default();
+        let status =
+            if stop.status == "fault" || self.crash_pcs.iter().any(|pc| pc & !1 == stop.pc & !1) {
+                "fault".to_string()
+            } else if stop.status == "timeout"
+                || (stop.status == "instruction_limit" && self.hang_on_limit)
+            {
+                "timeout".to_string()
+            } else {
+                stop.status.clone()
+            };
+        Ok(SeedReport {
+            status,
+            detail: stop.detail,
+            instructions: stop.instructions,
+            edges: edge_count(&self.edges[..]),
+            wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fallbacks: self.host.fallbacks.len() as u64,
+            slow: self.host.slow,
+            pc: stop.pc,
+            tx,
+        })
+    }
+
+    pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
+        let mut buf = [0u8; 4];
+        read_mem(self.uc, self.sram_base + offset, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    pub fn edge_ptr(&mut self) -> *mut u8 {
+        self.edges.as_mut_ptr()
+    }
+
+    fn execute(
+        &mut self,
+        max_instructions: u64,
+        timeout_ms: u64,
+        idle: Option<u64>,
+    ) -> Result<RunStop, String> {
+        self.eng.configure(&JigConfig {
+            block_rejoin: self.rejoin,
+            virtual_us: self.virtual_us,
+            hold: self.hold,
+            fpu: 0,
+            cpi: self.cpi,
+            cpu_hz: self.cpu_hz,
+            denom: self.denom,
+            max_instructions,
+            trace_limit: 0,
+            poll_enabled: self.poll_enabled,
+            poll_threshold: self.poll_threshold,
+        });
+        self.eng.arm_run();
+        self.eng.hostless = true;
+        self.eng.irq_begin();
+        self.host.fallbacks.clear();
+        self.host.slow = 0;
+        self.edges.fill(0);
+        self.edges[0] = 1;
+        self.eng
+            .set_coverage(self.edges.as_mut_ptr() as u64, (MAP_SIZE - 1) as u32, 0);
+        self.eng.load_cpu(&JigCpu {
+            instructions: 0,
+            cycle_acc: 0,
+            edge_prev: 0,
+            cov_prev: 0,
+            use_insn: 0,
+            recent_len: 0,
+            recent_pc: [0; 8],
+            recent_edge: [0; 8],
+            retire_budget: u64::MAX,
+            defer: 0,
+            clock_hot: 0,
+            uart_hot: 0,
+            in_handler: 0,
+            reset_request: 0,
+            fault: 0,
+            it_end: self.snap.it_end,
+            retire_consumed: 0,
+            fast_blocks: 0,
+            shadow_live: 1,
+        });
+        if let Some(limit) = idle {
+            let index = self.uart.ok_or("idle halt needs a fuzz USART")?;
+            let tx_len = copy_queue(&self.eng, index, true).len() as u32;
+            self.eng.set_idle(index as i32, limit, tx_len, 0);
+        } else {
+            self.eng.set_idle(-1, 0, 0, 0);
+        }
+        let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? | 1;
+        let status = unsafe { uc_emu_start(self.uc, pc, 0, timeout_ms.saturating_mul(1000), 0) };
+        let mut timed_out = 0usize;
+        unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
+        let pc_now = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+        let instructions = self.eng.instructions;
+        let detail = if !self.eng.stop_detail.is_empty() {
+            self.eng.stop_detail.clone()
+        } else {
+            self.eng.fault_text.clone()
+        };
+        let run_status =
+            if detail == "bkpt" || detail.starts_with("halt address") || self.eng.idle_halted {
+                "halted"
+            } else if self.eng.faulted() || !detail.is_empty() || status != unicorn_ffi::UC_ERR_OK {
+                "fault"
+            } else if timed_out != 0 {
+                "timeout"
+            } else if max_instructions != 0 && instructions >= max_instructions {
+                "instruction_limit"
+            } else {
+                "halted"
+            };
+        Ok(RunStop {
+            status: run_status.into(),
+            detail,
+            instructions,
+            pc: pc_now,
+        })
+    }
+
+    fn capture(&mut self) -> Result<(), String> {
+        read_mem(self.uc, self.sram_base, &mut self.baseline)?;
+        let baseline = self.baseline.as_ptr() as u64;
+        self.eng.set_baseline(self.sram_base, baseline);
+        self.snap.regs = read_regs(self.uc)?;
+        self.eng.store_nvic(&mut self.snap.nvic);
+        let mut cpu = zero_cpu();
+        self.eng.store_cpu(&mut cpu);
+        self.snap.it_end = cpu.it_end;
+        self.snap.devices = snap_devices(&self.eng, &self.kinds);
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        for &(reg, value) in &self.snap.regs {
+            write_reg(self.uc, reg, value)?;
+        }
+        if !self.eng.restore_dirty(self.sram_base) {
+            write_mem(self.uc, self.sram_base, &self.baseline)?;
+            self.eng
+                .mark_dirty(self.sram_base, self.baseline.len() as u32);
+            self.eng.restore_dirty(self.sram_base);
+        }
+        self.eng.load_nvic(&self.snap.nvic);
+        restore_devices(&mut self.eng, &self.snap.devices);
+        Ok(())
+    }
+}
+
+impl Drop for Campaign {
+    fn drop(&mut self) {
+        if !self.uc.is_null() {
+            unsafe { uc_close(self.uc) };
+            self.uc = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RunStop {
+    status: String,
+    detail: String,
+    instructions: u64,
+    pc: u32,
+}
+
+fn claim(
+    eng: &mut Engine,
+    config: &MachineConfig,
+    baseline: &mut [u8],
+) -> Result<(Option<u32>, Vec<DevKind>), String> {
+    let mut uart_index = None;
+    let want = config.fuzz.as_ref().and_then(|f| f.uart_name.clone());
+    let mut uarts = Vec::new();
+    let mut kinds = Vec::new();
+    let mut note = |index: usize, kind: DevKind| {
+        assert_eq!(index, kinds.len(), "device index drifted");
+        kinds.push(kind);
+    };
+    for region in &config.memory {
+        match region.peripheral.as_deref() {
+            Some("bitband") => {
+                let target = num(&region.config, "target").unwrap_or(0);
+                if !eng.add_bitband(region.base, region.size, target) {
+                    return Err(format!("add_bitband rejected {}", region.name));
+                }
+            }
+            Some("uart") => {
+                let index = eng.add_usart(&usart_info(region));
+                note(index, DevKind::Usart);
+                let index = index as u32;
+                uarts.push((region.name.clone(), index));
+                if want.as_deref() == Some(region.name.as_str()) {
+                    uart_index = Some(index);
+                }
+            }
+            Some("stm32f1_gpio") if !config.watched_gpio.contains(&region.name) => {
+                let index = eng.add_gpio(&JigGpioInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 0,
+                    level_set: 0,
+                    level_bits: 0,
+                });
+                note(index, DevKind::Cells);
+                let cells = [
+                    JigCell {
+                        off: 0,
+                        val: 0x4444_4444,
+                    },
+                    JigCell {
+                        off: 4,
+                        val: 0x4444_4444,
+                    },
+                ];
+                eng.set_cells(index as u32, &cells);
+            }
+            Some("stm32f1_rcc") => {
+                let index = eng.add_rcc(&JigRccInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 0,
+                    hse: num(&region.config, "hse_hz").unwrap_or(8_000_000),
+                    hsi: num(&region.config, "hsi_hz").unwrap_or(8_000_000),
+                });
+                note(index, DevKind::Cells);
+                let cells = [JigCell { off: 0, val: 0x83 }, JigCell { off: 4, val: 0 }];
+                eng.set_cells(index as u32, &cells);
+            }
+            Some("stm32f1_adc") => {
+                let index = eng.add_adc(
+                    &JigAdcInfo {
+                        base: region.base,
+                        size: region.size,
+                        irq: num(&region.config, "irq").unwrap_or(0) as i32,
+                        default_sample: 0,
+                        nchan: 0,
+                    },
+                    &[],
+                );
+                note(index, DevKind::Adc);
+                eng.set_cells(
+                    index as u32,
+                    &[JigCell {
+                        off: 0x24,
+                        val: 0xFFF,
+                    }],
+                );
+            }
+            Some("stm32f1_dma") => {
+                let index = eng.add_dma(&JigDmaInfo {
+                    base: region.base,
+                    size: region.size,
+                    channels: num(&region.config, "channels").unwrap_or(7),
+                    irq_base: num(&region.config, "irq_base").unwrap_or(0),
+                });
+                note(index, DevKind::Cells);
+            }
+            Some("stm32_tim") => {
+                let index = eng.add_tim(&JigTimInfo {
+                    base: region.base,
+                    size: region.size,
+                    irq: num(&region.config, "irq").map(|n| n as i32).unwrap_or(-1),
+                    bits32: u32::from(num(&region.config, "bits").unwrap_or(16) == 32),
+                    apb2: u32::from(flag(&region.config, "apb2")),
+                    rcc_index: -1,
+                });
+                note(index, DevKind::Tim);
+            }
+            Some("systick") => {
+                let index = eng.add_systick(&JigTickInfo {
+                    base: region.base,
+                    size: region.size,
+                    calib: 0x00FF_FFFF,
+                });
+                note(index, DevKind::SysTick);
+            }
+            Some("dwt") => {
+                let index = eng.add_dwt(&JigTickInfo {
+                    base: region.base,
+                    size: region.size,
+                    calib: 0,
+                });
+                note(index, DevKind::Dwt);
+            }
+            Some("stm32_exti") => {
+                if let Some(index) = eng.add_exti(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
+            Some("stm32_mmio") if matches!(region.name.as_str(), "dac" | "flash_if" | "afio") => {
+                if let Some(index) = eng.add_sticky(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
+            _ => {}
+        }
+        if region.save {
+            if eng.add_ram(region.base, region.size).is_none() {
+                return Err(format!("add_ram rejected {}", region.name));
+            }
+            if !eng.install_dirty(region.base, region.size, unicorn_ffi::UC_HOOK_MEM_WRITE) {
+                return Err(format!("dirty hook rejected {}", region.name));
+            }
+            if region.name == "sram" && baseline.len() == region.size as usize {
+                let ptr = baseline.as_ptr() as u64;
+                eng.set_baseline(region.base, ptr);
+            }
+        }
+        if region.peripheral.is_none() && region.perms.contains('x') && !region.perms.contains('w')
+        {
+            eng.add_rx_range(region.base, region.base.wrapping_add(region.size));
+        }
+    }
+    if uart_index.is_none() && uarts.len() == 1 {
+        uart_index = Some(uarts[0].1);
+    }
+    if uart_index.is_none() {
+        if let Some(name) = want {
+            uart_index = uarts.iter().find(|(n, _)| n == &name).map(|(_, i)| *i);
+        }
+    }
+    Ok((uart_index, kinds))
+}
+
+fn usart_info(region: &Region) -> JigUsartInfo {
+    let rx_irq = num(&region.config, "rx_irq")
+        .map(|n| n as i32)
+        .unwrap_or(37);
+    JigUsartInfo {
+        base: region.base,
+        size: region.size,
+        data_off: num(&region.config, "data_offset").unwrap_or(4),
+        status_off: num(&region.config, "status_offset").unwrap_or(0),
+        tx_empty: num(&region.config, "tx_empty_mask").unwrap_or(0x80),
+        tx_complete: num(&region.config, "tx_complete_mask").unwrap_or(0x40),
+        rx_ready: num(&region.config, "rx_ready_mask").unwrap_or(0x20),
+        rx_irq,
+        rx_level: 1,
+        cr1_off: num(&region.config, "cr1_offset")
+            .map(|n| n as i32)
+            .unwrap_or(0x0C),
+        txeie: num(&region.config, "txeie_mask").unwrap_or(0x80),
+        tcie: num(&region.config, "tcie_mask").unwrap_or(0x40),
+        tx_irq: rx_irq,
+        tx_model: 1,
+        paced: 0,
+        linked: 0,
+    }
+}
+
+fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> {
+    let mut pages = BTreeMap::<u32, ()>::new();
+    pages.insert(SCS, ());
+    for region in &config.memory {
+        let claimed = matches!(
+            region.peripheral.as_deref(),
+            Some(
+                "uart"
+                    | "stm32f1_rcc"
+                    | "stm32f1_adc"
+                    | "stm32f1_dma"
+                    | "stm32_tim"
+                    | "systick"
+                    | "dwt"
+                    | "stm32_exti"
+                    | "bitband"
+            )
+        ) || (region.peripheral.as_deref() == Some("stm32f1_gpio")
+            && !config.watched_gpio.contains(&region.name))
+            || (region.peripheral.as_deref() == Some("stm32_mmio")
+                && matches!(region.name.as_str(), "dac" | "flash_if" | "afio"));
+        if !claimed {
+            continue;
+        }
+        let start = region.base & !0xFFF;
+        let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
+        let mut page = start;
+        loop {
+            pages.insert(page, ());
+            if page == last {
+                break;
+            }
+            page += PAGE;
+        }
+    }
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for page in pages.keys().copied() {
+        if let Some(last) = spans.last_mut() {
+            if last.0 + last.1 == page {
+                last.1 += PAGE;
+                continue;
+            }
+        }
+        spans.push((page, PAGE));
+    }
+    for (base, size) in spans {
+        let end = base as u64 + size as u64 - 1;
+        if !eng.install_span(
+            base as u64,
+            end,
+            unicorn_ffi::UC_HOOK_MEM_READ,
+            unicorn_ffi::UC_HOOK_MEM_WRITE,
+        ) {
+            return Err(format!("uc_hook_add rejected MMIO span {base:#x}"));
+        }
+    }
+    Ok(())
+}
+
+fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+    for region in &config.memory {
+        match region.peripheral.as_deref() {
+            Some("stm32_spi") => write_mem(uc, region.base + 8, &2u32.to_le_bytes())?,
+            Some("stm32_crc") => write_mem(uc, region.base, &0xFFFF_FFFFu32.to_le_bytes())?,
+            Some("stm32_dbgmcu") => {
+                let id = num(&region.config, "idcode").unwrap_or(0);
+                write_mem(uc, region.base, &id.to_le_bytes())?;
+            }
+            Some("stm32f1_gpio") if config.watched_gpio.contains(&region.name) => {
+                write_mem(uc, region.base, &0x4444_4444u32.to_le_bytes())?;
+                write_mem(uc, region.base + 4, &0x4444_4444u32.to_le_bytes())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn map_machine(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+    let mut pages: BTreeMap<u32, u32> = BTreeMap::new();
+    for region in &config.memory {
+        let perms = perm_uc(&region.perms)?;
+        let start = region.base & !0xFFF;
+        let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
+        let mut page = start;
+        loop {
+            pages
+                .entry(page)
+                .and_modify(|old| *old |= perms)
+                .or_insert(perms);
+            if page == last {
+                break;
+            }
+            page += PAGE;
+        }
+    }
+    let mut spans: Vec<(u32, u32, u32)> = Vec::new();
+    for (page, perms) in pages {
+        if let Some(last) = spans.last_mut() {
+            if last.0 + last.1 == page && last.2 == perms {
+                last.1 += PAGE;
+                continue;
+            }
+        }
+        spans.push((page, PAGE, perms));
+    }
+    for (base, size, perms) in spans {
+        let mapped = if perms & unicorn_ffi::UC_PROT_WRITE == 0 {
+            perms | unicorn_ffi::UC_PROT_WRITE
+        } else {
+            perms
+        };
+        check(
+            unsafe { uc_mem_map(uc, base as u64, size as usize, mapped) },
+            &format!("uc_mem_map {base:#x}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn protect(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+    // Recompute spans the same way, then drop the temporary write bit.
+    let mut pages: BTreeMap<u32, u32> = BTreeMap::new();
+    for region in &config.memory {
+        let perms = perm_uc(&region.perms)?;
+        let start = region.base & !0xFFF;
+        let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
+        let mut page = start;
+        loop {
+            pages
+                .entry(page)
+                .and_modify(|old| *old |= perms)
+                .or_insert(perms);
+            if page == last {
+                break;
+            }
+            page += PAGE;
+        }
+    }
+    let mut spans: Vec<(u32, u32, u32)> = Vec::new();
+    for (page, perms) in pages {
+        if let Some(last) = spans.last_mut() {
+            if last.0 + last.1 == page && last.2 == perms {
+                last.1 += PAGE;
+                continue;
+            }
+        }
+        spans.push((page, PAGE, perms));
+    }
+    for (base, size, perms) in spans {
+        if perms & unicorn_ffi::UC_PROT_WRITE == 0 {
+            check(
+                unsafe { uc_mem_protect(uc, base as u64, size as usize, perms) },
+                &format!("uc_mem_protect {base:#x}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn boot_cpu(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+    let (sp, entry) = if config.boot.mode == "vector" {
+        let mut buf = [0u8; 8];
+        read_mem(uc, config.boot.vector_base, &mut buf)?;
+        let sp = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let entry = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        (sp, entry)
+    } else {
+        (
+            config.boot.sp.ok_or("boot.sp missing")?,
+            config.boot.entry.ok_or("boot.entry missing")?,
+        )
+    };
+    for reg in 0..13 {
+        write_reg(uc, unicorn_ffi::UC_ARM_REG_R0 + reg, 0)?;
+    }
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_CONTROL, 0)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_PRIMASK, 0)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_BASEPRI, 0)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_FAULTMASK, 0)?;
+    let sp = (sp & !3) as u64;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_MSP, sp)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_SP, sp)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_PSP, 0)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_LR, 0xFFFF_FFFF)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_XPSR, 1 << 24)?;
+    write_reg(uc, unicorn_ffi::UC_ARM_REG_PC, (entry & !1) as u64)?;
+    Ok(())
+}
+
+fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let index = index as u32;
+            match kind {
+                DevKind::Usart => {
+                    let mut state = usart_zero();
+                    eng.store_usart(index, &mut state);
+                    let nctrl = eng.usart_ctrls(index, std::ptr::null_mut(), 0).max(0) as usize;
+                    let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+                    if nctrl > 0 {
+                        eng.usart_ctrls(index, ctrl.as_mut_ptr(), nctrl as u32);
+                    }
+                    DevSnap::Usart {
+                        state,
+                        ctrl,
+                        tx: copy_queue(eng, index, true),
+                        rx: copy_queue(eng, index, false),
+                    }
+                }
+                DevKind::Cells => DevSnap::Cells(read_cells(eng, index)),
+                DevKind::SysTick => {
+                    let mut state = JigSystickState {
+                        ctrl: 0,
+                        load: 0,
+                        val: 0,
+                        countflag: 0,
+                        irq_pending: 0,
+                    };
+                    eng.store_systick(index, &mut state);
+                    DevSnap::Tick(state)
+                }
+                DevKind::Dwt => {
+                    let mut state = JigDwtState { ctrl: 0, cyccnt: 0 };
+                    eng.store_dwt(index, &mut state);
+                    DevSnap::Dwt(state)
+                }
+                DevKind::Adc => {
+                    let mut state = zero_adc();
+                    eng.store_adc(index, &mut state, std::ptr::null_mut(), 0);
+                    let mut seq = vec![0u32; state.seq_len as usize];
+                    if !seq.is_empty() {
+                        eng.store_adc(index, &mut state, seq.as_mut_ptr(), seq.len() as u32);
+                    }
+                    DevSnap::Adc {
+                        state,
+                        seq,
+                        cells: read_cells(eng, index),
+                    }
+                }
+                DevKind::Tim => DevSnap::Tim {
+                    acc: eng.store_tim_acc(index).unwrap_or(0),
+                    cells: read_cells(eng, index),
+                },
+            }
+        })
+        .collect()
+}
+
+fn restore_devices(eng: &mut Engine, devices: &[DevSnap]) {
+    for (index, snap) in devices.iter().enumerate() {
+        let index = index as u32;
+        match snap {
+            DevSnap::Usart {
+                state,
+                ctrl,
+                tx,
+                rx,
+            } => {
+                eng.load_usart(index, state, ctrl, tx, rx);
+            }
+            DevSnap::Cells(cells) => {
+                eng.set_cells(index, cells);
+            }
+            DevSnap::Tick(state) => {
+                eng.load_systick(index, state);
+            }
+            DevSnap::Dwt(state) => {
+                eng.load_dwt(index, state);
+            }
+            DevSnap::Adc { state, seq, cells } => {
+                eng.set_cells(index, cells);
+                eng.load_adc(index, state, seq);
+            }
+            DevSnap::Tim { acc, cells } => {
+                eng.set_cells(index, cells);
+                eng.load_tim_acc(index, *acc);
+            }
+        }
+    }
+}
+
+fn read_cells(eng: &Engine, index: u32) -> Vec<JigCell> {
+    let n = eng.get_cells(index, std::ptr::null_mut(), 0);
+    if n <= 0 {
+        return Vec::new();
+    }
+    let mut cells = vec![JigCell { off: 0, val: 0 }; n as usize];
+    eng.get_cells(index, cells.as_mut_ptr(), n as u32);
+    cells
+}
+
+fn copy_queue(eng: &Engine, index: u32, tx: bool) -> Vec<u8> {
+    let n = eng.copy_bytes(index, tx, std::ptr::null_mut(), 0);
+    if n <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; n as usize];
+    let got = eng.copy_bytes(index, tx, buf.as_mut_ptr(), n as u32);
+    buf.truncate(got.max(0) as usize);
+    buf
+}
+
+fn clean_nvic(vtor: u32) -> JigNvic {
+    JigNvic {
+        prigroup: 0,
+        vtor,
+        ccr: 1 << 9,
+        scr: 0,
+        shcsr: 0,
+        cpuid: 0x410F_C231,
+        nmi: 0,
+        pendsv: 0,
+        systick: 0,
+        ext_pending_count: 0,
+        ext_pending: [0; 256],
+        ext_enabled: [0; 256],
+        ext_prio: [0; 256],
+        active: [0; 272],
+        shpr: [0; 16],
+    }
+}
+
+fn zero_cpu() -> JigCpu {
+    JigCpu {
+        instructions: 0,
+        cycle_acc: 0,
+        edge_prev: 0,
+        cov_prev: 0,
+        use_insn: 0,
+        recent_len: 0,
+        recent_pc: [0; 8],
+        recent_edge: [0; 8],
+        retire_budget: u64::MAX,
+        defer: 0,
+        clock_hot: 0,
+        uart_hot: 0,
+        in_handler: 0,
+        reset_request: 0,
+        fault: 0,
+        it_end: 0,
+        retire_consumed: 0,
+        fast_blocks: 0,
+        shadow_live: 0,
+    }
+}
+
+fn usart_zero() -> JigUsartState {
+    JigUsartState {
+        tx_dropped: 0,
+        armed: 0,
+        phase: 0,
+        txe: 1,
+        tc: 1,
+        txe_line: 0,
+        tc_line: 0,
+        quiet: 1,
+        nctrl: 0,
+    }
+}
+
+fn zero_adc() -> JigAdcState {
+    JigAdcState {
+        sr: 0,
+        dr: 0,
+        jdr0: 0,
+        jdr1: 0,
+        jdr2: 0,
+        jdr3: 0,
+        seq_len: 0,
+        seq_index: 0,
+        armed: 0,
+    }
+}
+
+fn num(map: &BTreeMap<String, Value>, key: &str) -> Option<u32> {
+    match map.get(key)? {
+        Value::Number(n) => n
+            .as_u64()
+            .map(|v| v as u32)
+            .or_else(|| n.as_i64().map(|v| v as u32)),
+        Value::Bool(flag) => Some(u32::from(*flag)),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                text.parse().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn flag(map: &BTreeMap<String, Value>, key: &str) -> bool {
+    matches!(map.get(key), Some(Value::Bool(true)))
+}
+
+fn read_regs(uc: *mut c_void) -> Result<Vec<(u32, u64)>, String> {
+    let mut regs = Vec::new();
+    for index in 0..13 {
+        let id = unicorn_ffi::UC_ARM_REG_R0 + index;
+        regs.push((id, read_reg(uc, id)?));
+    }
+    for id in [
+        unicorn_ffi::UC_ARM_REG_SP,
+        unicorn_ffi::UC_ARM_REG_LR,
+        unicorn_ffi::UC_ARM_REG_PC,
+        unicorn_ffi::UC_ARM_REG_XPSR,
+        unicorn_ffi::UC_ARM_REG_MSP,
+        unicorn_ffi::UC_ARM_REG_PSP,
+        unicorn_ffi::UC_ARM_REG_CONTROL,
+        unicorn_ffi::UC_ARM_REG_PRIMASK,
+        unicorn_ffi::UC_ARM_REG_BASEPRI,
+        unicorn_ffi::UC_ARM_REG_FAULTMASK,
+    ] {
+        regs.push((id, read_reg(uc, id)?));
+    }
+    Ok(regs)
+}
+
+fn write_mem(uc: *mut c_void, addr: u32, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    check(
+        unsafe {
+            uc_mem_write(
+                uc,
+                addr as u64,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+            )
+        },
+        &format!("uc_mem_write {addr:#x}"),
+    )
+}
+
+fn read_mem(uc: *mut c_void, addr: u32, bytes: &mut [u8]) -> Result<(), String> {
+    check(
+        unsafe {
+            uc_mem_read(
+                uc,
+                addr as u64,
+                bytes.as_mut_ptr() as *mut c_void,
+                bytes.len(),
+            )
+        },
+        &format!("uc_mem_read {addr:#x}"),
+    )
+}
+
+fn write_reg(uc: *mut c_void, reg: u32, value: u64) -> Result<(), String> {
+    check(
+        unsafe { uc_reg_write(uc, reg as i32, &value) },
+        "uc_reg_write",
+    )
+}
+
+fn read_reg(uc: *mut c_void, reg: u32) -> Result<u64, String> {
+    let mut value = 0u64;
+    check(
+        unsafe { uc_reg_read(uc, reg as i32, &mut value) },
+        "uc_reg_read",
+    )?;
+    Ok(value)
+}
+
+fn fn_addr(func: *const ()) -> u64 {
+    func as usize as u64
+}
+
+fn edge_count(map: &[u8]) -> usize {
+    map.iter()
+        .enumerate()
+        .filter(|(index, slot)| **slot != 0 && !(*index == 0 && **slot == 1))
+        .count()
+}
+
+extern "C" fn on_slow(addr: u64, size: u32, user: *mut c_void) {
+    if user.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    host.slow += 1;
+    if !host.eng.is_null() {
+        unsafe { (*host.eng).finish_yielded_block(addr as u32, size) };
+    }
+}
+
+extern "C" fn on_mmio(addr: u32, _size: u32, _value: u32, _write: u32, user: *mut c_void) {
+    if user.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if host.fallbacks.len() < 64 && !host.fallbacks.contains(&addr) {
+        host.fallbacks.push(addr);
+    }
+}
+
+extern "C" fn on_intr(_uc: *mut c_void, intno: u32, user: *mut c_void) {
+    if user.is_null() {
+        return;
+    }
+    unsafe { (*(user as *mut Engine)).on_unicorn_intr(intno) };
+}
+
+extern "C" fn on_unmapped(
+    uc: *mut c_void,
+    kind: i32,
+    address: u64,
+    _size: i32,
+    _value: i64,
+    user: *mut c_void,
+) -> bool {
+    if user.is_null() {
+        return false;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if kind == unicorn_ffi::UC_MEM_FETCH_UNMAPPED || !host.action_log {
+        if !host.eng.is_null() {
+            unsafe {
+                (*host.eng).stop_detail = format!("unmapped access at {address:#x}");
+                (*host.eng).fault_text = (*host.eng).stop_detail.clone();
+            }
+        }
+        return false;
+    }
+    let page = address & !0xFFF;
+    if unsafe {
+        uc_mem_map(
+            uc,
+            page,
+            PAGE as usize,
+            unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE,
+        )
+    } != 0
+    {
+        return false;
+    }
+    if host.read_default != 0 {
+        let word = host.read_default.to_le_bytes();
+        let mut fill = vec![0u8; PAGE as usize];
+        for chunk in fill.chunks_mut(4) {
+            chunk.copy_from_slice(&word);
+        }
+        unsafe { uc_mem_write(uc, page, fill.as_ptr() as *const c_void, fill.len()) };
+    }
+    true
+}

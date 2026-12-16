@@ -8,6 +8,7 @@ description = "In-process LibAFL spike over jig-core. Does not replace the AFL++
 
 [dependencies]
 jig-core = { path = "../jig-core" }
+serde_yaml = "0.9"
 # Pinned together. libafl_derive floats otherwise, and 0.15.4 is the last
 # 0.15 whose baby-fuzzer executor and StdMapObserver this spike is written against.
 libafl = "=0.15.4"
