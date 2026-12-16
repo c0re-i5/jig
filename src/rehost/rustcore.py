@@ -132,6 +132,8 @@ class _UsartInfo(ctypes.Structure):
         ("tcie", ctypes.c_uint32),
         ("tx_irq", ctypes.c_int32),
         ("tx_model", ctypes.c_uint32),
+        ("paced", ctypes.c_uint32),
+        ("linked", ctypes.c_uint32),
     ]
 
 
@@ -350,6 +352,9 @@ def load_library():
         ("jig_core_set_budget", [void_p, u64, u32], None),
         ("jig_core_arm", [void_p, u32], None),
         ("jig_core_set_uart_notify", [void_p, u32], None),
+        ("jig_core_set_link_cb", [void_p, u64], None),
+        ("jig_core_set_policy_cb", [void_p, u64], None),
+        ("jig_core_pend_irq", [void_p, u32], None),
         ("jig_core_set_redirect_cb", [void_p, u64], None),
         ("jig_core_step_hook", [], u64),
         ("jig_core_set_idle", [void_p, i32, u64, u32, u64], None),
@@ -446,6 +451,8 @@ class RustEngine:
         self._callbacks: list = []
         self._cov_view = None
         self.slow_trips = 0
+        self.link_syncs = 0
+        self._link_tx: dict[int, int] = {}
         self.defer_used = False
         self._buffers: dict[int, bytearray] = {}
         self._buffer_views: dict[int, ctypes.Array] = {}
@@ -534,9 +541,13 @@ class RustEngine:
         mmio = mmio_t(self._on_mmio)
         step = step_t(self._on_step)
         uart = uart_t(self._on_uart)
+        link_t = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+        link = link_t(self._on_link)
+        policy_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
+        policy = policy_t(self._on_policy)
         redirect_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         redirect = redirect_t(self._on_redirect)
-        self._callbacks.extend((slow, mmio, step, uart, redirect))
+        self._callbacks.extend((slow, mmio, step, uart, link, policy, redirect))
         self.lib.jig_core_set_callbacks(
             self.handle,
             ctypes.cast(slow, ctypes.c_void_p).value or 0,
@@ -546,6 +557,8 @@ class RustEngine:
             0,
         )
         self.lib.jig_core_set_redirect_cb(self.handle, ctypes.cast(redirect, ctypes.c_void_p).value or 0)
+        self.lib.jig_core_set_link_cb(self.handle, ctypes.cast(link, ctypes.c_void_p).value or 0)
+        self.lib.jig_core_set_policy_cb(self.handle, ctypes.cast(policy, ctypes.c_void_p).value or 0)
         step_fn = getattr(machine.backend, "_step_fn_addr", 0)
         if step_fn:
             hook = int(self.lib.jig_core_step_hook())
@@ -656,6 +669,8 @@ class RustEngine:
             info.tcie = plugin.tcie_mask
             info.tx_irq = -1 if plugin.tx_irq is None else int(plugin.tx_irq)
             info.tx_model = 1 if plugin._tx_model else 0
+            info.paced = 1 if plugin._paced else 0
+            info.linked = 1 if plugin.serial_devices else 0
             return int(self.lib.jig_core_add_usart(self.handle, ctypes.byref(info)))
         if kind == "gpio":
             info = _GpioInfo()
@@ -723,6 +738,7 @@ class RustEngine:
         self.trace_on = True
         self._fast_cleared = False
         self.slow_trips = 0
+        self.link_syncs = 0
         self.defer_used = False
         self.mmio_fallback = 0
         self.mmio_fallback_addrs.clear()
@@ -736,6 +752,12 @@ class RustEngine:
         self._load_nvic(machine)
         self._load_devices()
         self._arm_idle(machine)
+        self._link_tx = {}
+        for kind, plugin, index in self._devices:
+            if kind == "usart" and plugin.serial_devices:
+                # Bytes already in the queue were handed to the device on the
+                # run that produced them. Do not deliver them again.
+                self._link_tx[index] = len(plugin.tx)
         hot, uart_hot = self._compute_hot(machine)
         cpu = self._pull_cpu()
         cpu.clock_hot = 1 if hot else 0
@@ -1007,6 +1029,79 @@ class RustEngine:
         machine = self._machine()
         if machine is not None:
             self._refresh_retire(machine)
+
+    def _on_policy(self, address, _user) -> None:
+        """Sample ``irq_policy`` on a Thumb-2 PC-pop block.
+
+        Those blocks used to yield into ``Machine._on_code``. ``post_config``
+        pends on that hook, so skipping it moves a boot checkpoint. The NVIC
+        image is published first (enables live in the Rust shadow) and any
+        pend is loaded back before this instruction's exception check.
+        """
+        machine = self._machine()
+        if machine is None or not machine.irq_policy.enabled:
+            return
+        cpu = self._pull_cpu()
+        machine._instructions = int(cpu.instructions)
+        self._flush_nvic(machine)
+        machine.irq_policy.before_service(machine, int(address) & ~1)
+        self._load_nvic(machine)
+
+    def _on_link(self, index, steps, cycles, _user) -> int:
+        """Deliver owed time and new TX bytes to a claimed UART's serial device.
+
+        Returns ``(due_steps << 32) | due_cycles``. ``0xFFFFFFFF`` in a half
+        means that unit has nothing scheduled.
+        """
+        return self._service_link(int(index), int(steps), int(cycles))
+
+    def _service_link(self, index: int, steps: int, cycles: int) -> int:
+        self.link_syncs += 1
+        plugin = self._plugin_at(index)
+        if plugin is None or not getattr(plugin, "serial_devices", None):
+            return _LINK_NEVER
+        for kind, _other, dev_index in self._devices:
+            if kind == "rcc":
+                self._flush_one(dev_index)
+        saved = plugin._inject
+        captured: list[int] = []
+
+        def capture(irq: int, box: list[int] = captured) -> None:
+            irq = int(irq)
+            if irq not in box:
+                box.append(irq)
+
+        plugin._inject = capture
+        try:
+            keep = None
+            if plugin._paced:
+                # Rust does not advance a paced transmitter. Python's TXE/TC
+                # are the ones the transceiver just computed.
+                keep = (plugin._txe, plugin._tc, plugin._phase, plugin._txe_line, plugin._tc_line, plugin._tx_quiet)
+            self._flush_usart(plugin, index)
+            if keep is not None:
+                plugin._txe, plugin._tc, plugin._phase, plugin._txe_line, plugin._tc_line, plugin._tx_quiet = keep
+            if steps or cycles:
+                plugin.tick_serial(steps, cycles)
+            cursor = min(self._link_tx.get(index, 0), len(plugin.tx))
+            fresh = bytes(plugin.tx[cursor:])
+            self._link_tx[index] = len(plugin.tx)
+            for byte in fresh:
+                for link in plugin.serial_devices:
+                    link.on_tx(byte, plugin)
+            self._load_usart(plugin, index)
+        finally:
+            plugin._inject = saved
+        for irq in captured:
+            self.lib.jig_core_pend_irq(self.handle, irq)
+        due_steps, due_cycles = _link_due(plugin)
+        return ((due_steps & _LINK_MASK) << 32) | (due_cycles & _LINK_MASK)
+
+    def _plugin_at(self, index: int):
+        for _kind, plugin, dev_index in self._devices:
+            if dev_index == index:
+                return plugin
+        return None
 
     def _on_mmio(self, address, size, value, is_write, _user) -> None:
         machine = self._machine()
@@ -1531,12 +1626,42 @@ def _owns_idle(machine) -> bool:
     return bool(watch is not None and getattr(watch, "rust_idle", False))
 
 
+_LINK_MASK = 0xFFFFFFFF
+_LINK_NEVER = (_LINK_MASK << 32) | _LINK_MASK
+
+
+def _link_due(plugin) -> tuple[int, int]:
+    """Steps and cycles until a serial device can change TXE, TC, or RX.
+
+    ``0`` means the next retired chunk. ``0xFFFFFFFF`` means nothing is
+    scheduled in that unit, so straight-line blocks do not call back.
+    """
+    due_steps = _LINK_MASK
+    due_cycles = _LINK_MASK
+    for link in plugin.serial_devices:
+        steps = getattr(link, "next_steps", None)
+        cycles = getattr(link, "next_cycles", None)
+        if steps is None and cycles is None:
+            return 0, 0
+        if steps is not None:
+            value = steps()
+            if value is not None:
+                due_steps = min(due_steps, int(value) & _LINK_MASK)
+        if cycles is not None:
+            value = cycles()
+            if value is not None:
+                due_cycles = min(due_cycles, int(value) & _LINK_MASK)
+    return due_steps, due_cycles
+
+
 def _claim_kind(plugin) -> str | None:
     name = type(plugin).__name__
     module = type(plugin).__module__
     if name == "Uart":
-        if plugin.serial_devices or plugin._paced:
-            return None
+        # A serial device used to refuse the claim. The byte queue then
+        # stayed in Python, `_uart_needs_python` set `uart_hot`, and every
+        # block took the slow callback. The queue stays here. TX bytes and
+        # virtual time reach the device through the link callback.
         return "usart"
     if name == "GpioF1":
         if getattr(plugin, "_watch", None):
