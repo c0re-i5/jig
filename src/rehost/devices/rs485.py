@@ -492,6 +492,32 @@ class Rs485Transceiver:
     def on_tick(self, now: int, bus: Rs485Bus) -> None:  # the transceiver is driven by the UART clock
         return
 
+    def next_cycles(self) -> int | None:
+        """Cycles from ``now`` until TXE, TC, RX, or a bus node can change.
+
+        ``0`` means the next retired chunk. ``None`` means nothing is in flight,
+        so the USART block hook does not call back just to ask again.
+        """
+        waits: list[int] = []
+        if self._shift_end > self.now or self._hold is not None:
+            waits.append(max(self._shift_end - self.now, 0))
+        bus = self.bus
+        if bus.pending:
+            waits.append(max(bus.pending[0].end - bus.now, 0))
+        for node in bus.nodes:
+            if node is self:
+                continue
+            ask = getattr(node, "next_cycles", None)
+            if ask is None:
+                # A node we cannot schedule has to be ticked with the chunk.
+                return 0
+            event = ask(bus)
+            if event is not None:
+                waits.append(max(int(event), 0))
+        if not waits:
+            return None
+        return min(waits)
+
     # --- snapshots --------------------------------------------------------------
 
     def snapshot_state(self) -> dict[str, Any]:

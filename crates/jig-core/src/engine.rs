@@ -40,6 +40,7 @@ pub struct Cbs {
     pub step: u64,
     pub uart: u64,
     pub redirect: u64,
+    pub link: u64,
     pub user: *mut c_void,
 }
 
@@ -122,6 +123,15 @@ struct Usart {
     tc_line: bool,
     quiet: bool,
     edge: bool,
+    /// A Python byte device (RS485, TMC2209) must see TX and virtual time.
+    linked: bool,
+    /// The device, not the two-step model, owns TXE and TC.
+    paced: bool,
+    owed_steps: u32,
+    owed_cycles: u32,
+    /// `u32::MAX` means this unit has no deadline. `0` means the next chunk.
+    due_steps: u32,
+    due_cycles: u32,
 }
 
 struct Gpio {
@@ -232,7 +242,7 @@ struct ClockSnap {
     tims: Vec<(u64, u32, u32, u32)>,
     systick: Vec<(u32, u32, bool, bool)>,
     dwt: Vec<u32>,
-    uart: Vec<(u32, bool, bool, bool, bool, bool, bool, bool)>,
+    uart: Vec<(u32, bool, bool, bool, bool, bool, bool, bool, u32, u32)>,
     adc: Vec<(u32, u32, u32, bool, bool, Vec<u8>)>,
     pending: [u8; 256],
     pending_count: u32,
@@ -254,9 +264,11 @@ enum ReturnAction {
 }
 
 struct SoftPop {
-    values: [u32; 8],
+    values: [u32; 15],
     mask: u16,
-    new_sp: u32,
+    /// Register written with `new_base` after the loads. `Some(13)` is a stack pop.
+    writeback: Option<u8>,
+    new_base: u32,
 }
 
 struct ReturnPeek {
@@ -372,7 +384,7 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
-            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, redirect: 0, user: std::ptr::null_mut() },
+            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, redirect: 0, link: 0, user: std::ptr::null_mut() },
             uc: 0,
             mem_read: 0,
             mem_write: 0,
@@ -582,6 +594,12 @@ impl Engine {
             tc_line: false,
             quiet: false,
             edge: false,
+            linked: info.linked != 0,
+            paced: info.paced != 0,
+            owed_steps: 0,
+            owed_cycles: 0,
+            due_steps: 0,
+            due_cycles: 0,
         }));
         self.uart_index.push(index);
         index
@@ -801,6 +819,19 @@ impl Engine {
         self.exc_returns = 0;
         self.fault_text.clear();
         self.disarm_step();
+        self.reset_link_clocks();
+    }
+
+    fn reset_link_clocks(&mut self) {
+        let indexes = self.uart_index.clone();
+        for index in indexes {
+            if let Dev::Usart(uart) = &mut self.devs[index] {
+                uart.owed_steps = 0;
+                uart.owed_cycles = 0;
+                uart.due_steps = 0;
+                uart.due_cycles = 0;
+            }
+        }
     }
 
     pub fn copy_block_pcs(&self, dst: *mut u32, cap: u32) -> i32 {
@@ -1327,6 +1358,7 @@ impl Engine {
             }
             Ok(Some(exc)) => {
                 if self.try_enter(exc, addr) {
+                    self.sync_due_links();
                     return false;
                 }
                 self.restore_clocks(snap);
@@ -1338,6 +1370,7 @@ impl Engine {
             let rest = self.take_cycles(n - 1);
             self.clock_chunk(n - 1, rest);
         }
+        self.sync_due_links();
         let taken = self.idle_take(n);
         if taken > 0 {
             self.retire(taken, &offs);
@@ -1436,7 +1469,7 @@ impl Engine {
             if !sensitive(first, has_second, second) {
                 continue;
             }
-            if is_return_candidate(first) {
+            if is_return_candidate(first, has_second, second) {
                 any = true;
                 continue;
             }
@@ -1478,6 +1511,7 @@ impl Engine {
             }
             Ok(Some(exc)) => {
                 if self.try_enter(exc, addr) {
+                    self.sync_due_links();
                     self.disarm_step();
                     return;
                 }
@@ -1488,6 +1522,7 @@ impl Engine {
             }
             Ok(None) => {}
         }
+        self.sync_due_links();
         match self.consume_return(addr) {
             ReturnAction::Taken => {
                 self.disarm_step();
@@ -1606,10 +1641,25 @@ impl Engine {
 
     fn consume_return(&mut self, addr: u32) -> ReturnAction {
         let Some(first) = self.read_u16(addr) else { return ReturnAction::None };
-        if !is_return_candidate(first) {
+        let wide = first & 0xFFD0 == 0xE890;
+        let second = if wide {
+            match self.read_u16(addr.wrapping_add(2)) {
+                Some(word) => word,
+                None => return ReturnAction::Fallback,
+            }
+        } else {
+            0
+        };
+        if !is_return_candidate(first, wide, second) {
             return ReturnAction::None;
         }
-        let peeked = if first & 0xFE00 == 0xBC00 && first & 0x0100 != 0 {
+        let peeked = if wide {
+            match self.peek_wide(first, second) {
+                Ok(Some(pop)) => Some(pop),
+                Ok(None) => return ReturnAction::Branch,
+                Err(()) => return ReturnAction::Fallback,
+            }
+        } else if first & 0xFE00 == 0xBC00 && first & 0x0100 != 0 {
             match self.peek_pop(first) {
                 Ok(Some(pop)) => Some(pop),
                 Ok(None) => return ReturnAction::Branch,
@@ -1654,17 +1704,66 @@ impl Engine {
         n += 1;
         let Some(sp) = self.r32(self.reg_sp) else { return Err(()) };
         let sp = sp & !3;
-        let mut values = [0u32; 8];
+        let mut values = [0u32; 15];
         let mut mask = 0u16;
         for slot in 0..n {
             let reg = regs[slot];
             let Some(word) = self.read_u32(sp.wrapping_add((slot as u32) * 4)) else { return Err(()) };
             if reg == 15 {
-                let pop = SoftPop { values, mask, new_sp: sp.wrapping_add((n as u32) * 4) };
+                let pop = SoftPop {
+                    values,
+                    mask,
+                    writeback: Some(13),
+                    new_base: sp.wrapping_add((n as u32) * 4),
+                };
                 return Ok(Some(ReturnPeek { value: word, pop: Some(pop) }));
             }
             values[reg as usize] = word;
             mask |= 1 << reg;
+        }
+        Ok(None)
+    }
+
+    /// Thumb-2 `LDMIA` / `POP.W` with PC in the list. Same order as the Python NVIC peek.
+    fn peek_wide(&mut self, first: u16, second: u16) -> Result<Option<ReturnPeek>, ()> {
+        if second & (1 << 15) == 0 {
+            return Ok(None);
+        }
+        let rn = u32::from(first & 0xF);
+        let Some(base) = self.gpr(rn) else { return Err(()) };
+        let mut regs = [0u8; 16];
+        let mut n = 0usize;
+        for i in 0..13 {
+            if second & (1 << i) != 0 {
+                regs[n] = i as u8;
+                n += 1;
+            }
+        }
+        if second & (1 << 14) != 0 {
+            regs[n] = 14;
+            n += 1;
+        }
+        regs[n] = 15;
+        n += 1;
+        let mut values = [0u32; 15];
+        let mut mask = 0u16;
+        for slot in 0..n {
+            let reg = regs[slot];
+            let Some(word) = self.read_u32(base.wrapping_add((slot as u32) * 4)) else { return Err(()) };
+            if reg == 15 {
+                let writeback = if (first >> 5) & 1 != 0 { Some(rn as u8) } else { None };
+                let pop = SoftPop {
+                    values,
+                    mask,
+                    writeback,
+                    new_base: base.wrapping_add((n as u32) * 4),
+                };
+                return Ok(Some(ReturnPeek { value: word, pop: Some(pop) }));
+            }
+            if (reg as usize) < 15 {
+                values[reg as usize] = word;
+                mask |= 1 << reg;
+            }
         }
         Ok(None)
     }
@@ -1692,11 +1791,11 @@ impl Engine {
         let Some(bank_sp) = self.r32(bank) else { return false };
         let mut frame_sp = bank_sp & !3;
         if let Some(pop) = pop {
-            // The software pop runs before the hardware unstack. In handler
-            // mode that writeback lands on MSP, which is the frame bank for
-            // the common EXC_RETURN values.
-            if !to_psp {
-                frame_sp = pop.new_sp & !3;
+            // The software pop runs before the hardware unstack. A stack
+            // writeback (POP / POP.W) moves the frame; an LDMIA from some
+            // other register leaves MSP/PSP where they were.
+            if !to_psp && pop.writeback == Some(13) {
+                frame_sp = pop.new_base & !3;
             }
         }
         let Some(blob) = self.read_bytes(frame_sp, 32) else {
@@ -1713,13 +1812,15 @@ impl Engine {
             return true;
         }
         if let Some(pop) = pop {
-            for reg in 0..8u32 {
+            for reg in 0..15u32 {
                 if pop.mask & (1 << reg) != 0 && !self.w_gpr(reg, pop.values[reg as usize]) {
                     return false;
                 }
             }
-            if !self.write_sp(pop.new_sp) {
-                return false;
+            if let Some(wb) = pop.writeback {
+                if !self.w_gpr(u32::from(wb), pop.new_base) {
+                    return false;
+                }
             }
         }
         let new_sp = frame_sp.wrapping_add(32).wrapping_add(if stacked & (1 << 9) != 0 { 4 } else { 0 });
@@ -2263,7 +2364,7 @@ impl Engine {
         }
         let uarts = self.uart_index.clone();
         for index in uarts {
-            self.uart_chunk(index, steps);
+            self.uart_chunk(index, steps, cycles);
         }
     }
 
@@ -2365,25 +2466,34 @@ impl Engine {
         }
     }
 
-    fn uart_chunk(&mut self, index: usize, steps: u32) {
-        if steps == 0 { return; }
-        let irq = {
-            let Dev::Usart(uart) = &mut self.devs[index] else { return };
-            let rx = uart.take_rx();
-            uart.advance_tx(steps);
-            rx
-        };
-        if let Some(irq) = irq {
-            self.pend_irq(irq as i32);
+    fn uart_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
+        if steps == 0 && cycles == 0 { return; }
+        let paced = matches!(&self.devs.get(index), Some(Dev::Usart(uart)) if uart.paced);
+        let linked = matches!(&self.devs.get(index), Some(Dev::Usart(uart)) if uart.linked);
+        if !paced {
+            let irq = {
+                let Dev::Usart(uart) = &mut self.devs[index] else { return };
+                let rx = uart.take_rx();
+                uart.advance_tx(steps);
+                rx
+            };
+            if let Some(irq) = irq {
+                self.pend_irq(irq as i32);
+            }
+            // TX edges raised inside advance_tx need the engine.
+            let tx_irq = {
+                let Dev::Usart(uart) = &mut self.devs[index] else { return };
+                uart.pending_tx()
+            };
+            if let Some(irq) = tx_irq {
+                self.pend_irq(irq);
+            }
         }
-        // TX edges raised inside advance_tx need the engine. Re-run raise by
-        // reading the lines that advance already updated and pending below.
-        let tx_irq = {
-            let Dev::Usart(uart) = &mut self.devs[index] else { return };
-            uart.pending_tx()
-        };
-        if let Some(irq) = tx_irq {
-            self.pend_irq(irq);
+        if linked {
+            if let Dev::Usart(uart) = &mut self.devs[index] {
+                uart.owed_steps = uart.owed_steps.saturating_add(steps);
+                uart.owed_cycles = uart.owed_cycles.saturating_add(cycles);
+            }
         }
     }
 
@@ -2406,7 +2516,18 @@ impl Engine {
         }
         for index in &self.uart_index {
             if let Dev::Usart(uart) = &self.devs[*index] {
-                snap.uart.push((uart.phase, uart.txe, uart.tc, uart.txe_line, uart.tc_line, uart.quiet, uart.armed, uart.edge));
+                snap.uart.push((
+                    uart.phase,
+                    uart.txe,
+                    uart.tc,
+                    uart.txe_line,
+                    uart.tc_line,
+                    uart.quiet,
+                    uart.armed,
+                    uart.edge,
+                    uart.owed_steps,
+                    uart.owed_cycles,
+                ));
             }
         }
         for index in &self.adc_index {
@@ -2439,7 +2560,9 @@ impl Engine {
                 tim.cells.set(0x10, sr);
             }
         }
-        for (index, (phase, txe, tc, txe_line, tc_line, quiet, armed, edge)) in self.uart_index.iter().copied().zip(snap.uart) {
+        for (index, (phase, txe, tc, txe_line, tc_line, quiet, armed, edge, owed_steps, owed_cycles)) in
+            self.uart_index.iter().copied().zip(snap.uart)
+        {
             if let Dev::Usart(uart) = &mut self.devs[index] {
                 uart.phase = phase;
                 uart.txe = txe;
@@ -2449,6 +2572,8 @@ impl Engine {
                 uart.quiet = quiet;
                 uart.armed = armed;
                 uart.edge = edge;
+                uart.owed_steps = owed_steps;
+                uart.owed_cycles = owed_cycles;
             }
         }
         for (index, (sr, dr, seq_index, armed, irq_line, sequence)) in self.adc_index.iter().copied().zip(snap.adc) {
@@ -2478,7 +2603,80 @@ impl Engine {
         }
     }
 
-    fn pend_irq(&mut self, irq: i32) {
+    fn link_ready(&self, index: usize) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get(index) else { return false };
+        if !uart.linked || self.cbs.link == 0 {
+            return false;
+        }
+        let steps_hit = if uart.due_steps == 0 {
+            uart.owed_steps > 0
+        } else {
+            uart.owed_steps >= uart.due_steps
+        };
+        let cycles_hit = if uart.due_cycles == 0 {
+            uart.owed_cycles > 0
+        } else {
+            uart.owed_cycles >= uart.due_cycles
+        };
+        steps_hit || cycles_hit
+    }
+
+    fn sync_due_links(&mut self) {
+        let indexes = self.uart_index.clone();
+        for index in indexes {
+            if self.link_ready(index) {
+                self.sync_link(index);
+            }
+        }
+    }
+
+    /// Hand owed virtual time to the host device and take back TXE/TC/RX.
+    fn sync_link(&mut self, index: usize) {
+        let (steps, cycles) = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return };
+            if !uart.linked {
+                return;
+            }
+            let steps = uart.owed_steps;
+            let cycles = uart.owed_cycles;
+            uart.owed_steps = 0;
+            uart.owed_cycles = 0;
+            (steps, cycles)
+        };
+        let packed = self.call_link(index as u32, steps, cycles);
+        if let Dev::Usart(uart) = &mut self.devs[index] {
+            uart.due_steps = (packed >> 32) as u32;
+            uart.due_cycles = packed as u32;
+        }
+        self.pump_link_irqs(index);
+    }
+
+    fn pump_link_irqs(&mut self, index: usize) {
+        let rx = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return };
+            uart.take_rx()
+        };
+        let tx = {
+            let Dev::Usart(uart) = &mut self.devs[index] else { return };
+            uart.pending_tx()
+        };
+        if let Some(irq) = rx {
+            self.pend_irq(irq as i32);
+        }
+        if let Some(irq) = tx {
+            self.pend_irq(irq);
+        }
+    }
+
+    fn call_link(&self, index: u32, steps: u32, cycles: u32) -> u64 {
+        if self.cbs.link == 0 {
+            return (u32::MAX as u64) << 32 | u32::MAX as u64;
+        }
+        let link: super::LinkFn = unsafe { std::mem::transmute(self.cbs.link) };
+        unsafe { link(index, steps, cycles, self.cbs.user) }
+    }
+
+    pub fn pend_irq(&mut self, irq: i32) {
         if !(0..256).contains(&irq) { return; }
         self.set_ext_pending(irq as usize, true);
     }
@@ -2503,6 +2701,9 @@ impl Engine {
         }
         if !(1..=4).contains(&size) { return None; }
         if let Some(index) = self.find_dev(addr) {
+            if self.link_ready(index) {
+                self.sync_link(index);
+            }
             let offset = addr - self.devs[index].base_size().0;
             return self.read_index(index, offset, size);
         }
@@ -2726,12 +2927,22 @@ impl Engine {
             UsartWrite::Fallback => Effect::Fallback,
             UsartWrite::Done => Effect::Done,
             UsartWrite::Data => {
+                let linked = matches!(&self.devs.get(index), Some(Dev::Usart(uart)) if uart.linked);
                 let irq = {
                     let Dev::Usart(uart) = &mut self.devs[index] else { return Effect::Done };
                     uart.pending_tx()
                 };
                 if let Some(irq) = irq { self.pend_irq(irq); }
-                if self.uart_notify { Effect::Uart(index as u32) } else { Effect::Done }
+                if linked {
+                    // The byte is already in the Rust queue. The host applies
+                    // owed time, then `on_tx`, then publishes TXE/TC/RX back.
+                    self.sync_link(index);
+                    Effect::Done
+                } else if self.uart_notify {
+                    Effect::Uart(index as u32)
+                } else {
+                    Effect::Done
+                }
             }
             UsartWrite::Control => {
                 let irq = {
@@ -3407,11 +3618,15 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
     true
 }
 
-fn is_return_candidate(first: u16) -> bool {
+fn is_return_candidate(first: u16, has_second: bool, second: u16) -> bool {
     if first & 0xFF87 == 0x4700 || first & 0xFF87 == 0x4780 || first & 0xFF87 == 0x4687 {
         return true;
     }
-    first & 0xFE00 == 0xBC00 && first & 0x0100 != 0
+    if first & 0xFE00 == 0xBC00 && first & 0x0100 != 0 {
+        return true;
+    }
+    // Thumb-2 LDMIA / POP.W with PC. `sensitive` already flags these.
+    has_second && first & 0xFFD0 == 0xE890 && second & (1 << 15) != 0
 }
 
 fn looks_like_exc_return(value: u32) -> bool {
@@ -3510,7 +3725,7 @@ impl Usart {
         if offset == self.data_off {
             let byte = (value & 0xFF) as u8;
             if self.tx.len() < TX_CAP { self.tx.push(byte); } else { self.dropped += 1; }
-            if self.tx_model {
+            if self.tx_model && !self.paced {
                 self.txe = false;
                 self.tc = false;
                 self.phase = PHASE_STAGED;
@@ -3608,7 +3823,7 @@ impl Usart {
     }
 
     fn advance_tx(&mut self, steps: u32) {
-        if !self.tx_model || steps == 0 || self.quiet { return; }
+        if !self.tx_model || self.paced || steps == 0 || self.quiet { return; }
         for _ in 0..steps.min(4) {
             if self.phase == PHASE_IDLE {
                 let _ = self.raise();
@@ -4374,6 +4589,8 @@ mod tests {
             tcie: 0x40,
             tx_irq: 37,
             tx_model: 0,
+            paced: 0,
+            linked: 0,
         };
         let index = eng.add_usart(&info);
         if let Dev::Usart(uart) = &mut eng.devs[index] {
@@ -4411,6 +4628,18 @@ mod tests {
         assert_eq!(eng.idle_tx_len, 2);
         assert_eq!(eng.idle_quiet, 2);
         assert!(!eng.idle_halted);
+    }
+
+    #[test]
+    fn thumb2_pc_pop_is_a_return_candidate() {
+        // pop.w {r4, pc} and ldmia.w r0!, {r4, pc}
+        assert!(is_return_candidate(0xE8BD, true, 0x8010));
+        assert!(is_return_candidate(0xE8B0, true, 0x8010));
+        // ldmia r0, {r4} does not load PC.
+        assert!(!is_return_candidate(0xE890, true, 0x0010));
+        assert!(is_return_candidate(0xBD00, false, 0));
+        assert!(sensitive(0xE8BD, true, 0x8010));
+        assert!(!sensitive(0xE890, true, 0x0010));
     }
 
     #[test]

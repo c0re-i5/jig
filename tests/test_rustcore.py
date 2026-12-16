@@ -421,12 +421,12 @@ tim2_isr:
 """
 
 
-def _irq_machine(monkeypatch, *, rust: bool):
+def _irq_machine(monkeypatch, *, rust: bool, source: str = _IRQ):
     from rehost.fuzz import PersistentHarness
 
     monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
     monkeypatch.setenv("JIG_NATIVE_BLOCK", "0" if not rust else "1")
-    image, _labels = assemble_image(_IRQ, base=0x08000000)
+    image, _labels = assemble_image(source, base=0x08000000)
     config = parse_config(
         {
             "name": "irq-idle",
@@ -527,3 +527,212 @@ def test_irq_idle_matches_python_and_stays_in_rust(monkeypatch):
     assert rust["entries"] > 256
     assert rust["returns"] > 256
     assert rust["elapsed"] * 15 < python["elapsed"]
+
+
+# USART1 ISR returns with ``pop.w {r4, pc}`` instead of ``bx lr``.
+# The stacked word is EXC_RETURN, which the step gate has to consume.
+_IRQ_POPW = _IRQ.replace(
+    """        str r3, [r2, #0]
+        bx lr
+systick_isr:""",
+    """        str r3, [r2, #0]
+        mov r5, lr
+        add r6, sp, #0
+        subs r6, #8
+        movs r4, #0x21
+        str r4, [r6, #0]
+        str r5, [r6, #4]
+        mov sp, r6
+        .word 0x8010E8BD
+systick_isr:""",
+)
+
+
+def test_thumb2_pop_return_stays_in_rust(monkeypatch):
+    """A Thumb-2 ``ldmia`` that loads PC is stepped in Rust, like ``bx lr``.
+
+    ``pop.w {r4, pc}`` is that same encoding with SP writeback. The block is
+    sensitive, so without the step gate it would be a slow-path trip.
+    """
+    _require_rust()
+    source = """
+        .word 0x20010000
+        .thumb_word reset
+reset:
+        movw r0, #0x1000
+        movt r0, #0x2000
+        .word 0x8010E8B0
+land:
+        movw r1, #0
+        movt r1, #0x2000
+        str r4, [r1, #0]
+        mov r2, r0
+        str r2, [r1, #4]
+        bkpt #0
+    """
+    image, labels = assemble_image(source, base=0x08000000)
+    target = labels["land"] | 1
+
+    def run(rust: bool) -> dict:
+        monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+        monkeypatch.setenv("JIG_NATIVE_BLOCK", "1" if rust else "0")
+        config = parse_config(
+            {
+                "name": "popw",
+                "arch": "cortex-m",
+                "chip": "stm32f103",
+                "chip_config": {"sram_kb": 64, "flash_kb": 64},
+                "boot": {"mode": "vector", "vector_base": 0x08000000},
+                "run": {
+                    "execution": "block",
+                    "block_rejoin": True,
+                    "timeout_ms": 0,
+                    "max_instructions": 1000,
+                    "halt_on_bkpt": True,
+                    "trace_limit": 0,
+                },
+            }
+        )
+        machine = Machine(config)
+        machine.load_image(image, base=0x08000000)
+        machine.boot()
+        machine.write_memory(0x20001000, (0x44).to_bytes(4, "little") + target.to_bytes(4, "little"))
+        result = machine.run()
+        native = machine._native
+        return {
+            "status": result.status,
+            "detail": result.detail,
+            "r4": machine.read_u32(0x20000000),
+            "r0": machine.read_u32(0x20000004),
+            "slow": 0 if native is None else int(getattr(native, "slow_trips", 0)),
+        }
+
+    python = run(False)
+    rust = run(True)
+    assert python["status"] == "halted", python["detail"]
+    assert rust["status"] == python["status"]
+    assert rust["r4"] == python["r4"] == 0x44
+    assert rust["r0"] == python["r0"] == 0x20001008
+    assert rust["slow"] == 0
+
+
+def test_thumb2_exc_pop_matches_python_and_stays_in_rust(monkeypatch):
+    """Handler ``pop.w {r4, pc}`` of EXC_RETURN stays inside the step gate."""
+    _require_rust()
+    python_m, python_h = _irq_machine(monkeypatch, rust=False, source=_IRQ_POPW)
+    python = _irq_observe(python_m, python_h)
+    rust_m, rust_h = _irq_machine(monkeypatch, rust=True, source=_IRQ_POPW)
+    rust = _irq_observe(rust_m, rust_h)
+    assert rust["native"] == "RustEngine"
+    assert rust["status"] == python["status"] == "halted"
+    for key in ("instructions", "pc", "tx", "head", "buf", "coverage", "recent"):
+        assert rust[key] == python[key], key
+    assert rust["slow"] == 0
+    assert rust["returns"] > 256
+
+
+def test_rs485_usart_is_claimed_and_blocks_stay_in_rust(monkeypatch):
+    """USART3 with ``uart_rs485`` is a Rust USART. Straight blocks do not yield.
+
+    DE still lives on the Python GPIO (the pin watch is what unclaims the
+    port). That is a per-access fallback, not ``uart_hot``. The transceiver
+    still sees the data byte: TX is reported when DR is written, and the
+    character time is one deadline rather than a callback per block.
+    """
+    _require_rust()
+    monkeypatch.setenv("JIG_RUST_CORE", "1")
+    monkeypatch.setenv("JIG_NATIVE_BLOCK", "1")
+    source = """
+        .word 0x20010000
+        .thumb_word reset
+reset:
+        movw r0, #0x7400
+        movt r0, #0x4000
+        ldr r1, [r0, #0]
+        movw r0, #0x0000
+        movt r0, #0x4001
+        ldr r1, [r0, #0]
+        movw r0, #0x2000
+        movt r0, #0x4002
+        ldr r1, [r0, #0]
+        movw r0, #0x0800
+        movt r0, #0x4001
+        movw r1, #0x4444
+        movt r1, #0x4144
+        str r1, [r0, #4]
+        movw r1, #0x4000
+        str r1, [r0, #16]
+        movw r0, #0x4800
+        movt r0, #0x4000
+        movs r1, #0x55
+        str r1, [r0, #4]
+        movs r2, #8
+outer:
+        movw r3, #0xFFFF
+inner:
+        subs r3, #1
+        bne inner
+        subs r2, #1
+        bne outer
+        bkpt #0
+    """
+    image, _labels = assemble_image(source, base=0x08000000)
+    config = parse_config(
+        {
+            "name": "rs485-claim",
+            "arch": "cortex-m",
+            "chip": "stm32f103",
+            "chip_config": {"sram_kb": 64, "flash_kb": 64},
+            "devices": [
+                {
+                    "name": "rs485",
+                    "kind": "uart_rs485",
+                    "peripheral": "usart3",
+                    "de": "PA14",
+                    "re": "tied",
+                    "baud": 500000,
+                    "format": "8N1",
+                    "follow_usart": False,
+                }
+            ],
+            "boot": {"mode": "vector", "vector_base": 0x08000000},
+            "run": {
+                "execution": "block",
+                "block_rejoin": True,
+                "timeout_ms": 0,
+                "max_instructions": 2_000_000,
+                "halt_on_bkpt": True,
+                "trace_limit": 0,
+            },
+        }
+    )
+    machine = Machine(config)
+    uart = machine.peripheral("usart3")
+    native = machine._native
+    assert type(native).__name__ == "RustEngine"
+    assert id(uart) in native._by_plugin
+    machine.load_image(image, base=0x08000000)
+    machine.boot()
+    result = machine.run()
+    assert result.status == "halted", result.detail
+    link = uart.rs485
+    addrs = list(native.mmio_fallback_addrs)
+    print(
+        f"\nrs485 claim: insns {result.instructions} slow {native.slow_trips} "
+        f"link_syncs {native.link_syncs} fast {machine._fast_block_count} "
+        f"tx {bytes(uart.tx).hex()} delivered {link.bus.chars_delivered} "
+        f"blocked {link.stats.tx_blocked} fallback {[hex(a) for a in addrs]}"
+    )
+    assert bytes(uart.tx) == b"\x55"
+    assert link.stats.tx_chars == 1
+    assert link.stats.tx_blocked == 0
+    assert link.bus.chars_delivered == 1
+    assert native.slow_trips == 0
+    assert result.instructions > 100_000
+    assert native.link_syncs < 64
+    assert machine._fast_block_count > native.link_syncs * 100
+    assert 0x40004800 not in addrs and 0x40004804 not in addrs
+    assert 0x40007400 in addrs
+    assert 0x40010000 in addrs
+    assert 0x40022000 in addrs
+    assert any(0x40010800 <= addr < 0x40010C00 for addr in addrs)

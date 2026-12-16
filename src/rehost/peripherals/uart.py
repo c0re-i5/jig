@@ -576,6 +576,12 @@ class _SerialDevice:
             scale = max(1, self.device.reply_delay_bits // 8)
             self.pending.append([self.reply_delay * scale, bytes(reply)])
 
+    def next_steps(self) -> int | None:
+        """Instructions until a queued reply is written into RX. None if idle."""
+        if not self.pending:
+            return None
+        return max(min(int(item[0]) for item in self.pending), 0)
+
     def tick(self, steps: int, uart: Uart) -> None:
         if not self.pending:
             return

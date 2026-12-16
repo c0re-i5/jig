@@ -349,6 +349,31 @@ class ModbusMaster:
             txn.error = "timeout"
             self._finish(txn, now)
 
+    def next_cycles(self, bus: Rs485Bus) -> int | None:
+        """Cycles until this master must run, or None once it has gone idle.
+
+        The USART link uses this so a quiet wait is one deadline, not a
+        Python call on every guest block. ``0`` is the one extra tick that
+        reports idle after the last transaction.
+        """
+        now = bus.now
+        txn = self.active
+        if txn is None:
+            if self.queue:
+                quiet = 0 if bus.is_quiet() else max(bus.last_end + bus.silence_cycles() - now, 0)
+                delay = max(self._not_before - now, 0)
+                return max(quiet, delay)
+            if not self._idle_reported:
+                return 0
+            return None
+        if txn.broadcast:
+            return max(self._tx_end + bus.cycles(self.broadcast_wait) - now, 0)
+        if bus.pending:
+            return max(bus.pending[0].end - now, 0)
+        if self._rx:
+            return max(self._last_rx_end + bus.silence_cycles() - now, 0)
+        return max(self._tx_end + bus.cycles(self.timeout) - now, 0)
+
     # --- internals --------------------------------------------------------------
 
     def _send(self, txn: Transaction, now: int) -> None:
@@ -486,6 +511,20 @@ class PtyBridge:
             bus.transmit(self, bytes(self._out), start=now)
             self._out.clear()
             self.frames_in += 1
+
+    def next_cycles(self, bus: Rs485Bus) -> int | None:
+        """Cycles until the tool fd should be polled or a held frame can move."""
+        now = bus.now
+        poll = self._poll_cycles or max(bus.hz // 2000, 1)
+        waits = [max(self._next_poll - now, 0)]
+        if self._rx and not bus.pending:
+            waits.append(max(self._last_rx_end + bus.silence_cycles() - now, 0))
+        if self._out and now >= self._not_before and bus.is_quiet():
+            if time.monotonic() - self._out_wall >= self.frame_wait:
+                waits.append(0)
+            else:
+                waits.append(poll)
+        return min(waits)
 
     def _read_tool(self) -> None:
         ready, _, _ = select.select([self._master_fd], [], [], 0)

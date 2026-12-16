@@ -25,6 +25,9 @@ type SlowFn = unsafe extern "C" fn(u64, u32, *mut c_void);
 type StepFn = unsafe extern "C" fn(u32, *mut c_void);
 type MimoFn = unsafe extern "C" fn(u32, u32, u32, u32, *mut c_void);
 type UartFn = unsafe extern "C" fn(u32, *mut c_void);
+/// `(index, steps, cycles, user) -> (due_steps << 32) | due_cycles`.
+/// `u32::MAX` in either half means that unit has no deadline.
+type LinkFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void) -> u64;
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
 
@@ -123,6 +126,10 @@ pub struct JigUsartInfo {
     pub tcie: u32,
     pub tx_irq: i32,
     pub tx_model: u32,
+    /// Host owns TXE/TC (an RS485 transceiver paces them by baud).
+    pub paced: u32,
+    /// A byte device is attached. TX and virtual time are reported to it.
+    pub linked: u32,
 }
 
 #[repr(C)]
@@ -498,6 +505,18 @@ pub extern "C" fn jig_core_arm(eng: *mut Engine, armed: u32) {
 pub extern "C" fn jig_core_set_uart_notify(eng: *mut Engine, enabled: u32) {
     let Some(eng) = engine(eng) else { return };
     eng.set_uart_notify(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_link_cb(eng: *mut Engine, cb: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.link = cb;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_pend_irq(eng: *mut Engine, irq: u32) {
+    let Some(eng) = engine(eng) else { return };
+    eng.pend_irq(irq as i32);
 }
 
 #[no_mangle]
