@@ -654,6 +654,16 @@ fn usart(name: &str, base: u32, irq: i64) -> Region {
     config.insert("txeie_mask".into(), Value::from(0x80));
     config.insert("tcie_mask".into(), Value::from(0x40));
     config.insert("rx_level".into(), Value::from(true));
+    // BRR, CR2, CR3, GTPR. CR1 is added beside this list, matching `_usart`.
+    config.insert(
+        "control_offsets".into(),
+        Value::Sequence(vec![
+            Value::from(0x08),
+            Value::from(0x10),
+            Value::from(0x14),
+            Value::from(0x18),
+        ]),
+    );
     periph(name, base, 0x400, "rw", "uart", config)
 }
 
