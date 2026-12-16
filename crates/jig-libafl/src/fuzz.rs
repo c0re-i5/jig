@@ -4,6 +4,11 @@
 //! One worker is an in-process fuzzer. `--cores N` forks N processes that share
 //! `<out>/corpus` and a private counter page. There is no broker port and no
 //! raised `ulimit`. `SIGINT` and `SIGTERM` ask every worker to stop.
+//!
+//! With CmpLog, each scheduled input is replayed once under a Thumb code hook
+//! ([`crate::campaign::Campaign::exec_traced`]). That hook is removed before
+//! havoc and before input-to-state executions, so the fast path stays on the
+//! block hook.
 
 use std::collections::HashSet;
 use std::fs;
@@ -23,16 +28,19 @@ use libafl::inputs::{BytesInput, HasTargetBytes, Input};
 use libafl::monitors::SimpleMonitor;
 use libafl::mutators::havoc_mutations;
 use libafl::mutators::scheduled::HavocScheduledMutator;
-use libafl::observers::StdMapObserver;
+use libafl::mutators::I2SRandReplace;
+use libafl::observers::{StdCmpObserver, StdMapObserver};
 use libafl::schedulers::QueueScheduler;
-use libafl::stages::StdMutationalStage;
+use libafl::stages::{StdMutationalStage, TracingStage};
 use libafl::state::{HasCorpus, StdState};
 use libafl::Evaluator;
+use libafl_bolts::ownedref::OwnedRefMut;
 use libafl_bolts::rands::StdRand;
 use libafl_bolts::tuples::tuple_list;
 use libafl_bolts::AsSlice;
 
 use crate::campaign::Campaign;
+use crate::cmplog::{ThumbCmpMap, TraceExecutor};
 use crate::config::MachineConfig;
 use crate::MAP_SIZE;
 
@@ -62,6 +70,9 @@ pub struct FuzzSummary {
     pub crashes: u64,
     pub hangs: u64,
     pub seconds: f64,
+    pub cmplog: bool,
+    /// Comparisons recorded across tracing passes. Zero when CmpLog is off.
+    pub cmplog_entries: u64,
 }
 
 pub struct FuzzOptions {
@@ -69,6 +80,8 @@ pub struct FuzzOptions {
     pub seconds: Option<u64>,
     pub cores: usize,
     pub stats_every: Duration,
+    /// Trace Thumb compares and run input-to-state before havoc.
+    pub cmplog: bool,
     /// Image used to boot workers other than the one already running.
     pub reboot: Option<(MachineConfig, Vec<u8>)>,
 }
@@ -80,6 +93,7 @@ impl FuzzOptions {
             seconds,
             cores: 1,
             stats_every: Duration::from_secs(2),
+            cmplog: true,
             reboot: None,
         }
     }
@@ -94,6 +108,7 @@ struct SharedMem {
     hangs: AtomicU64,
     halt: AtomicU64,
     lock: AtomicU64,
+    cmplog_entries: AtomicU64,
     map: [u8; MAP_SIZE],
 }
 
@@ -106,6 +121,7 @@ struct Shared {
     hangs_dir: PathBuf,
     last_print: Mutex<Option<Instant>>,
     stats_every: Duration,
+    cmplog: bool,
 }
 
 fn map_counts() -> Result<*mut SharedMem, String> {
@@ -121,10 +137,7 @@ fn map_counts() -> Result<*mut SharedMem, String> {
         )
     };
     if ptr == libc::MAP_FAILED {
-        return Err(format!(
-            "mmap: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("mmap: {}", std::io::Error::last_os_error()));
     }
     unsafe {
         std::ptr::write(
@@ -135,6 +148,7 @@ fn map_counts() -> Result<*mut SharedMem, String> {
                 hangs: AtomicU64::new(0),
                 halt: AtomicU64::new(0),
                 lock: AtomicU64::new(0),
+                cmplog_entries: AtomicU64::new(0),
                 map: [0u8; MAP_SIZE],
             },
         );
@@ -156,6 +170,7 @@ pub fn run(
     }
     arm_signals();
     STOP.store(false, Ordering::Relaxed);
+    println!("cmplog: {}", if opts.cmplog { "on" } else { "off" });
     let corpus_dir = out.join("corpus");
     let crashes_dir = out.join("crashes");
     let hangs_dir = out.join("hangs");
@@ -168,11 +183,9 @@ pub fn run(
         return Err("fuzz needs at least one seed".to_string());
     }
     let started = Instant::now();
-    let limit = opts.iters.unwrap_or(if opts.seconds.is_some() {
-        u64::MAX
-    } else {
-        8
-    });
+    let limit = opts
+        .iters
+        .unwrap_or(if opts.seconds.is_some() { u64::MAX } else { 8 });
     let counts = map_counts()?;
     let shared = Shared {
         limit,
@@ -183,6 +196,7 @@ pub fn run(
         hangs_dir,
         last_print: Mutex::new(None),
         stats_every: opts.stats_every,
+        cmplog: opts.cmplog,
     };
     let mut pids = Vec::new();
     for id in 1..opts.cores {
@@ -197,14 +211,15 @@ pub fn run(
             // The parent's Unicorn handle must not be closed in the child.
             std::mem::forget(campaign);
             let code = match opts.reboot.as_ref() {
-                Some((config, image)) => match child_worker(id as u64, config, image, &inputs, &shared)
-                {
-                    Ok(()) => 0,
-                    Err(err) => {
-                        eprintln!("jig-libafl: worker {id}: {err}");
-                        1
+                Some((config, image)) => {
+                    match child_worker(id as u64, config, image, &inputs, &shared) {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            eprintln!("jig-libafl: worker {id}: {err}");
+                            1
+                        }
                     }
-                },
+                }
                 None => 1,
             };
             unsafe { libc::_exit(code) };
@@ -215,9 +230,15 @@ pub fn run(
     unsafe { (*counts).halt.store(1, Ordering::Relaxed) };
     let child_errors = reap(&pids);
     let elapsed = started.elapsed().as_secs_f64().max(0.000_001);
-    let (execs, crashes, hangs, coverage) = unsafe {
+    let (execs, crashes, hangs, coverage, cmplog_entries) = unsafe {
         let mem = &*counts;
-        (mem.execs.load(Ordering::Relaxed), mem.crashes.load(Ordering::Relaxed), mem.hangs.load(Ordering::Relaxed), edge_count(&mem.map))
+        (
+            mem.execs.load(Ordering::Relaxed),
+            mem.crashes.load(Ordering::Relaxed),
+            mem.hangs.load(Ordering::Relaxed),
+            edge_count(&mem.map),
+            mem.cmplog_entries.load(Ordering::Relaxed),
+        )
     };
     print_status(&shared, coverage);
     unsafe { libc::munmap(counts.cast(), std::mem::size_of::<SharedMem>()) };
@@ -233,6 +254,8 @@ pub fn run(
         crashes,
         hangs,
         seconds: elapsed,
+        cmplog: opts.cmplog,
+        cmplog_entries,
     })
 }
 
@@ -253,7 +276,10 @@ fn reap(pids: &[i32]) -> Vec<String> {
         let mut status = 0i32;
         let waited = unsafe { libc::waitpid(*pid, &mut status, 0) };
         if waited < 0 {
-            errors.push(format!("waitpid {pid}: {}", std::io::Error::last_os_error()));
+            errors.push(format!(
+                "waitpid {pid}: {}",
+                std::io::Error::last_os_error()
+            ));
             continue;
         }
         if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
@@ -296,42 +322,18 @@ fn worker(
     }));
     let scheduler = QueueScheduler::new();
     let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-    let counts = shared.counts;
-    let hangs_dir = shared.hangs_dir.clone();
-    let crash_ids = Mutex::new(HashSet::<u64>::new());
-    let hang_ids = Mutex::new(HashSet::<u64>::new());
-    let mut harness = |input: &BytesInput| {
-        let bytes = input.target_bytes();
-        let slice = bytes.as_slice();
-        let report = campaign.exec_one(slice).expect("exec");
-        unsafe { (*counts).execs.fetch_add(1, Ordering::Relaxed) };
-        unsafe {
-            let hits = std::slice::from_raw_parts(edges, MAP_SIZE);
-            let slots = std::slice::from_raw_parts_mut(cumulative_ptr, MAP_SIZE);
-            for (slot, hit) in slots.iter_mut().zip(hits) {
-                if *hit > *slot {
-                    *slot = *hit;
-                }
-            }
-        }
-        let kind = fnv64(slice);
-        match report.status.as_str() {
-            "fault" => {
-                if crash_ids.lock().map(|mut set| set.insert(kind)).unwrap_or(false) {
-                    unsafe { (*counts).crashes.fetch_add(1, Ordering::Relaxed) };
-                }
-                libafl::executors::ExitKind::Crash
-            }
-            "timeout" => {
-                if hang_ids.lock().map(|mut set| set.insert(kind)).unwrap_or(false) {
-                    unsafe { (*counts).hangs.fetch_add(1, Ordering::Relaxed) };
-                    write_raw(&hangs_dir, slice);
-                }
-                libafl::executors::ExitKind::Timeout
-            }
-            _ => libafl::executors::ExitKind::Ok,
-        }
+    let mut cmp_map = ThumbCmpMap::new();
+    let ctx = ExecCtx {
+        campaign,
+        edges,
+        cumulative: cumulative_ptr,
+        counts: shared.counts,
+        hangs: shared.hangs_dir.clone(),
+        crashes: Mutex::new(HashSet::new()),
+        hangs_seen: Mutex::new(HashSet::new()),
+        cmp_map: &mut cmp_map,
     };
+    let mut harness = |input: &BytesInput| ctx.run(input, false);
     let mut executor = InProcessExecutor::new(
         &mut harness,
         tuple_list!(observer),
@@ -348,33 +350,164 @@ fn worker(
     }
     let mut seen = HashSet::new();
     snapshot_names(&shared.corpus_dir, &mut seen);
-    let mut stages = tuple_list!(StdMutationalStage::new(HavocScheduledMutator::new(
-        havoc_mutations(),
-    )));
-    while !should_stop(shared) {
-        import_fresh(
-            &shared.corpus_dir,
-            &mut seen,
-            &mut fuzzer,
-            &mut state,
-            &mut executor,
-            &mut mgr,
+    if shared.cmplog {
+        // The map outlives this stage. The observer and the harness share it,
+        // and only one of them touches it at a time.
+        let cmp_ptr = ctx.cmp_map;
+        let cmp_observer =
+            unsafe { StdCmpObserver::new("cmplog", OwnedRefMut::from_mut_ptr(cmp_ptr), true) };
+        let mut trace_harness = |input: &BytesInput| ctx.run(input, true);
+        let tracer = TraceExecutor::new(&mut trace_harness, tuple_list!(cmp_observer));
+        let mut stages = tuple_list!(
+            TracingStage::new(tracer),
+            StdMutationalStage::new(I2SRandReplace::new()),
+            StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()))
+        );
+        Round {
+            id,
+            fuzzer: &mut fuzzer,
+            executor: &mut executor,
+            state: &mut state,
+            mgr: &mut mgr,
             shared,
-        )?;
-        if should_stop(shared) {
-            break;
+            cumulative: &cumulative,
+            seen: &mut seen,
         }
-        fuzzer
-            .fuzz_one(&mut stages, &mut executor, &mut state, &mut mgr)
-            .map_err(|err| err.to_string())?;
-        snapshot_names(&shared.corpus_dir, &mut seen);
-        let edges_now = merge_map(shared, &cumulative);
-        if id == 0 {
-            maybe_print(shared, edges_now);
+        .run(&mut stages)?;
+    } else {
+        let mut stages = tuple_list!(StdMutationalStage::new(HavocScheduledMutator::new(
+            havoc_mutations(),
+        )));
+        Round {
+            id,
+            fuzzer: &mut fuzzer,
+            executor: &mut executor,
+            state: &mut state,
+            mgr: &mut mgr,
+            shared,
+            cumulative: &cumulative,
+            seen: &mut seen,
         }
+        .run(&mut stages)?;
     }
     merge_map(shared, &cumulative);
     Ok(())
+}
+
+struct ExecCtx {
+    campaign: *mut Campaign,
+    edges: *mut u8,
+    cumulative: *mut u8,
+    counts: *mut SharedMem,
+    hangs: PathBuf,
+    crashes: Mutex<HashSet<u64>>,
+    hangs_seen: Mutex<HashSet<u64>>,
+    cmp_map: *mut ThumbCmpMap,
+}
+
+impl ExecCtx {
+    fn run(&self, input: &BytesInput, trace: bool) -> libafl::executors::ExitKind {
+        let bytes = input.target_bytes();
+        let slice = bytes.as_slice();
+        let campaign = unsafe { &mut *self.campaign };
+        let (report, logged) = if trace {
+            campaign.exec_traced(slice).expect("traced exec")
+        } else {
+            (campaign.exec_one(slice).expect("exec"), Vec::new())
+        };
+        if trace {
+            unsafe {
+                (*self.cmp_map).replace(&logged);
+                (*self.counts)
+                    .cmplog_entries
+                    .fetch_add(logged.len() as u64, Ordering::Relaxed);
+            }
+        }
+        unsafe { (*self.counts).execs.fetch_add(1, Ordering::Relaxed) };
+        unsafe {
+            let hits = std::slice::from_raw_parts(self.edges, MAP_SIZE);
+            let slots = std::slice::from_raw_parts_mut(self.cumulative, MAP_SIZE);
+            for (slot, hit) in slots.iter_mut().zip(hits) {
+                if *hit > *slot {
+                    *slot = *hit;
+                }
+            }
+        }
+        let kind = fnv64(slice);
+        match report.status.as_str() {
+            "fault" => {
+                if self
+                    .crashes
+                    .lock()
+                    .map(|mut set| set.insert(kind))
+                    .unwrap_or(false)
+                {
+                    unsafe { (*self.counts).crashes.fetch_add(1, Ordering::Relaxed) };
+                }
+                libafl::executors::ExitKind::Crash
+            }
+            "timeout" => {
+                if self
+                    .hangs_seen
+                    .lock()
+                    .map(|mut set| set.insert(kind))
+                    .unwrap_or(false)
+                {
+                    unsafe { (*self.counts).hangs.fetch_add(1, Ordering::Relaxed) };
+                    write_raw(&self.hangs, slice);
+                }
+                libafl::executors::ExitKind::Timeout
+            }
+            _ => libafl::executors::ExitKind::Ok,
+        }
+    }
+}
+
+struct Round<'a, Z, E, EM, S> {
+    id: u64,
+    fuzzer: &'a mut Z,
+    executor: &'a mut E,
+    state: &'a mut S,
+    mgr: &'a mut EM,
+    shared: &'a Shared,
+    cumulative: &'a [u8],
+    seen: &'a mut HashSet<String>,
+}
+
+impl<Z, E, EM, S> Round<'_, Z, E, EM, S>
+where
+    E: libafl::executors::HasObservers,
+    S: HasCorpus<BytesInput>,
+{
+    fn run<ST>(&mut self, stages: &mut ST) -> Result<(), String>
+    where
+        Z: Fuzzer<E, EM, BytesInput, S, ST> + Evaluator<E, EM, BytesInput, S>,
+        ST: libafl::stages::StagesTuple<E, EM, S, Z>,
+    {
+        while !should_stop(self.shared) {
+            import_fresh(
+                &self.shared.corpus_dir,
+                self.seen,
+                self.fuzzer,
+                self.state,
+                self.executor,
+                self.mgr,
+                self.shared,
+            )?;
+            if should_stop(self.shared) {
+                break;
+            }
+            self.fuzzer
+                .fuzz_one(stages, self.executor, self.state, self.mgr)
+                .map_err(|err| err.to_string())?;
+            snapshot_names(&self.shared.corpus_dir, self.seen);
+            let edges_now = merge_map(self.shared, self.cumulative);
+            if self.id == 0 {
+                maybe_print(self.shared, edges_now);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn should_stop(shared: &Shared) -> bool {
@@ -472,10 +605,7 @@ fn load_disk(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
     paths.sort();
     let mut out = Vec::new();
     for path in paths {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.starts_with('.') {
             continue;
         }
@@ -516,8 +646,7 @@ fn count_inputs(dir: &Path) -> usize {
             entries
                 .flatten()
                 .filter(|entry| {
-                    entry.path().is_file()
-                        && !entry.file_name().to_string_lossy().starts_with('.')
+                    entry.path().is_file() && !entry.file_name().to_string_lossy().starts_with('.')
                 })
                 .count()
         })
@@ -578,8 +707,10 @@ fn print_status(shared: &Shared, edges: usize) {
     let mem = unsafe { &*shared.counts };
     let execs = mem.execs.load(Ordering::Relaxed);
     let rate = execs as f64 / elapsed.max(0.000_001);
+    let cmplog = if shared.cmplog { "on" } else { "off" };
+    let cmplog_entries = mem.cmplog_entries.load(Ordering::Relaxed);
     println!(
-        "[{elapsed:7.1}s] execs {execs}  exec/s {rate:.1}  corpus {}  edges {edges}  crashes {}  hangs {}",
+        "[{elapsed:7.1}s] execs {execs}  exec/s {rate:.1}  corpus {}  edges {edges}  crashes {}  hangs {}  cmplog {cmplog}  cmplog_entries {cmplog_entries}",
         count_inputs(&shared.corpus_dir),
         mem.crashes.load(Ordering::Relaxed),
         mem.hangs.load(Ordering::Relaxed),

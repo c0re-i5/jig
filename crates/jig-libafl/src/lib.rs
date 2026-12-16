@@ -9,6 +9,7 @@
 
 mod bounces;
 pub mod campaign;
+pub mod cmplog;
 pub mod config;
 pub mod fuzz;
 mod guest;
