@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use jig_libafl::{Guest, DAC_CR};
+use jig_libafl::Guest;
 
 #[test]
 fn restore_then_echo_stays_off_the_slow_path() {
@@ -23,11 +23,11 @@ fn restore_then_echo_stays_off_the_slow_path() {
     assert_eq!(report.uart_notes, 0, "{report:?}");
     assert_eq!(report.steps, 0, "{report:?}");
     assert_eq!(report.redirects, 0, "{report:?}");
-    assert!(
-        report.mmio_reads >= 1,
-        "DAC read did not reach the unclaimed callback: {report:?}"
+    assert_eq!(
+        report.mmio_reads, 0,
+        "DAC is a sticky window and should not fall through: {report:?}"
     );
-    assert!(report.mmio_addrs.contains(&DAC_CR), "{report:?}");
+    assert!(report.mmio_addrs.is_empty(), "{report:?}");
     assert!(report.edges > 0, "{report:?}");
     assert!(report.fast_blocks > 0, "{report:?}");
     assert_eq!(guest.sram_byte(0).unwrap(), 1, "canary store did not land");
@@ -58,7 +58,8 @@ fn libafl_loop_runs_eight_inputs() {
         assert!(report.idle_halted, "{report:?}");
         assert_eq!(report.slow_blocks, 0, "{report:?}");
         assert!(report.edges > 0, "{report:?}");
-        assert!(report.mmio_addrs.contains(&DAC_CR), "{report:?}");
+        assert_eq!(report.mmio_reads, 0, "{report:?}");
+        assert!(report.mmio_addrs.is_empty(), "{report:?}");
         assert!(report.fast_blocks > 0, "{report:?}");
     }
 }

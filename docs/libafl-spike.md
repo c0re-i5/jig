@@ -19,9 +19,9 @@ The binary needs the Python `unicorn` wheel's `libunicorn.so.2` (`pip install 'u
 4. `uc_emu_start` until `Engine::idle_take` sets the idle halt and calls `uc_emu_stop`. The limit is 64 quiet instructions after RX is empty and TX has stopped growing, the same rule as `_ExecQuiet`.
 5. A LibAFL `StdMapObserver` watches that map. `InProcessExecutor::run_target` is the loop. There is no havoc stage and no forkserver.
 
-The guest is a Thumb-1 program in `image.rs`. It reads DAC.CR once, stores a SRAM canary, then polls USART1 and echoes RX. DAC.CR is the unclaimed access. The echo loop is straight-line loads, stores, and branches.
+The guest is a Thumb-1 program in `image.rs`. It reads DAC.CR once, stores a SRAM canary, then polls USART1 and echoes RX. The harness registers that DAC window with `add_sticky`, the same claim a machine's `dac` plugin gets. The echo loop is straight-line loads, stores, and branches.
 
-A run of eight inputs echoes each input, halts on idle, records edges, takes zero slow-path callbacks, and reports the DAC read as an MMIO fallback. `cargo test -p jig-libafl` is that smoke. It is not a firmware campaign.
+A run of eight inputs echoes each input, halts on idle, records edges, and takes zero slow-path callbacks and zero MMIO fallbacks. `cargo test -p jig-libafl` is that smoke. It is not a firmware campaign.
 
 ## What is Rust on the per-exec path
 
@@ -52,7 +52,7 @@ The callbacks are `Cbs::{slow, mmio, step, uart, redirect}`. Python installs the
 | Return without the step gate | `pop {..,pc}`, `bx`, `blx`, and Thumb-2 `ldmia`/`pop.w {..,pc}` are return candidates. `consume_return` runs from `on_native_insn`, which requires `step_gate`. The Python backend installs that trampoline on x86_64. This spike leaves `step_gate` at 0, so a return block counts as slow here. The echo guest has no return. |
 | FPU exception entry | `try_enter` returns false when `fpu` is set. An M4F frame yields. FX3U is Cortex-M3, so this particular row is not its problem. |
 | `IrqPolicy` and devstate | Devstate still runs only inside `Machine._on_block`. `irq_policy` is sampled on a Thumb-2 PC-pop step: `on_native_insn` calls the policy callback, which runs `before_service`, when the step gate is installed and the policy is enabled. Other waits (WFI, a spin that is not a return) still yield. The FX3U yaml turns both policies on. |
-| DAC `0x40007400`, flash controller `0x40022000`, and the other `stm32_mmio` windows | Not in `_claim_kind`. Each access is the MMIO callback. `poll.py`, which satisfies a spin on an unmodeled ready bit, is Python too. Flash memory at `0x08000000` is not this window. It is ordinary RX memory. |
+| Other `stm32_mmio` windows | `dac` and `flash_if` are sticky in the core, and the ready-bit poll for those reads lives there too. AFIO, CAN, USB, and the rest still take the MMIO callback. Flash memory at `0x08000000` is ordinary RX memory, not the flash controller. |
 | SPI / I2C with a device attached, generic `Timer`, coverage-PC collection, CmpLog, an RX feed | `_compute_hot` sets `clock_hot`, and every block yields. A bare SPI or I2C with no device does not: SPI clears `on_instructions` when it has no device, and a quiet I2C is special-cased. |
 
 The "~39 blocks per exec" figure is not in this repository. The spike's `slow_blocks` and `mmio_addrs` are the counters to put on a real image. The in-tree irq-idle guest is zero slow blocks, so the number is a property of the firmware and of `uart_hot`, not of every exec.
@@ -67,7 +67,7 @@ Do not embed CPython on the per-exec path. A Python call per block is the cost t
 
 1. Install the step-gate trampoline in this harness, the same one `install_fast_gate` builds. Without it, return blocks still count as slow here even though the core can step them.
 2. The DE pin's GPIO watch still unclaims that port. An access there is an MMIO fallback. Fold the watch into the Rust GPIO model, or accept the fallback only for that port.
-3. Run the spike counters on the real image (it is not in this tree) and port the MMIO addresses that show up. DAC and the flash controller are the known sticky windows. A sticky read-back is not enough for a spin: the poll satisfier has to move with them.
+3. Run the spike counters on the real image (it is not in this tree). `dac` and `flash_if` are already sticky in the core, poll included. Port the other `stm32_mmio` addresses the counters still name (AFIO, CAN, USB, and whatever the image actually touches).
 4. `irq_policy` is sampled on a wide PC-pop step through the policy callback. WFI and other non-return waits still yield, and devstate still runs only on the Python block path. Port those if the FX3U yaml keeps them on and the counters show the yield.
 
 Leave the AFL++ forkserver in place until this loop is the one a campaign runs.

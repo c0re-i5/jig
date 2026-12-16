@@ -77,7 +77,7 @@ pub const SITES: &[Site] = &[
     Site {
         step: "DAC, flash controller, other stm32_mmio",
         owner: "python",
-        note: "DAC 0x40007400 and flash_if 0x40022000 are sticky Mmio windows. _claim_kind ignores them. Each access is the mmio callback. poll.py, which satisfies a spin on a ready bit, is also Python.",
+        note: "dac and flash_if are sticky windows in the core, including the ready-bit poll. Other stm32_mmio blocks (AFIO, CAN, USB, and the rest) still take the mmio callback.",
     },
     Site {
         step: "GPIO port with a watch",

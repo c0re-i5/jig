@@ -124,6 +124,9 @@ impl Guest {
             denom: 1_000_000,
             max_instructions: 100_000,
             trace_limit: 0,
+            // Same default as PollTracker: one read does not satisfy a spin.
+            poll_enabled: 1,
+            poll_threshold: 8,
         });
         self.eng.set_halts(&[], false);
         self.eng.add_rx_range(FLASH, FLASH + 0x1000);
@@ -132,6 +135,11 @@ impl Guest {
         if index != 0 {
             return Err(format!("USART1 landed at device index {index}, expected 0"));
         }
+        // DAC is a sticky window in the core, the same claim `_claim_kind`
+        // makes for a machine's `dac` plugin. The echo image reads CR once.
+        self.eng
+            .add_sticky(DAC_CR, 0x400)
+            .ok_or("add_sticky rejected DAC")?;
         self.eng
             .add_ram(SRAM, SRAM_SIZE)
             .ok_or("add_ram rejected SRAM")?;
@@ -156,6 +164,7 @@ impl Guest {
             // guest has neither, so leaving them unset is the count of zero.
             link: 0,
             policy: 0,
+            poll: 0,
             user,
         };
         let bind = JigBind {
