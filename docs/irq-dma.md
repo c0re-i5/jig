@@ -42,11 +42,20 @@ At the end of the execution:
 - A fire that neither faults nor adds a handler edge is left undecided
   and can be tried again.
 
-The check runs from the Python instruction hook and the Python block
-hook. A native block engine that retires a straight-line loop without
-re-entering Python does not see that loop. `WFI` and `WFE` still come
-back to Python, because that engine does not step them. `irq-wait` uses
+On a pure Python run the check is the instruction hook and the block
+hook. In the Rust core the same check runs on a Thumb-2 PC-pop that the
+core steps, which used to enter that instruction hook. A straight-line
+block the core retires still is not sampled: the Python block hook only
+saw a block when the core yielded it, and yielding is what `WFI` and
+`WFE` still do, because the core does not step them. `irq-wait` uses
 `WFI`, so the measurement does not depend on the native idle path.
+
+The host object is still `IrqPolicy`. A restored execution copies it
+into the core at the start and copies the pend list back at the end, or
+at a yield, so `finish` keeps and rejects the same lines. A `gate` or
+`on_pend` hook (the device-state schedule uses both) is called only
+after a wait is recognized, not on every instruction. With neither hook
+set, the Thumb-2 sample does not enter Python.
 
 SysTick and a UART with `rx_irq` still pend their own lines. This policy
 does not replace them.
@@ -118,10 +127,35 @@ jig-emu model eval --out regmodel-eval.json
   write. A native engine that owns the peripheral page does not call the
   Python write hook.
 
+## What still enters Python
+
+A restored execution keeps the Thumb-2 IRQ sample, the F1 RCC window
+(`0x40021000`, including enable words that are not clock-tree registers),
+AFIO, EXTI, the DAC, and the F1 flash controller inside the core. Reads of
+an RCC or EXTI word the model does not drive stay unmodeled, so the same
+poll satisfier that serves DAC and the flash controller can set a ready
+bit. EXTI `SWIER` still sets `PR`, and `PR` still clears on a write of 1.
+
+Python remains for:
+
+- Cold checkpoint and boot, and any block the core yields. `WFI` / `WFE`,
+  SVC, an IT block, a halt address, and the instruction cap are yields.
+  The policy sample for those instructions stays on the Python hook.
+- `gate` and `on_pend`, only once a wait is recognized. The device-state
+  schedule is that hook. It is not a per-instruction callback.
+- A linked USART. TX bytes and virtual time cross once per deadline so an
+  RS485 transceiver can pace DE. A watched GPIO, including that DE pin,
+  is not claimed.
+- `stm32_mmio` windows other than DAC, AFIO, and the F1 flash controller
+  (CAN, USB, BKP, PWR, SDIO, RTC, FSMC). The register model and the DMA
+  injector still watch the Python write path.
+
 ## Follow-ups
 
 - Pend a kept line again on a later wait, for a periodic handler.
 - Item size, circular mode, and a completion bit the guest can poll.
-- Idle detection inside the native block engine.
+- Idle detection on a straight-line block the native engine retires.
+  Those blocks are still not sampled, matching the Python block hook,
+  which only ran when the core yielded.
 - A channel IRQ number discovered from the vector the guest enables,
   rather than left to the separate IRQ policy.
