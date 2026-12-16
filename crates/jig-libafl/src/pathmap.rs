@@ -36,13 +36,13 @@ pub const SITES: &[Site] = &[
     },
     Site {
         step: "feed FX3U USART3",
-        owner: "python",
-        note: "examples/fx3u_24mr_fuzz.yaml attaches uart_rs485. _claim_kind returns None when serial_devices is set, so the byte queue never enters the Rust USART.",
+        owner: "rust queue, python link",
+        note: "uart_rs485 is claimed. The byte queue is the Rust USART. TX bytes and baud deadlines reach the transceiver through the link callback, not a slow trip on every block.",
     },
     Site {
         step: "every block, when uart_hot",
         owner: "python",
-        note: "An unclaimed UART with serial_devices sets uart_hot. block_must_yield then sends every block through the slow callback.",
+        note: "block_must_yield still sends every block through the slow callback when an unclaimed UART needs Python. A claimed USART, including one with serial_devices, is skipped.",
     },
     Site {
         step: "straight-line block",
@@ -52,12 +52,12 @@ pub const SITES: &[Site] = &[
     Site {
         step: "pop {..,pc} / bx / blx",
         owner: "rust, if the step gate is installed",
-        note: "is_return_candidate. consume_return runs from on_native_insn, which requires step_gate. The Python backend installs that trampoline on x86_64. This spike does not, so a return block counts as slow here. test_irq_idle shows slow==0 with the gate, including bx lr.",
+        note: "is_return_candidate, including Thumb-2 ldmia/pop.w with PC. consume_return runs from on_native_insn, which requires step_gate. The Python backend installs that trampoline on x86_64. This spike does not, so a return block counts as slow here.",
     },
     Site {
-        step: "ldmia / pop.w {..,pc}",
-        owner: "python",
-        note: "sensitive() marks 0xE890 with bit 15. is_return_candidate does not. block_can_step returns false and the block takes the slow callback even with the step gate.",
+        step: "irq_policy on a wide PC pop",
+        owner: "python callback",
+        note: "When the step gate is on and irq_policy is enabled, on_native_insn calls the policy callback before the exception check. That is before_service, not a yield of the block. Devstate still runs only on the Python block path.",
     },
     Site {
         step: "NVIC entry / EXC_RETURN, no FPU",
@@ -65,14 +65,14 @@ pub const SITES: &[Site] = &[
         note: "try_enter / exception_return. Fails closed (slow callback) when fpu is set, so an F4 lazy frame still yields.",
     },
     Site {
-        step: "IRQ policy and devstate",
+        step: "WFI and devstate",
         owner: "python",
-        note: "IrqPolicy.before_service and devstate.consider_stash run inside Machine._on_block. A block that stays in consider_block never consults them. The FX3U yaml turns both on.",
+        note: "WFI, WFE, SVC, and IT are sensitive and not returns, so the block still yields. devstate.consider_stash runs only on that Python path. The wide PC-pop sample above does not cover them.",
     },
     Site {
         step: "claimed MMIO",
         owner: "rust",
-        note: "USART without serial_devices, GpioF1/Gpio without a watch, RccF1/Rcc, AdcF1, DmaF1, Tim (F4 class, also the F1 stm32_tim windows), SysTick, Dwt, bit-band, and the SCS registers scs_owner names.",
+        note: "USART including one with serial_devices, GpioF1/Gpio without a watch, RccF1/Rcc, AdcF1, DmaF1, Tim (F4 class, also the F1 stm32_tim windows), SysTick, Dwt, bit-band, and the SCS registers scs_owner names.",
     },
     Site {
         step: "DAC, flash controller, other stm32_mmio",

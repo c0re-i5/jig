@@ -152,6 +152,10 @@ impl Guest {
             step: fn_addr(bounces::on_step as *const ()),
             uart: fn_addr(bounces::on_uart as *const ()),
             redirect: fn_addr(bounces::on_redirect as *const ()),
+            // Link and policy are the RS485 and irq_policy callbacks. This
+            // guest has neither, so leaving them unset is the count of zero.
+            link: 0,
+            policy: 0,
             user,
         };
         let bind = JigBind {
@@ -420,6 +424,8 @@ fn usart_info() -> JigUsartInfo {
         tcie: 0x40,
         tx_irq: -1,
         tx_model: 0,
+        paced: 0,
+        linked: 0,
     }
 }
 

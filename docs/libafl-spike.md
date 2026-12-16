@@ -32,7 +32,7 @@ A run of eight inputs echoes each input, halts on idle, records edges, takes zer
 | Claimed GPIO (no watch), RCC, ADC, DMA, Tim, SysTick, DWT | `engine.rs` `Dev` |
 | Bit-band aliases | `write_bitband` / `bitband_locate` |
 | SCS / NVIC registers `scs_owner` names, non-FPU exception entry and return | `try_enter`, `exception_return`, `consume_return` |
-| `pop {..,pc}`, `bx`, `blx` | Rust, but only when the x86_64 step gate is installed. See below. |
+| `pop {..,pc}`, `bx`, `blx`, Thumb-2 `ldmia`/`pop.w {..,pc}` | Rust, but only when the x86_64 step gate is installed. `is_return_candidate` includes the wide PC load. |
 | Dirty SRAM restore | `restore_dirty` |
 | F1 timers | Claimed. The class is `Tim` in `stm32f4.py`, and `_claim_kind` accepts that class. The F103 irq-idle test runs TIM2 this way with `slow_trips == 0`. |
 
@@ -46,13 +46,12 @@ The callbacks are `Cbs::{slow, mmio, step, uart, redirect}`. Python installs the
 | --- | --- |
 | AFL++ persistent child restart | `forkserver.py`. This is the ~590 ms re-boot. An in-process loop does not do it. |
 | Boot, banner, or instruction-count checkpoint | `PersistentHarness.checkpoint`. Cold. Do it once, then hand the bytes to the Rust loop. |
-| FX3U USART3, the actual fuzz input | `examples/fx3u_24mr_fuzz.yaml` uses `uart_rs485` on USART3, not USART1. `_build_rs485` appends the transceiver to `serial_devices`. `_claim_kind` returns `None` for any UART with `serial_devices` or `_paced`. The byte queue stays on the Python `Uart`. |
-| Every block, once that UART is unclaimed | `_compute_hot` sets `uart_hot` when an unclaimed UART fails `_uart_needs_python` (the first check is `serial_devices`). `block_must_yield` then makes `consider_block` return the slow callback for every block. |
-| DE pin's GPIO port | `uart_rs485` calls `GpioF1.watch`. `_claim_kind` refuses a GPIO that has `_watch`, so the whole port takes the MMIO callback. |
-| `ldmia` / `pop.w {..,pc}` | `sensitive()` matches Thumb-2 `0xE890` with the PC bit. `is_return_candidate` does not. `block_can_step` returns false, and the block takes the slow callback even if the step gate is installed. |
-| `pop {..,pc}` / `bx` / `blx` without the step gate | Those encodings are return candidates, and `consume_return` handles non-FPU `EXC_RETURN`. `block_can_step` still returns false when `step_gate == 0`. The Python backend installs an x86_64 trampoline and points `step_gate` at it (`unicorn_cortexm.py` `install_fast_gate`). This spike leaves `step_gate` at 0, so a return block would count as slow here. The echo guest has no return, which is why its slow count is zero. |
+| FX3U USART3 byte queue | Claimed. `uart_rs485` still attaches a serial device, and `_claim_kind` now returns `"usart"` anyway. TX bytes and baud deadlines reach the transceiver through the link callback (`RustEngine._on_link`). That is per byte or per deadline, not a slow trip on every block. A paced transmitter does not advance TXE/TC in Rust; the link callback publishes the Python phase. |
+| Every block, when `uart_hot` | Still true for an unclaimed UART that `_uart_needs_python` flags. A claimed USART, including one with `serial_devices`, is owned, so `_compute_hot` skips it. |
+| DE pin's GPIO port | `uart_rs485` calls `GpioF1.watch`. `_claim_kind` still refuses a GPIO that has `_watch`, so that port takes the MMIO callback when the guest touches it. |
+| Return without the step gate | `pop {..,pc}`, `bx`, `blx`, and Thumb-2 `ldmia`/`pop.w {..,pc}` are return candidates. `consume_return` runs from `on_native_insn`, which requires `step_gate`. The Python backend installs that trampoline on x86_64. This spike leaves `step_gate` at 0, so a return block counts as slow here. The echo guest has no return. |
 | FPU exception entry | `try_enter` returns false when `fpu` is set. An M4F frame yields. FX3U is Cortex-M3, so this particular row is not its problem. |
-| `IrqPolicy` and devstate | `IrqPolicy.before_service` and `devstate.consider_stash` run inside `Machine._on_block`. A block that `consider_block` retires never calls them. The FX3U yaml sets `run.irq_policy` and `run.devstate`. |
+| `IrqPolicy` and devstate | Devstate still runs only inside `Machine._on_block`. `irq_policy` is sampled on a Thumb-2 PC-pop step: `on_native_insn` calls the policy callback, which runs `before_service`, when the step gate is installed and the policy is enabled. Other waits (WFI, a spin that is not a return) still yield. The FX3U yaml turns both policies on. |
 | DAC `0x40007400`, flash controller `0x40022000`, and the other `stm32_mmio` windows | Not in `_claim_kind`. Each access is the MMIO callback. `poll.py`, which satisfies a spin on an unmodeled ready bit, is Python too. Flash memory at `0x08000000` is not this window. It is ordinary RX memory. |
 | SPI / I2C with a device attached, generic `Timer`, coverage-PC collection, CmpLog, an RX feed | `_compute_hot` sets `clock_hot`, and every block yields. A bare SPI or I2C with no device does not: SPI clears `on_instructions` when it has no device, and a quiet I2C is special-cased. |
 
@@ -62,13 +61,13 @@ The "~39 blocks per exec" figure is not in this repository. The spike's `slow_bl
 
 The LibAFL loop is real, and it is the right shape. A clean in-process harness for a guest that stays on claimed peripherals is achievable now. The echo smoke is that guest: checkpoint restore, USART1 RX, idle halt, and the edge observer, with the only Python-shaped call being the one DAC read the program does on purpose.
 
-The FX3U campaign config is not that guest. Do not embed CPython on the per-exec path to paper over it. A Python call per block is the cost the forkserver already pays, and it does not add the emulator-aware feedback this work is aiming at. Use Python for the cold boot only: one checkpoint, then the Rust loop restores bytes.
+Do not embed CPython on the per-exec path. A Python call per block is the cost the forkserver already pays. Use Python for the cold boot, and for the link and policy callbacks that are already narrower than a block yield.
 
-Next, in this order:
+`#53` landed the two items that used to force every FX3U block into Python: the USART is claimed with a serial device attached, and Thumb-2 `ldmia`/`pop.w {..,pc}` is a return candidate. What is still open:
 
-1. Claim the fuzzed USART even when an RS485 transceiver is attached. Keep the byte queue and status bits in the Rust USART so `uart_hot` stays clear. Notify the host on TX if DE and baud pacing still live in Python (`call_uart` is per byte, not per block). Until this lands, every FX3U block takes the slow callback and the rest of the port does not matter.
-2. Install the step-gate trampoline in the Rust harness, the same one `install_fast_gate` builds, so `pop {..,pc}` and `bx lr` stay in `consume_return`. Then teach `is_return_candidate` / `consume_return` the Thumb-2 `ldmia`/`pop.w` with PC. Compiled epilogues use that form.
-3. Run the spike counters on the real image (it is not in this tree) and port the MMIO addresses that actually show up. DAC and the flash controller are the known sticky windows. A sticky read-back is not enough for a spin: the poll satisfier has to move with them, or the ready bit stays clear and the guest never leaves the wait.
-4. Port `IrqPolicy` into the Rust block hook. It is host policy, not a peripheral, and the FX3U yaml turns it on. A fast block skips it today, so the edges will not match the Python campaign until it runs inside `consider_block`. Devstate is the same kind of port if that yaml stays on.
+1. Install the step-gate trampoline in this harness, the same one `install_fast_gate` builds. Without it, return blocks still count as slow here even though the core can step them.
+2. The DE pin's GPIO watch still unclaims that port. An access there is an MMIO fallback. Fold the watch into the Rust GPIO model, or accept the fallback only for that port.
+3. Run the spike counters on the real image (it is not in this tree) and port the MMIO addresses that show up. DAC and the flash controller are the known sticky windows. A sticky read-back is not enough for a spin: the poll satisfier has to move with them.
+4. `irq_policy` is sampled on a wide PC-pop step through the policy callback. WFI and other non-return waits still yield, and devstate still runs only on the Python block path. Port those if the FX3U yaml keeps them on and the counters show the yield.
 
 Leave the AFL++ forkserver in place until this loop is the one a campaign runs.
