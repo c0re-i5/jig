@@ -625,6 +625,13 @@ fn claim(
             }
             Some("uart") => {
                 let index = eng.add_usart(&usart_info(region));
+                let controls = usart_controls(region);
+                let mut state = usart_zero();
+                // Python starts `_tx_quiet` clear. The first idle check sets it.
+                state.quiet = 0;
+                if !eng.load_usart(index as u32, &state, &controls, &[], &[]) {
+                    return Err(format!("load_usart rejected {}", region.name));
+                }
                 note(index, DevKind::Usart);
                 let index = index as u32;
                 uarts.push((region.name.clone(), index));
@@ -759,6 +766,52 @@ fn claim(
         }
     }
     Ok((uart_index, kinds))
+}
+
+/// Sticky USART words. Python `_parse_control_offsets` keeps `control_offsets`
+/// and always includes `cr1_offset`. BRR, CR1, CR2, CR3, and GTPR are that set
+/// on an F1 USART. An empty `controls` vector makes those stores fall through.
+fn usart_controls(region: &Region) -> Vec<JigCell> {
+    let mut offsets = Vec::new();
+    if let Some(Value::Sequence(items)) = region.config.get("control_offsets") {
+        for item in items {
+            if let Some(off) = yaml_u32(item) {
+                if !offsets.contains(&off) {
+                    offsets.push(off);
+                }
+            }
+        }
+    }
+    if offsets.is_empty() {
+        offsets.extend([0x08, 0x10, 0x14, 0x18]);
+    }
+    if let Some(cr1) = num(&region.config, "cr1_offset") {
+        if !offsets.contains(&cr1) {
+            offsets.push(cr1);
+        }
+    }
+    offsets
+        .into_iter()
+        .map(|off| JigCell { off, val: 0 })
+        .collect()
+}
+
+fn yaml_u32(item: &Value) -> Option<u32> {
+    match item {
+        Value::Number(n) => n
+            .as_u64()
+            .map(|v| v as u32)
+            .or_else(|| n.as_i64().map(|v| v as u32)),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                text.parse().ok()
+            }
+        }
+        _ => None,
+    }
 }
 
 fn usart_info(region: &Region) -> JigUsartInfo {

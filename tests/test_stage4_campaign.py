@@ -70,4 +70,5 @@ def test_standalone_rust_matches_python_cold_boot(tmp_path):
         assert f"status {status}" in line
         assert f"instructions {instructions}" in line
         assert f"pc {pc:#010x}" in line
+        assert "fallbacks 0" in line
         assert f"tx {tx.hex()}" in line or (tx == b"" and "tx -" in line)

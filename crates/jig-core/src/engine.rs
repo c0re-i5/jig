@@ -209,6 +209,9 @@ struct Tim {
     rcc_index: i32,
     cells: Cells,
     acc: u64,
+    /// Words past the 64-word cell file. Capture/compare and the rest of the
+    /// window are sticky storage, the same contract as Python ``Tim`` / ``RegFile``.
+    extra: std::collections::BTreeMap<u32, u32>,
 }
 
 struct SysTickDev {
@@ -778,6 +781,7 @@ impl Engine {
             rcc_index: info.rcc_index,
             cells: Cells::new(),
             acc: 0,
+            extra: std::collections::BTreeMap::new(),
         }));
         self.tim_index.push(index);
         index
@@ -1247,7 +1251,7 @@ impl Engine {
                 Dev::Rcc(d) => word < d.size,
                 Dev::Adc(d) => d.modeled(word),
                 Dev::Dma(d) => d.modeled(word),
-                Dev::Tim(d) => d.modeled(word),
+                Dev::Tim(d) => word < d.size,
                 Dev::Dwt(_) => true,
                 Dev::Sticky(d) => word < d.size,
                 Dev::Exti(d) => word < d.size,
@@ -1270,7 +1274,16 @@ impl Engine {
             }
             Dev::Adc(d) => d.cells.load(&filtered),
             Dev::Dma(d) => d.cells.load(&filtered),
-            Dev::Tim(d) => d.cells.load(&filtered),
+            Dev::Tim(d) => {
+                d.cells.load(&filtered);
+                d.extra.clear();
+                for cell in &filtered {
+                    let word = cell.off & !3;
+                    if word >> 2 >= 64 {
+                        d.extra.insert(word, cell.val);
+                    }
+                }
+            }
             Dev::Dwt(d) => {
                 d.cells.load(&filtered);
                 d.ctrl = d.cells.get(0);
@@ -1320,11 +1333,13 @@ impl Engine {
         if let Dev::Exti(dev) = dev {
             return copy_wide(&dev.cells, &dev.extra, dst, cap);
         }
+        if let Dev::Tim(dev) = dev {
+            return copy_wide(&dev.cells, &dev.extra, dst, cap);
+        }
         let cells = match dev {
             Dev::Gpio(d) => &d.cells,
             Dev::Adc(d) => &d.cells,
             Dev::Dma(d) => &d.cells,
-            Dev::Tim(d) => &d.cells,
             Dev::Dwt(d) => &d.cells,
             _ => return -1,
         };
@@ -3358,9 +3373,9 @@ impl Engine {
         }
     }
 
-    /// RCC or EXTI word whose Python read is unmodeled, so the poll satisfier
-    /// may rewrite it. Modeled words (CR, CFGR, EXTI IMR, ...) stay on the
-    /// plain device path.
+    /// RCC, EXTI, or timer word whose Python read is unmodeled, so the poll
+    /// satisfier may rewrite it. Modeled words (CR, CFGR, TIM CR1, ...) stay
+    /// on the plain device path.
     fn unmodeled_at(&self, addr: u32, size: u32) -> Option<usize> {
         let index = self.find_dev(addr)?;
         let base = self.devs[index].base_size().0;
@@ -3374,6 +3389,10 @@ impl Engine {
                 let word = word_of(offset, size, dev.size)?;
                 if dev.modeled(word) { None } else { Some(index) }
             }
+            Dev::Tim(dev) => {
+                let word = word_of(offset, size, dev.size)?;
+                if dev.modeled(word) { None } else { Some(index) }
+            }
             _ => None,
         }
     }
@@ -3384,6 +3403,7 @@ impl Engine {
         let value = match &self.devs[index] {
             Dev::Rcc(dev) => dev.read(offset, size)?,
             Dev::Exti(dev) => dev.read(offset, size)?,
+            Dev::Tim(dev) => dev.read(offset, size)?,
             _ => return None,
         };
         let updated = self.satisfy_sticky_read(addr, size, value, false);
@@ -3391,6 +3411,7 @@ impl Engine {
             match &mut self.devs[index] {
                 Dev::Rcc(dev) => { dev.write(offset, size, updated); }
                 Dev::Exti(dev) => { dev.write(offset, size, updated); }
+                Dev::Tim(dev) => { dev.write(offset, size, updated); }
                 _ => {}
             }
         }
@@ -3403,6 +3424,7 @@ impl Engine {
         let ok = match &mut self.devs[index] {
             Dev::Rcc(dev) => dev.write(offset, size, value),
             Dev::Exti(dev) => dev.write(offset, size, value),
+            Dev::Tim(dev) => dev.write(offset, size, value),
             _ => false,
         };
         if !ok {
@@ -5095,11 +5117,26 @@ impl Tim {
         matches!(word, 0x00 | 0x0C | 0x10 | 0x24 | 0x28 | 0x2C)
     }
 
+    fn word_value(&self, word: u32) -> u32 {
+        if word >> 2 < 64 {
+            self.cells.get(word)
+        } else {
+            self.extra.get(&word).copied().unwrap_or(0)
+        }
+    }
+
+    fn set_word(&mut self, word: u32, value: u32) {
+        if word >> 2 < 64 {
+            self.cells.set(word, value);
+        } else {
+            self.extra.insert(word, value);
+        }
+    }
+
     fn read(&self, offset: u32, size: u32) -> Option<u32> {
         let word = word_of(offset, size, self.size)?;
-        if !self.modeled(word) { return None; }
-        let mut stored = self.cells.get(word);
-        if word == 0x24 || word == 0x28 || word == 0x2C {
+        let mut stored = self.word_value(word);
+        if self.modeled(word) && matches!(word, 0x24 | 0x28 | 0x2C) {
             let mask = if self.bits32 { 0xFFFF_FFFF } else { 0xFFFF };
             stored &= mask;
         }
@@ -5108,18 +5145,17 @@ impl Tim {
 
     fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
         let Some(word) = word_of(offset, size, self.size) else { return false };
-        if !self.modeled(word) { return false; }
-        let old = self.cells.get(word);
+        let old = self.word_value(word);
         let new = insert(old, offset, size, word, value);
-        let stored = if word == 0x10 {
+        let stored = if self.modeled(word) && word == 0x10 {
             old & new
-        } else if word == 0x24 {
+        } else if self.modeled(word) && word == 0x24 {
             self.acc = 0;
             new
         } else {
             new
         };
-        self.cells.set(word, stored);
+        self.set_word(word, stored);
         true
     }
 }
@@ -5691,5 +5727,121 @@ mod tests {
         eng.irq_before(0x2002);
         assert_eq!(eng.irq.event_count(), 1);
         assert_eq!(eng.ext_pending_count, 1);
+    }
+
+    fn f1_usart(base: u32) -> Engine {
+        let mut eng = Engine::new();
+        let info = JigUsartInfo {
+            base,
+            size: 0x400,
+            data_off: 4,
+            status_off: 0,
+            tx_empty: 0x80,
+            tx_complete: 0x40,
+            rx_ready: 0x20,
+            rx_irq: 37,
+            rx_level: 1,
+            cr1_off: 0x0C,
+            txeie: 0x80,
+            tcie: 0x40,
+            tx_irq: 37,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        };
+        let index = eng.add_usart(&info);
+        let controls = [0x08u32, 0x10, 0x14, 0x18, 0x0C]
+            .into_iter()
+            .map(|off| JigCell { off, val: 0 })
+            .collect::<Vec<_>>();
+        let state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 1,
+            tc: 1,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: controls.len() as u32,
+        };
+        assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
+        eng
+    }
+
+    #[test]
+    fn usart_brr_cr_and_gtpr_read_back_without_a_fallback() {
+        // F1 USART1 and USART3. Python's control_offsets are BRR, CR2, CR3,
+        // GTPR, plus CR1. Those are the words a cold boot writes.
+        for base in [0x4001_3800u32, 0x4000_4800] {
+            let mut eng = f1_usart(base);
+            for (off, value) in [(0x08u32, 0x11u32), (0x0C, 0x22), (0x10, 0x33), (0x14, 0x44), (0x18, 0x55)] {
+                let addr = base + off;
+                assert!(matches!(eng.on_mmio_write(addr, 4, value), Effect::Done), "{addr:#x}");
+                assert_eq!(eng.on_mmio_read(addr, 4), Some(value), "{addr:#x}");
+                assert!(matches!(eng.on_mmio_write(addr + 1, 1, 0xAB), Effect::Done), "{addr:#x}");
+                assert_eq!(eng.on_mmio_read(addr, 4), Some((value & !0xFF00) | 0xAB00), "{addr:#x}");
+            }
+        }
+    }
+
+    fn f1_tim(base: u32, irq: i32, apb2: u32) -> Engine {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base,
+            size: 0x400,
+            irq,
+            bits32: 0,
+            apb2,
+            rcc_index: -1,
+        });
+        eng
+    }
+
+    #[test]
+    fn tim_capture_and_event_words_stay_in_the_core() {
+        // TIM5.EGR, TIM8.CCMR2, TIM1.CCMR1. Python's RegFile stores them.
+        let cases = [
+            (0x4000_0C00u32, 50, 0u32, 0x14u32, 0x01u32),
+            (0x4001_3400, 44, 1, 0x1C, 0x99),
+            (0x4001_2C00, 25, 1, 0x18, 0xAA),
+        ];
+        for (base, irq, apb2, off, value) in cases {
+            let mut eng = f1_tim(base, irq, apb2);
+            let addr = base + off;
+            assert!(matches!(eng.on_mmio_write(addr, 4, value), Effect::Done), "{addr:#x}");
+            assert_eq!(eng.on_mmio_read(addr, 4), Some(value), "{addr:#x}");
+            assert!(matches!(eng.on_mmio_write(addr, 2, 0x1234), Effect::Done), "{addr:#x}");
+            assert_eq!(eng.on_mmio_read(addr, 4), Some(0x1234), "{addr:#x}");
+            // A word past the 64-word cell file is still inside the window.
+            assert!(matches!(eng.on_mmio_write(base + 0x100, 4, 0x55), Effect::Done));
+            assert_eq!(eng.on_mmio_read(base + 0x100, 4), Some(0x55));
+            assert!(eng.on_mmio_read(base + 0x400, 4).is_none());
+        }
+    }
+
+    #[test]
+    fn tim_status_still_clears_and_unmodeled_words_can_be_polled() {
+        let mut eng = polled_sticky();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0C00,
+            size: 0x400,
+            irq: 50,
+            bits32: 0,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        assert!(matches!(eng.on_mmio_write(0x4000_0C10, 4, 0x1F), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4000_0C10, 4), Some(0));
+        assert!(matches!(eng.on_mmio_write(0x4000_0C00, 4, 1), Effect::Done));
+        for _ in 0..8 {
+            assert_eq!(eng.on_mmio_read(0x4000_0C00, 4), Some(1));
+        }
+        for _ in 0..7 {
+            assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(0));
+        }
+        assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(1));
+        assert!(matches!(eng.on_mmio_write(0x4000_0C14, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(0));
     }
 }

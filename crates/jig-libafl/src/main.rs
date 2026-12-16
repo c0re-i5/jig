@@ -12,6 +12,14 @@ use jig_libafl::config::load_config;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let which = args
+            .iter()
+            .find(|arg| arg.as_str() == "replay" || arg.as_str() == "fuzz")
+            .map(|arg| arg.as_str());
+        print!("{}", usage(which));
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() || (args.len() == 1 && args[0].parse::<usize>().is_ok()) {
         let n = args.first().and_then(|arg| arg.parse().ok()).unwrap_or(8);
         return match jig_libafl::run(n) {
@@ -61,6 +69,8 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut iters: Option<u64> = None;
     let mut seconds: Option<u64> = None;
+    let mut cores: usize = 1;
+    let mut stats_secs: u64 = 2;
     let mut verify = false;
     let mut index = 0;
     if let Some(first) = args.first() {
@@ -107,6 +117,24 @@ fn drive(args: &[String]) -> Result<(), String> {
                         .parse()
                         .map_err(|_| "--seconds must be an integer".to_string())?,
                 );
+                index += 2;
+            }
+            "--cores" => {
+                cores = next()?
+                    .parse()
+                    .map_err(|_| "--cores must be an integer".to_string())?;
+                if cores == 0 {
+                    return Err("--cores must be at least 1".to_string());
+                }
+                index += 2;
+            }
+            "--stats-secs" => {
+                stats_secs = next()?
+                    .parse()
+                    .map_err(|_| "--stats-secs must be an integer".to_string())?;
+                if stats_secs == 0 {
+                    return Err("--stats-secs must be at least 1".to_string());
+                }
                 index += 2;
             }
             "--verify" => {
@@ -159,7 +187,11 @@ fn drive(args: &[String]) -> Result<(), String> {
     let out = out.ok_or("fuzz needs --out <dir>")?;
     fs::create_dir_all(&out).map_err(|err| format!("cannot create {}: {err}", out.display()))?;
     let bodies: Vec<Vec<u8>> = files.into_iter().map(|(_, bytes)| bytes).collect();
-    let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, iters, seconds)?;
+    let mut options = jig_libafl::fuzz::FuzzOptions::single(iters, seconds);
+    options.cores = cores;
+    options.stats_every = std::time::Duration::from_secs(stats_secs);
+    options.reboot = Some((cfg, image));
+    let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
     println!("execs: {}", summary.execs);
     println!("exec_per_sec: {:.1}", summary.exec_per_sec);
     println!("corpus: {}", summary.corpus);
@@ -218,6 +250,35 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<Vec<_>>()
         .join("")
+}
+
+fn usage(which: Option<&str>) -> String {
+    let replay = "\
+jig-libafl replay --config <yaml> --firmware <image> --seeds <dir> [--verify]
+
+  Boot the chip, print the checkpoint, and run each seed once.
+  --verify   accepted for the differential harness; replay is the default with it
+";
+    let fuzz = "\
+jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [options]
+
+  Mutate seeds from the checkpoint. <out>/corpus, <out>/crashes, and <out>/hangs
+  are created. An existing <out>/corpus is loaded with --seeds.
+  --iters <N>         stop after N executions across all cores (default 8)
+  --seconds <S>       stop after S seconds of wall time
+  --cores <N>         worker count (default 1). Workers share <out>/corpus
+  --stats-secs <S>    progress line interval in seconds (default 2)
+";
+    let smoke = "\
+jig-libafl [N]
+
+  USART echo smoke. N is the input count (default 8).
+";
+    match which {
+        Some("replay") => format!("Usage:\n{replay}"),
+        Some("fuzz") => format!("Usage:\n{fuzz}"),
+        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}"),
+    }
 }
 
 fn format_addrs(addrs: &[u32]) -> String {
