@@ -3,8 +3,8 @@
 
 ``crates/jig-core`` is loaded as a cdylib. Unicorn's block hook, coverage
 bitmap, dirty-granule SRAM restore, NVIC/SysTick/TIM/DWT/USART clocks, the
-Cortex-M bit-band aliases, and the hot STM32F1/GD32F1 (and shared F4) MMIO
-path stay in that library. ``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0``
+Cortex-M bit-band aliases, the DAC and F1 flash-controller windows, and the
+hot STM32F1/GD32F1 (and shared F4) MMIO path stay in that library. ``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0``
 skips it as well and keeps the pure-Python block hook. A missing toolchain
 or a failed build falls back to the C block hook, then to Python.
 """
@@ -65,6 +65,8 @@ class _Config(ctypes.Structure):
         ("denom", ctypes.c_uint32),
         ("max_instructions", ctypes.c_uint64),
         ("trace_limit", ctypes.c_uint32),
+        ("poll_enabled", ctypes.c_uint32),
+        ("poll_threshold", ctypes.c_uint32),
     ]
 
 
@@ -114,6 +116,15 @@ class _Nvic(ctypes.Structure):
 
 class _Cell(ctypes.Structure):
     _fields_ = [("off", ctypes.c_uint32), ("val", ctypes.c_uint32)]
+
+
+class _PollRun(ctypes.Structure):
+    _fields_ = [
+        ("pc", ctypes.c_uint32),
+        ("addr", ctypes.c_uint32),
+        ("count", ctypes.c_uint32),
+        ("value", ctypes.c_uint32),
+    ]
 
 
 class _UsartInfo(ctypes.Structure):
@@ -393,6 +404,13 @@ def load_library():
         ("jig_core_mmio_trace_mark", [void_p, u32], None),
         ("jig_core_mmio_trace_flush", [void_p], None),
         ("jig_core_mmio_trace_count", [void_p], u64),
+        ("jig_core_add_sticky", [void_p, u32, u32], i32),
+        ("jig_core_sticky_modeled", [void_p, u32, ctypes.POINTER(u32), u32], i32),
+        ("jig_core_sticky_set_modeled", [void_p, u32, ctypes.POINTER(u32), u32], i32),
+        ("jig_core_poll_sticky", [void_p, ctypes.POINTER(_Cell), u32], i32),
+        ("jig_core_poll_runs", [void_p, ctypes.POINTER(_PollRun), u32], i32),
+        ("jig_core_poll_load", [void_p, ctypes.POINTER(_Cell), u32, ctypes.POINTER(_PollRun), u32], i32),
+        ("jig_core_set_poll_cb", [void_p, u64], None),
     ):
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -547,7 +565,9 @@ class RustEngine:
         policy = policy_t(self._on_policy)
         redirect_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         redirect = redirect_t(self._on_redirect)
-        self._callbacks.extend((slow, mmio, step, uart, link, policy, redirect))
+        poll_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+        poll = poll_t(self._on_poll)
+        self._callbacks.extend((slow, mmio, step, uart, link, policy, redirect, poll))
         self.lib.jig_core_set_callbacks(
             self.handle,
             ctypes.cast(slow, ctypes.c_void_p).value or 0,
@@ -557,6 +577,7 @@ class RustEngine:
             0,
         )
         self.lib.jig_core_set_redirect_cb(self.handle, ctypes.cast(redirect, ctypes.c_void_p).value or 0)
+        self.lib.jig_core_set_poll_cb(self.handle, ctypes.cast(poll, ctypes.c_void_p).value or 0)
         self.lib.jig_core_set_link_cb(self.handle, ctypes.cast(link, ctypes.c_void_p).value or 0)
         self.lib.jig_core_set_policy_cb(self.handle, ctypes.cast(policy, ctypes.c_void_p).value or 0)
         step_fn = getattr(machine.backend, "_step_fn_addr", 0)
@@ -610,6 +631,8 @@ class RustEngine:
         cfg.denom = (1_000_000 * clock.instructions_per_us) & 0xFFFFFFFF
         cfg.max_instructions = run.max_instructions or 0
         cfg.trace_limit = run.trace_limit & 0xFFFFFFFF
+        cfg.poll_enabled = 1 if machine.poll.enabled else 0
+        cfg.poll_threshold = int(machine.poll.threshold) & 0xFFFFFFFF
         self.lib.jig_core_config(self.handle, ctypes.byref(cfg))
 
     def _publish_halts(self, machine) -> None:
@@ -728,6 +751,8 @@ class RustEngine:
             info.size = plugin.size
             info.calib = 0
             return int(self.lib.jig_core_add_dwt(self.handle, ctypes.byref(info)))
+        if kind == "sticky":
+            return int(self.lib.jig_core_add_sticky(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
         return -1
 
     def begin_run(self) -> None:
@@ -1271,12 +1296,17 @@ class RustEngine:
                 state.cyccnt = int(plugin.cyccnt) & 0xFFFFFFFF
                 self.lib.jig_core_load_dwt(self.handle, index, ctypes.byref(state))
                 self._set_cells(plugin, index)
+            elif kind == "sticky":
+                self._set_cells(plugin, index)
+                self._load_modeled(plugin, index)
             else:
                 self._set_cells(plugin, index)
+        self._load_poll()
 
     def _flush_devices(self) -> None:
         for _kind, _plugin, index in self._devices:
             self._flush_one(index)
+        self._flush_poll()
 
     def _flush_one(self, index: int) -> None:
         for kind, plugin, dev_index in self._devices:
@@ -1310,6 +1340,9 @@ class RustEngine:
                 plugin.cyccnt = int(state.cyccnt) & 0xFFFFFFFF
             elif kind == "gpio":
                 self._apply_cells(plugin, index)
+            elif kind == "sticky":
+                self._apply_cells(plugin, index)
+                self._apply_modeled(plugin, index)
             else:
                 self._apply_cells(plugin, index)
             return
@@ -1392,6 +1425,131 @@ class RustEngine:
         plugin._seq_index = int(state.seq_index)
         plugin._armed = bool(state.armed)
         plugin._update_irq_line()
+
+    def _sticky_windows(self) -> list[tuple[int, int]]:
+        return [
+            (int(plugin.base) & 0xFFFFFFFF, int(plugin.size) & 0xFFFFFFFF)
+            for kind, plugin, _index in self._devices
+            if kind == "sticky"
+        ]
+
+    @staticmethod
+    def _in_windows(addr: int, windows: list[tuple[int, int]]) -> bool:
+        for base, size in windows:
+            if base <= addr < base + size:
+                return True
+        return False
+
+    def _load_modeled(self, plugin, index: int) -> None:
+        base = set(getattr(type(plugin), "modeled_offsets", ()))
+        extra = sorted(int(off) & 0xFFFFFFFF for off in getattr(plugin, "_modeled", ()) if int(off) not in base)
+        arr = (ctypes.c_uint32 * len(extra))(*extra) if extra else None
+        self.lib.jig_core_sticky_set_modeled(self.handle, index, arr, len(extra))
+
+    def _apply_modeled(self, plugin, index: int) -> None:
+        count = int(self.lib.jig_core_sticky_modeled(self.handle, index, None, 0))
+        modeled = set(getattr(type(plugin), "modeled_offsets", ()))
+        if count > 0:
+            arr = (ctypes.c_uint32 * count)()
+            got = int(self.lib.jig_core_sticky_modeled(self.handle, index, arr, count))
+            for slot in range(max(got, 0)):
+                modeled.add(int(arr[slot]))
+        plugin._modeled = modeled
+
+    def _load_poll(self) -> None:
+        machine = self._machine()
+        windows = self._sticky_windows()
+        if machine is None or not windows:
+            return
+        sticky_items = [
+            (int(addr) & 0xFFFFFFFF, int(value) & 0xFFFFFFFF)
+            for addr, value in machine.poll.sticky.items()
+            if self._in_windows(int(addr) & 0xFFFFFFFF, windows)
+        ]
+        run_items = []
+        for (pc, addr), run in machine.poll._runs.items():
+            addr_i = int(addr) & 0xFFFFFFFF
+            if not self._in_windows(addr_i, windows):
+                continue
+            run_items.append((int(pc) & 0xFFFFFFFE, addr_i, int(run.count) & 0xFFFFFFFF, int(run.value) & 0xFFFFFFFF))
+        sticky = (_Cell * len(sticky_items))() if sticky_items else None
+        for slot, (addr, value) in enumerate(sticky_items):
+            sticky[slot].off = addr
+            sticky[slot].val = value
+        runs = (_PollRun * len(run_items))() if run_items else None
+        for slot, (pc, addr, count, value) in enumerate(run_items):
+            runs[slot].pc = pc
+            runs[slot].addr = addr
+            runs[slot].count = count
+            runs[slot].value = value
+        self.lib.jig_core_poll_load(
+            self.handle,
+            sticky,
+            len(sticky_items),
+            runs,
+            len(run_items),
+        )
+
+    def _flush_poll(self) -> None:
+        machine = self._machine()
+        windows = self._sticky_windows()
+        if machine is None or not windows:
+            return
+        from rehost.poll import _Run
+
+        nsticky = int(self.lib.jig_core_poll_sticky(self.handle, None, 0))
+        nruns = int(self.lib.jig_core_poll_runs(self.handle, None, 0))
+        sticky_arr = (_Cell * max(nsticky, 0))()
+        run_arr = (_PollRun * max(nruns, 0))()
+        if nsticky > 0:
+            nsticky = int(self.lib.jig_core_poll_sticky(self.handle, sticky_arr, nsticky))
+        if nruns > 0:
+            nruns = int(self.lib.jig_core_poll_runs(self.handle, run_arr, nruns))
+        kept_sticky = {
+            int(addr) & 0xFFFFFFFF: int(value) & 0xFFFFFFFF
+            for addr, value in machine.poll.sticky.items()
+            if not self._in_windows(int(addr) & 0xFFFFFFFF, windows)
+        }
+        for slot in range(max(nsticky, 0)):
+            kept_sticky[int(sticky_arr[slot].off) & 0xFFFFFFFF] = int(sticky_arr[slot].val) & 0xFFFFFFFF
+        machine.poll.sticky = kept_sticky
+        kept_runs = {
+            key: run
+            for key, run in machine.poll._runs.items()
+            if not self._in_windows(int(key[1]) & 0xFFFFFFFF, windows)
+        }
+        for slot in range(max(nruns, 0)):
+            pc = int(run_arr[slot].pc) & 0xFFFFFFFE
+            addr = int(run_arr[slot].addr) & 0xFFFFFFFF
+            kept_runs[(pc, addr)] = _Run(count=int(run_arr[slot].count), value=int(run_arr[slot].value) & 0xFFFFFFFF)
+        machine.poll._runs = kept_runs
+
+    def _on_poll(self, address, size, old, new, count, _user) -> None:
+        """Log one satisfied poll the same way ``PollTracker.observe_read`` does."""
+        from rehost.poll import _Condition, _label
+
+        machine = self._machine()
+        if machine is None:
+            return
+        address = int(address) & 0xFFFFFFFF
+        size_n = int(size)
+        old_v = int(old) & 0xFFFFFFFF
+        new_v = int(new) & 0xFFFFFFFF
+        count_n = int(count)
+        region = machine._plugin_region(address, size_n if size_n in (1, 2, 4) else 1)
+        if region is None or region.peripheral is None:
+            label = f"MMIO {address & ~3:#x}"
+        else:
+            base = region.base
+            peripheral = region.peripheral
+
+            def describe(offset: int, bit: int | None, _base: int = base, _peripheral=peripheral) -> str:
+                return _peripheral.describe_access(offset - _base, bit)
+
+            label = _label(describe, address & ~3, old_v, new_v, size_n, _Condition("beq", 0, 0))
+        message = f"spinning on {label}, satisfied after {count_n} reads"
+        machine.poll.events.append(message)
+        logging.getLogger("rehost.poll").info(message)
 
     def _set_cells(self, plugin, index: int) -> None:
         cells = _cell_array(plugin)
@@ -1685,6 +1843,11 @@ def _claim_kind(plugin) -> str | None:
         return "systick"
     if name == "Dwt":
         return "dwt"
+    # DAC and the F1 flash controller are sticky unmodeled windows. The
+    # ready-bit poll for those reads lives in the core. Other ``stm32_mmio``
+    # blocks (AFIO, CAN, USB) stay in Python.
+    if name == "Mmio" and getattr(plugin, "name", "") in ("dac", "flash_if"):
+        return "sticky"
     return None
 
 
