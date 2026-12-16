@@ -160,10 +160,13 @@ impl Guest {
             step: fn_addr(bounces::on_step as *const ()),
             uart: fn_addr(bounces::on_uart as *const ()),
             redirect: fn_addr(bounces::on_redirect as *const ()),
-            // Link and policy are the RS485 and irq_policy callbacks. This
-            // guest has neither, so leaving them unset is the count of zero.
+            // Link is the RS485 deadline. irq_gate and irq_note are optional
+            // host hooks around the policy the core now samples itself.
+            // This guest enables none of them.
             link: 0,
             policy: 0,
+            irq_gate: 0,
+            irq_note: 0,
             poll: 0,
             user,
         };

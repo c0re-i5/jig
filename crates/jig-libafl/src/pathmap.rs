@@ -55,9 +55,9 @@ pub const SITES: &[Site] = &[
         note: "is_return_candidate, including Thumb-2 ldmia/pop.w with PC. consume_return runs from on_native_insn, which requires step_gate. The Python backend installs that trampoline on x86_64. This spike does not, so a return block counts as slow here.",
     },
     Site {
-        step: "irq_policy on a wide PC pop",
-        owner: "python callback",
-        note: "When the step gate is on and irq_policy is enabled, on_native_insn calls the policy callback before the exception check. That is before_service, not a yield of the block. Devstate still runs only on the Python block path.",
+        step: "irq_policy",
+        owner: "rust",
+        note: "The core samples enabled lines on a wait, including a Thumb-2 PC pop, without a Python call. gate and on_pend still run in Python once a wait is recognized. Straight-line blocks are not sampled.",
     },
     Site {
         step: "NVIC entry / EXC_RETURN, no FPU",
@@ -67,7 +67,7 @@ pub const SITES: &[Site] = &[
     Site {
         step: "WFI and devstate",
         owner: "python",
-        note: "WFI, WFE, SVC, and IT are sensitive and not returns, so the block still yields. devstate.consider_stash runs only on that Python path. The wide PC-pop sample above does not cover them.",
+        note: "WFI, WFE, SVC, and IT are sensitive and not returns, so the block still yields. The device-state schedule is the gate on that yield. It is not a per-instruction callback.",
     },
     Site {
         step: "claimed MMIO",
@@ -77,7 +77,7 @@ pub const SITES: &[Site] = &[
     Site {
         step: "DAC, flash controller, other stm32_mmio",
         owner: "python",
-        note: "dac and flash_if are sticky windows in the core, including the ready-bit poll. Other stm32_mmio blocks (AFIO, CAN, USB, and the rest) still take the mmio callback.",
+        note: "dac, flash_if, and afio are sticky in the core, and EXTI is its own device. CAN, USB, BKP, PWR, SDIO, RTC, and FSMC still take the mmio callback.",
     },
     Site {
         step: "GPIO port with a watch",

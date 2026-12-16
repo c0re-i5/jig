@@ -51,8 +51,8 @@ The callbacks are `Cbs::{slow, mmio, step, uart, redirect}`. Python installs the
 | DE pin's GPIO port | `uart_rs485` calls `GpioF1.watch`. `_claim_kind` still refuses a GPIO that has `_watch`, so that port takes the MMIO callback when the guest touches it. |
 | Return without the step gate | `pop {..,pc}`, `bx`, `blx`, and Thumb-2 `ldmia`/`pop.w {..,pc}` are return candidates. `consume_return` runs from `on_native_insn`, which requires `step_gate`. The Python backend installs that trampoline on x86_64. This spike leaves `step_gate` at 0, so a return block counts as slow here. The echo guest has no return. |
 | FPU exception entry | `try_enter` returns false when `fpu` is set. An M4F frame yields. FX3U is Cortex-M3, so this particular row is not its problem. |
-| `IrqPolicy` and devstate | Devstate still runs only inside `Machine._on_block`. `irq_policy` is sampled on a Thumb-2 PC-pop step: `on_native_insn` calls the policy callback, which runs `before_service`, when the step gate is installed and the policy is enabled. Other waits (WFI, a spin that is not a return) still yield. The FX3U yaml turns both policies on. |
-| Other `stm32_mmio` windows | `dac` and `flash_if` are sticky in the core, and the ready-bit poll for those reads lives there too. AFIO, CAN, USB, and the rest still take the MMIO callback. Flash memory at `0x08000000` is ordinary RX memory, not the flash controller. |
+| Yields and devstate | `WFI`, `WFE`, SVC, an IT block, a halt address, and the instruction cap still yield, and the policy sample for those instructions stays on the Python hook. `irq_policy` itself is sampled in the core, including on a Thumb-2 PC pop. `gate` and `on_pend` run in Python once a wait is recognized. The device-state schedule is that gate. |
+| Other `stm32_mmio` windows | `dac`, `flash_if`, and `afio` are sticky in the core, and EXTI is its own device. Unmodeled reads of those windows use the same poll. CAN, USB, BKP, PWR, SDIO, RTC, and FSMC still take the MMIO callback. Flash memory at `0x08000000` is ordinary RX memory, not the flash controller. |
 | SPI / I2C with a device attached, generic `Timer`, coverage-PC collection, CmpLog, an RX feed | `_compute_hot` sets `clock_hot`, and every block yields. A bare SPI or I2C with no device does not: SPI clears `on_instructions` when it has no device, and a quiet I2C is special-cased. |
 
 The "~39 blocks per exec" figure is not in this repository. The spike's `slow_blocks` and `mmio_addrs` are the counters to put on a real image. The in-tree irq-idle guest is zero slow blocks, so the number is a property of the firmware and of `uart_hot`, not of every exec.
@@ -63,11 +63,11 @@ The LibAFL loop is real, and it is the right shape. A clean in-process harness f
 
 Do not embed CPython on the per-exec path. A Python call per block is the cost the forkserver already pays. Use Python for the cold boot, and for the link and policy callbacks that are already narrower than a block yield.
 
-`#53` landed the two items that used to force every FX3U block into Python: the USART is claimed with a serial device attached, and Thumb-2 `ldmia`/`pop.w {..,pc}` is a return candidate. What is still open:
+`#53` claimed a USART with a serial device and made Thumb-2 `ldmia`/`pop.w {..,pc}` a return candidate. `#54` moved `dac` and `flash_if`, including the ready-bit poll, into the core. `#55` samples `irq_policy` in the core and claims AFIO, EXTI, and the F1 RCC window. What is still open:
 
 1. Install the step-gate trampoline in this harness, the same one `install_fast_gate` builds. Without it, return blocks still count as slow here even though the core can step them.
-2. The DE pin's GPIO watch still unclaims that port. An access there is an MMIO fallback. Fold the watch into the Rust GPIO model, or accept the fallback only for that port.
-3. Run the spike counters on the real image (it is not in this tree). `dac` and `flash_if` are already sticky in the core, poll included. Port the other `stm32_mmio` addresses the counters still name (AFIO, CAN, USB, and whatever the image actually touches).
-4. `irq_policy` is sampled on a wide PC-pop step through the policy callback. WFI and other non-return waits still yield, and devstate still runs only on the Python block path. Port those if the FX3U yaml keeps them on and the counters show the yield.
+2. The DE pin's GPIO watch still unclaims that port. An access there is an MMIO fallback.
+3. Run the spike counters on the real image (it is not in this tree). Port the `stm32_mmio` windows they still name: CAN, USB, BKP, PWR, SDIO, RTC, and FSMC.
+4. Devstate is the Python `gate` on a yield. WFI, SVC, and an IT block still take that path. Port the schedule if the FX3U yaml keeps it on and the counters show the yield.
 
 Leave the AFL++ forkserver in place until this loop is the one a campaign runs.
