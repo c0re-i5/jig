@@ -631,6 +631,98 @@ def test_thumb2_exc_pop_matches_python_and_stays_in_rust(monkeypatch):
     assert rust["returns"] > 256
 
 
+def test_irq_policy_samples_thumb2_pop_blocks(monkeypatch):
+    """``post_config`` still pends from a ``pop.w`` block, and at the same PC.
+
+    Stepping that block in Rust used to skip ``irq_policy.before_service``.
+    The pend then moved, and a fixed instruction budget stopped elsewhere.
+    """
+    _require_rust()
+    source = """
+        .word 0x20010000
+        .thumb_word reset
+        .zero 56
+        .thumb_word irq0
+reset:
+        movw r0, #0xE100
+        movt r0, #0xE000
+        movs r1, #1
+        str r1, [r0, #0]
+        cpsie i
+        movs r7, #50
+loop:
+        movw r0, #8
+        movt r0, #0x2000
+        ldr r0, [r0, #0]
+        add r1, sp, #0
+        subs r1, #8
+        movs r4, #1
+        str r4, [r1, #0]
+        str r0, [r1, #4]
+        mov sp, r1
+        .word 0x8010e8bd
+after:
+        subs r7, #1
+        bne loop
+        bkpt #0
+irq0:
+        movw r3, #4
+        movt r3, #0x2000
+        ldr r2, [r3, #0]
+        adds r2, #1
+        str r2, [r3, #0]
+        bx lr
+    """
+    image, labels = assemble_image(source, base=0x08000000)
+
+    def run(rust: bool) -> dict:
+        monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+        monkeypatch.setenv("JIG_NATIVE_BLOCK", "1" if rust else "0")
+        config = parse_config(
+            {
+                "name": "pop-policy",
+                "arch": "cortex-m",
+                "chip": "stm32f103",
+                "chip_config": {"sram_kb": 64, "flash_kb": 64},
+                "boot": {"mode": "vector", "vector_base": 0x08000000},
+                "run": {
+                    "execution": "block",
+                    "block_rejoin": True,
+                    "timeout_ms": 0,
+                    "max_instructions": 500,
+                    "halt_on_bkpt": True,
+                    "trace_limit": 0,
+                    "irq_policy": True,
+                },
+                "unmapped": {"action": "log", "read_default": 0, "log": False},
+            }
+        )
+        machine = Machine(config)
+        machine.load_image(image, base=0x08000000)
+        machine.boot()
+        machine.write_u32(0x20000008, labels["after"] | 1)
+        result = machine.run()
+        native = machine._native
+        return {
+            "status": result.status,
+            "pc": result.pc & ~1,
+            "instructions": result.instructions,
+            "hits": machine.read_u32(0x20000004),
+            "events": [(e["irq"], e["reason"], e["instructions"], e["pc"]) for e in machine.irq_policy.events],
+            "slow": 0 if native is None else int(getattr(native, "slow_trips", 0)),
+        }
+
+    python = run(False)
+    rust = run(True)
+    assert python["events"] == [(0, "config", 37, "0x8000066")]
+    assert rust["status"] == python["status"]
+    assert rust["pc"] == python["pc"]
+    assert rust["instructions"] == python["instructions"]
+    assert rust["hits"] == python["hits"] == 1
+    assert rust["events"] == python["events"]
+    assert rust["slow"] == 0
+
+
 def test_rs485_usart_is_claimed_and_blocks_stay_in_rust(monkeypatch):
     """USART3 with ``uart_rs485`` is a Rust USART. Straight blocks do not yield.
 

@@ -353,6 +353,7 @@ def load_library():
         ("jig_core_arm", [void_p, u32], None),
         ("jig_core_set_uart_notify", [void_p, u32], None),
         ("jig_core_set_link_cb", [void_p, u64], None),
+        ("jig_core_set_policy_cb", [void_p, u64], None),
         ("jig_core_pend_irq", [void_p, u32], None),
         ("jig_core_set_redirect_cb", [void_p, u64], None),
         ("jig_core_step_hook", [], u64),
@@ -542,9 +543,11 @@ class RustEngine:
         uart = uart_t(self._on_uart)
         link_t = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         link = link_t(self._on_link)
+        policy_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
+        policy = policy_t(self._on_policy)
         redirect_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         redirect = redirect_t(self._on_redirect)
-        self._callbacks.extend((slow, mmio, step, uart, link, redirect))
+        self._callbacks.extend((slow, mmio, step, uart, link, policy, redirect))
         self.lib.jig_core_set_callbacks(
             self.handle,
             ctypes.cast(slow, ctypes.c_void_p).value or 0,
@@ -555,6 +558,7 @@ class RustEngine:
         )
         self.lib.jig_core_set_redirect_cb(self.handle, ctypes.cast(redirect, ctypes.c_void_p).value or 0)
         self.lib.jig_core_set_link_cb(self.handle, ctypes.cast(link, ctypes.c_void_p).value or 0)
+        self.lib.jig_core_set_policy_cb(self.handle, ctypes.cast(policy, ctypes.c_void_p).value or 0)
         step_fn = getattr(machine.backend, "_step_fn_addr", 0)
         if step_fn:
             hook = int(self.lib.jig_core_step_hook())
@@ -1025,6 +1029,23 @@ class RustEngine:
         machine = self._machine()
         if machine is not None:
             self._refresh_retire(machine)
+
+    def _on_policy(self, address, _user) -> None:
+        """Sample ``irq_policy`` on a Thumb-2 PC-pop block.
+
+        Those blocks used to yield into ``Machine._on_code``. ``post_config``
+        pends on that hook, so skipping it moves a boot checkpoint. The NVIC
+        image is published first (enables live in the Rust shadow) and any
+        pend is loaded back before this instruction's exception check.
+        """
+        machine = self._machine()
+        if machine is None or not machine.irq_policy.enabled:
+            return
+        cpu = self._pull_cpu()
+        machine._instructions = int(cpu.instructions)
+        self._flush_nvic(machine)
+        machine.irq_policy.before_service(machine, int(address) & ~1)
+        self._load_nvic(machine)
 
     def _on_link(self, index, steps, cycles, _user) -> int:
         """Deliver owed time and new TX bytes to a claimed UART's serial device.

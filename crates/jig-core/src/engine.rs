@@ -41,6 +41,7 @@ pub struct Cbs {
     pub uart: u64,
     pub redirect: u64,
     pub link: u64,
+    pub policy: u64,
     pub user: *mut c_void,
 }
 
@@ -375,6 +376,9 @@ pub struct Engine {
     idle_uart: Option<usize>,
     pub idle_halted: bool,
     stepping: bool,
+    /// This stepped block contains a Thumb-2 PC pop, so it used to run the
+    /// Python instruction hook. `irq_policy` samples those instructions.
+    step_policy: bool,
     pub exc_entries: u64,
     pub exc_returns: u64,
     pub fault_text: String,
@@ -384,7 +388,16 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
-            cbs: Cbs { slow: 0, mmio: 0, step: 0, uart: 0, redirect: 0, link: 0, user: std::ptr::null_mut() },
+            cbs: Cbs {
+                slow: 0,
+                mmio: 0,
+                step: 0,
+                uart: 0,
+                redirect: 0,
+                link: 0,
+                policy: 0,
+                user: std::ptr::null_mut(),
+            },
             uc: 0,
             mem_read: 0,
             mem_write: 0,
@@ -482,6 +495,7 @@ impl Engine {
             idle_uart: None,
             idle_halted: false,
             stepping: false,
+            step_policy: false,
             exc_entries: 0,
             exc_returns: 0,
             fault_text: String::new(),
@@ -1337,10 +1351,13 @@ impl Engine {
         if needs {
             // A finite retire budget belongs to a Python watcher. Stepping
             // here would count those instructions without calling it.
-            if self.retire_budget == UNLIM && !self.shadow_stale && self.block_can_step(n, &offs, &lens) {
-                self.clear_step();
-                self.arm_step();
-                return false;
+            if self.retire_budget == UNLIM && !self.shadow_stale {
+                if let Some(wide) = self.block_can_step(n, &offs, &lens) {
+                    self.step_policy = wide;
+                    self.clear_step();
+                    self.arm_step();
+                    return false;
+                }
             }
             return true;
         }
@@ -1452,15 +1469,20 @@ impl Engine {
         }
     }
 
-    fn block_can_step(&self, n: u32, pcs: &[u32; MAX_INSNS], lens: &[u16; MAX_INSNS]) -> bool {
+    /// `Some(wide)` when every sensitive instruction is a return.
+    /// `wide` is set when one of them is a Thumb-2 `ldmia`/`pop.w` with PC.
+    /// Those blocks used to yield, which is where `irq_policy` samples
+    /// `post_config`. Classic `bx`/`pop {pc}` blocks were already stepped.
+    fn block_can_step(&self, n: u32, pcs: &[u32; MAX_INSNS], lens: &[u16; MAX_INSNS]) -> Option<bool> {
         if self.step_gate == 0 || self.fpu || self.reg_r0 == 0 || self.reg_lr == 0 || self.reg_control == 0 {
-            return false;
+            return None;
         }
         let mut any = false;
+        let mut wide = false;
         for i in 0..n as usize {
             let pc = pcs[i];
             let size = lens[i] as u32;
-            let Some(first) = self.read_u16(pc) else { return false };
+            let Some(first) = self.read_u16(pc) else { return None };
             let (second, has_second) = if size >= 4 {
                 (self.read_u16(pc.wrapping_add(2)).unwrap_or(0), true)
             } else {
@@ -1471,11 +1493,14 @@ impl Engine {
             }
             if is_return_candidate(first, has_second, second) {
                 any = true;
+                if is_wide_pc_load(first, has_second, second) {
+                    wide = true;
+                }
                 continue;
             }
-            return false;
+            return None;
         }
-        any
+        if any { Some(wide) } else { None }
     }
 
     pub fn on_native_insn(&mut self, addr: u32, size: u32) {
@@ -1498,6 +1523,12 @@ impl Engine {
             self.disarm_step();
             self.call_slow(addr as u64, size);
             return;
+        }
+        // A Thumb-2 PC pop used to take the Python instruction hook, which
+        // is where irq_policy's post_config pend is sampled. Do that before
+        // the clock and the exception check, matching Machine._on_code.
+        if self.step_policy {
+            self.call_policy(addr);
         }
         let snap = self.snap_clocks();
         let cycles = self.take_cycles(1);
@@ -1998,9 +2029,18 @@ impl Engine {
 
     fn disarm_step(&mut self) {
         self.stepping = false;
+        self.step_policy = false;
         if self.step_gate != 0 {
             unsafe { *(self.step_gate as *mut u8) = 0 };
         }
+    }
+
+    fn call_policy(&self, addr: u32) {
+        if self.cbs.policy == 0 {
+            return;
+        }
+        let policy: super::PolicyFn = unsafe { std::mem::transmute(self.cbs.policy) };
+        unsafe { policy(addr, self.cbs.user) };
     }
 
     fn emu_stop(&self) {
@@ -3618,6 +3658,10 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
     true
 }
 
+fn is_wide_pc_load(first: u16, has_second: bool, second: u16) -> bool {
+    has_second && first & 0xFFD0 == 0xE890 && second & (1 << 15) != 0
+}
+
 fn is_return_candidate(first: u16, has_second: bool, second: u16) -> bool {
     if first & 0xFF87 == 0x4700 || first & 0xFF87 == 0x4780 || first & 0xFF87 == 0x4687 {
         return true;
@@ -3626,7 +3670,7 @@ fn is_return_candidate(first: u16, has_second: bool, second: u16) -> bool {
         return true;
     }
     // Thumb-2 LDMIA / POP.W with PC. `sensitive` already flags these.
-    has_second && first & 0xFFD0 == 0xE890 && second & (1 << 15) != 0
+    is_wide_pc_load(first, has_second, second)
 }
 
 fn looks_like_exc_return(value: u32) -> bool {

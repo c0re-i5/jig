@@ -28,6 +28,8 @@ type UartFn = unsafe extern "C" fn(u32, *mut c_void);
 /// `(index, steps, cycles, user) -> (due_steps << 32) | due_cycles`.
 /// `u32::MAX` in either half means that unit has no deadline.
 type LinkFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void) -> u64;
+/// Address of a stepped instruction whose block used to enter Python.
+type PolicyFn = unsafe extern "C" fn(u32, *mut c_void);
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
 
@@ -511,6 +513,12 @@ pub extern "C" fn jig_core_set_uart_notify(eng: *mut Engine, enabled: u32) {
 pub extern "C" fn jig_core_set_link_cb(eng: *mut Engine, cb: u64) {
     let Some(eng) = engine(eng) else { return };
     eng.cbs.link = cb;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_policy_cb(eng: *mut Engine, cb: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.policy = cb;
 }
 
 #[no_mangle]
