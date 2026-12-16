@@ -653,6 +653,7 @@ dependencies = [
  "libafl_bolts",
  "libafl_derive",
  "libc",
+ "serde",
  "serde_yaml",
 ]
 

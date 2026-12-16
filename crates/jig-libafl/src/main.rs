@@ -71,6 +71,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut seconds: Option<u64> = None;
     let mut cores: usize = 1;
     let mut stats_secs: u64 = 2;
+    let mut cmplog = true;
     let mut verify = false;
     let mut index = 0;
     if let Some(first) = args.first() {
@@ -141,6 +142,14 @@ fn drive(args: &[String]) -> Result<(), String> {
                 verify = true;
                 index += 1;
             }
+            "--cmplog" => {
+                cmplog = true;
+                index += 1;
+            }
+            "--no-cmplog" => {
+                cmplog = false;
+                index += 1;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -190,6 +199,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut options = jig_libafl::fuzz::FuzzOptions::single(iters, seconds);
     options.cores = cores;
     options.stats_every = std::time::Duration::from_secs(stats_secs);
+    options.cmplog = cmplog;
     options.reboot = Some((cfg, image));
     let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
     println!("execs: {}", summary.execs);
@@ -198,6 +208,8 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("coverage: {}", summary.coverage);
     println!("crashes: {}", summary.crashes);
     println!("hangs: {}", summary.hangs);
+    println!("cmplog: {}", if summary.cmplog { "on" } else { "off" });
+    println!("cmplog_entries: {}", summary.cmplog_entries);
     Ok(())
 }
 
@@ -268,6 +280,9 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
   --seconds <S>       stop after S seconds of wall time
   --cores <N>         worker count (default 1). Workers share <out>/corpus
   --stats-secs <S>    progress line interval in seconds (default 2)
+  --cmplog            trace Thumb compares on the scheduled input, then
+                      input-to-state before havoc (default)
+  --no-cmplog         havoc only, for an A/B run at full execution speed
 ";
     let smoke = "\
 jig-libafl [N]

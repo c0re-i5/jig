@@ -16,6 +16,7 @@ pub const UC_PROT_READ: u32 = 1;
 pub const UC_PROT_WRITE: u32 = 2;
 pub const UC_PROT_EXEC: u32 = 4;
 
+pub const UC_HOOK_CODE: i32 = 1 << 2;
 pub const UC_HOOK_BLOCK: i32 = 1 << 3;
 pub const UC_HOOK_MEM_READ: i32 = 1 << 10;
 pub const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
@@ -28,6 +29,8 @@ pub const UC_MEM_FETCH_UNMAPPED: i32 = 21;
 
 pub const UC_CPU_ARM_CORTEX_M3: i32 = 8;
 pub const UC_CTL_CPU_MODEL: u32 = 7;
+/// `UC_CTL_TB_FLUSH`. Three controls after `UC_CTL_CPU_MODEL`.
+pub const UC_CTL_TB_FLUSH: u32 = 10;
 pub const UC_CTL_IO_WRITE: u32 = 1;
 
 pub const UC_ARM_REG_R0: u32 = 66;
@@ -45,6 +48,12 @@ pub const UC_ARM_REG_FAULTMASK: u32 = 126;
 /// `UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1)` from unicorn.h.
 pub const fn ctl_set_cpu_model() -> u32 {
     UC_CTL_CPU_MODEL | (1 << 26) | (UC_CTL_IO_WRITE << 30)
+}
+
+/// `uc_ctl_flush_tb`: drop translated blocks so a code hook added or removed
+/// after the first execution is actually compiled in.
+pub const fn ctl_flush_tb() -> u32 {
+    UC_CTL_TB_FLUSH | (UC_CTL_IO_WRITE << 30)
 }
 
 extern "C" {
@@ -70,6 +79,7 @@ extern "C" {
         end: u64,
         ...
     ) -> u32;
+    pub fn uc_hook_del(uc: *mut c_void, hh: u64) -> u32;
     pub fn uc_ctl(uc: *mut c_void, control: u32, ...) -> u32;
 }
 

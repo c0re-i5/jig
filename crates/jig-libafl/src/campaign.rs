@@ -17,10 +17,11 @@ use jig_core::{
 };
 use serde_yaml::Value;
 
+use crate::cmplog::{self, CmpTrace, LoggedCmp};
 use crate::config::{perm_uc, MachineConfig, Region};
 use crate::unicorn_ffi::{
-    self, check, uc_close, uc_emu_start, uc_mem_map, uc_mem_protect, uc_mem_read, uc_mem_write,
-    uc_open, uc_query, uc_reg_read, uc_reg_write,
+    self, check, uc_close, uc_emu_start, uc_hook_add, uc_hook_del, uc_mem_map, uc_mem_protect,
+    uc_mem_read, uc_mem_write, uc_open, uc_query, uc_reg_read, uc_reg_write,
 };
 use crate::MAP_SIZE;
 
@@ -122,6 +123,8 @@ pub struct Campaign {
     poll_threshold: u32,
     hang_on_limit: bool,
     crash_pcs: Vec<u32>,
+    /// Non-zero while a tracing pass holds `UC_HOOK_CODE`. Havoc leaves this at 0.
+    cmp_hook: u64,
     pub boot: BootReport,
 }
 
@@ -332,6 +335,7 @@ impl Campaign {
             poll_threshold: config.poll.threshold.max(2),
             hang_on_limit,
             crash_pcs,
+            cmp_hook: 0,
             boot: BootReport {
                 checkpoint_pc: 0,
                 boot_instructions: 0,
@@ -399,6 +403,23 @@ impl Campaign {
         Ok(campaign)
     }
 
+    /// True only during [`Campaign::exec_traced`], while the code hook is installed.
+    pub fn cmp_hook_installed(&self) -> bool {
+        self.cmp_hook != 0
+    }
+
+    /// One traced replay. The Thumb code hook is installed for this call and
+    /// removed before it returns, including when execution fails.
+    pub fn exec_traced(&mut self, input: &[u8]) -> Result<(SeedReport, Vec<LoggedCmp>), String> {
+        let mut trace = CmpTrace::default();
+        let trace_ptr = &mut trace as *mut CmpTrace;
+        self.install_cmp_hook(trace_ptr)?;
+        let result = self.exec_one(input);
+        self.remove_cmp_hook();
+        result.map(|report| (report, trace.take()))
+    }
+
+    /// Normal execution. No per-instruction hook is installed on this path.
     pub fn exec_one(&mut self, input: &[u8]) -> Result<SeedReport, String> {
         let started = Instant::now();
         self.restore()?;
@@ -468,6 +489,48 @@ impl Campaign {
 
     pub fn edge_ptr(&mut self) -> *mut u8 {
         self.edges.as_mut_ptr()
+    }
+
+    fn install_cmp_hook(&mut self, trace: *mut CmpTrace) -> Result<(), String> {
+        self.remove_cmp_hook();
+        let mut handle = 0u64;
+        let callback = cmplog::on_cmp_code as *const () as *mut c_void;
+        let status = unsafe {
+            uc_hook_add(
+                self.uc,
+                &mut handle,
+                unicorn_ffi::UC_HOOK_CODE,
+                callback,
+                trace.cast(),
+                1,
+                0,
+            )
+        };
+        if status != unicorn_ffi::UC_ERR_OK || handle == 0 {
+            return Err(format!("uc_hook_add rejected the compare hook ({status})"));
+        }
+        self.cmp_hook = handle;
+        self.flush_translations();
+        Ok(())
+    }
+
+    fn remove_cmp_hook(&mut self) {
+        if self.cmp_hook == 0 || self.uc.is_null() {
+            self.cmp_hook = 0;
+            return;
+        }
+        unsafe { uc_hook_del(self.uc, self.cmp_hook) };
+        self.cmp_hook = 0;
+        // Translated blocks from the trace still call the code hook until
+        // they are dropped. Havoc must not keep that hook.
+        self.flush_translations();
+    }
+
+    fn flush_translations(&self) {
+        if self.uc.is_null() {
+            return;
+        }
+        unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb()) };
     }
 
     fn execute(
@@ -588,6 +651,7 @@ impl Campaign {
 
 impl Drop for Campaign {
     fn drop(&mut self) {
+        self.remove_cmp_hook();
         if !self.uc.is_null() {
             unsafe { uc_close(self.uc) };
             self.uc = std::ptr::null_mut();
