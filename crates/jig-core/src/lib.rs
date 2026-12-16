@@ -10,6 +10,7 @@
 
 mod engine;
 mod mmio_trace;
+mod poll;
 
 use engine::{Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
@@ -32,6 +33,16 @@ type LinkFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void) -> u64;
 type PolicyFn = unsafe extern "C" fn(u32, *mut c_void);
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
+pub type PollFn = unsafe extern "C" fn(u32, u32, u32, u32, u32, *mut c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JigPollRun {
+    pub pc: u32,
+    pub addr: u32,
+    pub count: u32,
+    pub value: u32,
+}
 
 #[repr(C)]
 pub struct JigBind {
@@ -68,6 +79,8 @@ pub struct JigConfig {
     pub denom: u32,
     pub max_instructions: u64,
     pub trace_limit: u32,
+    pub poll_enabled: u32,
+    pub poll_threshold: u32,
 }
 
 #[repr(C)]
@@ -824,6 +837,73 @@ pub extern "C" fn jig_core_mmio_trace_count(eng: *mut Engine) -> u64 {
 pub extern "C" fn jig_core_note_it_clear(eng: *mut Engine) {
     let Some(eng) = engine(eng) else { return };
     eng.clear_itstate();
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_sticky(eng: *mut Engine, base: u32, size: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    match eng.add_sticky(base, size) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_sticky_modeled(eng: *mut Engine, index: u32, dst: *mut u32, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.sticky_modeled(index, dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_sticky_set_modeled(eng: *mut Engine, index: u32, src: *const u32, n: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let offs = if n == 0 || src.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(src, n as usize) }
+    };
+    if eng.sticky_set_modeled(index, offs) { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_poll_sticky(eng: *mut Engine, dst: *mut JigCell, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.poll_sticky_copy(dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_poll_runs(eng: *mut Engine, dst: *mut JigPollRun, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    eng.poll_runs_copy(dst, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_poll_load(
+    eng: *mut Engine,
+    sticky: *const JigCell,
+    nsticky: u32,
+    runs: *const JigPollRun,
+    nruns: u32,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let sticky = if nsticky == 0 || sticky.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(sticky, nsticky as usize) }
+    };
+    let runs = if nruns == 0 || runs.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(runs, nruns as usize) }
+    };
+    eng.poll_load(sticky, runs);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_set_poll_cb(eng: *mut Engine, cb: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.poll = cb;
 }
 
 fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u32, size: *mut u32, value: *mut u32) {
