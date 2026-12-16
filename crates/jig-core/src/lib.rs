@@ -9,6 +9,7 @@
 //! bytes a run touched, the same contract as the C hook.
 
 mod engine;
+mod irqpolicy;
 mod mmio_trace;
 mod poll;
 
@@ -31,6 +32,10 @@ type UartFn = unsafe extern "C" fn(u32, *mut c_void);
 type LinkFn = unsafe extern "C" fn(u32, u32, u32, *mut c_void) -> u64;
 /// Address of a stepped instruction whose block used to enter Python.
 type PolicyFn = unsafe extern "C" fn(u32, *mut c_void);
+/// `(instructions, user) -> 0` skips the pend the wait would otherwise take.
+pub type IrqGateFn = unsafe extern "C" fn(u64, *mut c_void) -> u32;
+/// `(irq, reason, instructions, pc, user)` after a pend.
+pub type IrqNoteFn = unsafe extern "C" fn(u32, u32, u64, u32, *mut c_void);
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
 pub type PollFn = unsafe extern "C" fn(u32, u32, u32, u32, u32, *mut c_void);
@@ -906,6 +911,85 @@ pub extern "C" fn jig_core_set_poll_cb(eng: *mut Engine, cb: u64) {
     eng.cbs.poll = cb;
 }
 
+#[no_mangle]
+pub extern "C" fn jig_core_set_irq_hooks(eng: *mut Engine, gate: u64, note: u64) {
+    let Some(eng) = engine(eng) else { return };
+    eng.cbs.irq_gate = gate;
+    eng.cbs.irq_note = note;
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_irq_load(
+    eng: *mut Engine,
+    lines: *const irqpolicy::JigIrqLine,
+    nlines: u32,
+    hits: *const irqpolicy::JigIrqHit,
+    nhits: u32,
+    events: *const irqpolicy::JigIrqEvent,
+    nevents: u32,
+    enabled: u32,
+    idle_hits: u32,
+    post_config: u32,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let lines = if nlines == 0 || lines.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(lines, nlines as usize) }
+    };
+    let hits = if nhits == 0 || hits.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(hits, nhits as usize) }
+    };
+    let events = if nevents == 0 || events.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(events, nevents as usize) }
+    };
+    eng.irq_load(lines, hits, events, enabled, idle_hits, post_config);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_irq_lines(eng: *mut Engine, dst: *mut irqpolicy::JigIrqLine, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if dst.is_null() {
+        return eng.irq.line_count() as i32;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    eng.irq.copy_lines(out) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_irq_hits(eng: *mut Engine, dst: *mut irqpolicy::JigIrqHit, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if dst.is_null() {
+        return eng.irq.hit_count() as i32;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    eng.irq.copy_hits(out) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_irq_events(eng: *mut Engine, dst: *mut irqpolicy::JigIrqEvent, cap: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if dst.is_null() {
+        return eng.irq.event_count() as i32;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    eng.irq.copy_events(out) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_exti(eng: *mut Engine, base: u32, size: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    match eng.add_exti(base, size) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
 fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u32, size: *mut u32, value: *mut u32) {
     unsafe {
         if !addr.is_null() { *addr = item.addr; }
@@ -924,6 +1008,6 @@ fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u3
 #[allow(dead_code)]
 fn _abi_types(
     _: MemRead, _: MemWrite, _: RegRead, _: RegWrite, _: HookAdd, _: SlowFn, _: StepFn, _: MimoFn, _: UartFn, _: StopFn,
-    _: RedirectFn,
+    _: RedirectFn, _: IrqGateFn, _: IrqNoteFn, _: PolicyFn,
 ) {
 }
