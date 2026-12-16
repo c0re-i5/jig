@@ -1,6 +1,26 @@
 [workspace]
 resolver = "2"
-members = ["crates/jig-core", "crates/jig"]
+members = ["crates/jig-core", "crates/jig", "crates/jig-libafl"]
+
+# The release profile above is the one the Python loader has always used for
+# the jig-core cdylib. libafl is large; compiling it at codegen-units = 1
+# only stretches the workspace release build. The spike binary does not need
+# that profile.
+[profile.release.package.jig-libafl]
+opt-level = 2
+codegen-units = 16
+
+[profile.release.package.libafl]
+opt-level = 2
+codegen-units = 16
+
+[profile.release.package.libafl_bolts]
+opt-level = 2
+codegen-units = 16
+
+[profile.release.package.libafl_derive]
+opt-level = 2
+codegen-units = 16
 
 # Shared with the cdylib. Release builds of jig-core keep the same profile
 # the Python loader has always used.

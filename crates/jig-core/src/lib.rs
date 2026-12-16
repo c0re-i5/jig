@@ -13,7 +13,7 @@ mod irqpolicy;
 mod mmio_trace;
 mod poll;
 
-use engine::{Engine, TraceItem};
+pub use engine::{Cbs, Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
 
 type MemRead = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> u32;

@@ -5047,7 +5047,7 @@ impl Sticky {
 }
 
 pub fn step_hook_addr() -> u64 {
-    on_step as usize as u64
+    on_step as *const () as usize as u64
 }
 
 /// Indexes whose hit count changed this execution.

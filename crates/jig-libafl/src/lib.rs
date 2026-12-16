@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: MIT */
+//! LibAFL spike over `jig-core`.
+//!
+//! The AFL++ forkserver and `jig-emu fuzz` stay as they are. This crate asks
+//! one question: can a Rust process restore a checkpoint, feed USART1, run to
+//! the idle halt, and hand the edge map to a LibAFL observer without a
+//! forkserver. `docs/libafl-spike.md` is the answer, including what on that
+//! path is still Python.
+
+mod bounces;
+mod guest;
+mod image;
+pub mod pathmap;
+pub mod smoke;
+mod unicorn_ffi;
+
+pub use guest::{ExecReport, Guest, MAP_SIZE};
+pub use image::DAC_CR;
+pub use smoke::{run, SmokeSummary};
