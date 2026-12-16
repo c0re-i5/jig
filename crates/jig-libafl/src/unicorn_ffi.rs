@@ -21,6 +21,10 @@ pub const UC_HOOK_MEM_READ: i32 = 1 << 10;
 pub const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
 
 pub const UC_ERR_OK: u32 = 0;
+pub const UC_QUERY_TIMEOUT: u32 = 4;
+pub const UC_HOOK_INTR: i32 = 1;
+pub const UC_HOOK_MEM_UNMAPPED: i32 = 112;
+pub const UC_MEM_FETCH_UNMAPPED: i32 = 21;
 
 pub const UC_CPU_ARM_CORTEX_M3: i32 = 8;
 pub const UC_CTL_CPU_MODEL: u32 = 7;
@@ -54,6 +58,8 @@ extern "C" {
     pub fn uc_emu_start(uc: *mut c_void, begin: u64, until: u64, timeout: u64, count: usize)
         -> u32;
     pub fn uc_emu_stop(uc: *mut c_void) -> u32;
+    pub fn uc_mem_protect(uc: *mut c_void, address: u64, size: usize, perms: u32) -> u32;
+    pub fn uc_query(uc: *mut c_void, query: u32, result: *mut usize) -> u32;
     pub fn uc_hook_add(
         uc: *mut c_void,
         hh: *mut u64,

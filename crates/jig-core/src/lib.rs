@@ -8,11 +8,13 @@
 //! the bridge registered. ``jig_core_collect_dirty`` lists the coverage
 //! bytes a run touched, the same contract as the C hook.
 
+mod boot;
 mod engine;
 mod irqpolicy;
 mod mmio_trace;
 mod poll;
 
+pub use boot::StepGate;
 pub use engine::{Cbs, Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
 

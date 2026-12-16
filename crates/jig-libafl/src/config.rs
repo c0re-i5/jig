@@ -1,0 +1,1818 @@
+/* SPDX-License-Identifier: MIT */
+//! Campaign YAML, with the same keys and defaults as `rehost.config`.
+//!
+//! `firmware` and `uart_links` are accepted here so a standalone binary can
+//! name its image and its extra UART links. Python's loader does not know
+//! those two keys; pass the image with `--firmware` when the file is shared.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_yaml::Value;
+
+const ADDRESS_SPACE: u64 = 0x1_0000_0000;
+const MAX_FUZZ_BUFFER: i64 = 16 * 1024 * 1024;
+const FLASH: u32 = 0x0800_0000;
+const SYSTEM_F1: u32 = 0x1FFF_F000;
+const SRAM: u32 = 0x2000_0000;
+const BITBAND_SRAM: u32 = 0x2200_0000;
+const BITBAND_PERIPH: u32 = 0x4200_0000;
+
+const TOP_KEYS: &[&str] = &[
+    "name",
+    "arch",
+    "endian",
+    "description",
+    "memory",
+    "boot",
+    "run",
+    "unmapped",
+    "fuzz",
+    "load",
+    "chip",
+    "chip_config",
+    "cpu",
+    "clock",
+    "poll",
+    "pins",
+    "devices",
+    "firmware",
+    "uart_links",
+];
+const REGION_KEYS: &[&str] = &[
+    "name",
+    "base",
+    "size",
+    "perms",
+    "peripheral",
+    "config",
+    "mmio",
+    "read_default",
+    "save",
+];
+const BOOT_KEYS: &[&str] = &["mode", "vector_base", "sp", "entry"];
+const RUN_KEYS: &[&str] = &[
+    "timeout_ms",
+    "max_instructions",
+    "halt_on_bkpt",
+    "halt_on_reset",
+    "max_resets",
+    "halt_addresses",
+    "trace_limit",
+    "mmio_trace",
+    "collect_coverage",
+    "svc_nop",
+    "block_rejoin",
+    "execution",
+    "regmodel",
+    "regmodel_online",
+    "irq_policy",
+    "dma_policy",
+    "devstate",
+];
+const CLOCK_KEYS: &[&str] = &[
+    "cycles_per_instruction",
+    "virtual_us",
+    "cpu_hz",
+    "instructions_per_us",
+    "hold_in_handler",
+];
+const POLL_KEYS: &[&str] = &["enabled", "threshold"];
+const CHIP_KEYS: &[&str] = &[
+    "hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode",
+];
+const FUZZ_KEYS: &[&str] = &[
+    "mode",
+    "buffer",
+    "uart",
+    "crash_addresses",
+    "checkpoint",
+    "exec",
+    "hang_on_limit",
+];
+const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
+const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
+const CHECKPOINT_KEYS: &[&str] = &[
+    "mode",
+    "idle_instructions",
+    "max_instructions",
+    "contains",
+    "instructions",
+];
+const EXEC_KEYS: &[&str] = &["max_instructions", "timeout_ms", "idle_instructions"];
+const LOAD_KEYS: &[&str] = &["base"];
+const UNMAPPED_KEYS: &[&str] = &["action", "read_default", "log"];
+const CPUS: &[&str] = &[
+    "cortex-m0",
+    "cortex-m3",
+    "cortex-m4",
+    "cortex-m4f",
+    "cortex-m7",
+    "cortex-m33",
+];
+
+#[derive(Clone, Debug)]
+pub struct MachineConfig {
+    pub name: String,
+    pub arch: String,
+    pub description: String,
+    pub endian: String,
+    pub cpu: Option<String>,
+    pub chip: Option<String>,
+    pub firmware: Option<String>,
+    pub uart_links: usize,
+    pub memory: Vec<Region>,
+    pub boot: BootConfig,
+    pub run: RunConfig,
+    pub unmapped: UnmappedConfig,
+    pub fuzz: Option<FuzzConfig>,
+    pub load_base: u32,
+    pub clock: ClockConfig,
+    pub poll: PollConfig,
+    pub seeds: Vec<(u32, Vec<u8>)>,
+    pub devices: Vec<Device>,
+    /// GPIO ports an RS485 DE or /RE pin watches. Python leaves those unclaimed.
+    pub watched_gpio: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub name: String,
+    pub base: u32,
+    pub size: u32,
+    pub perms: String,
+    pub peripheral: Option<String>,
+    pub config: BTreeMap<String, Value>,
+    pub read_default: u32,
+    pub save: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BootConfig {
+    pub mode: String,
+    pub vector_base: u32,
+    pub sp: Option<u32>,
+    pub entry: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub timeout_ms: i64,
+    pub max_instructions: i64,
+    pub halt_on_bkpt: bool,
+    pub halt_on_reset: bool,
+    pub max_resets: i64,
+    pub halt_addresses: Vec<u32>,
+    pub trace_limit: i64,
+    pub collect_coverage: bool,
+    pub execution: String,
+    pub block_rejoin: bool,
+    pub irq_policy: bool,
+    pub dma_policy: bool,
+    pub devstate: bool,
+    pub mmio_trace: Option<String>,
+    pub regmodel: Option<String>,
+    pub regmodel_online: bool,
+    pub svc_nop: BTreeSet<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnmappedConfig {
+    pub action: String,
+    pub read_default: u32,
+    pub log: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClockConfig {
+    pub cycles_per_instruction: u32,
+    pub virtual_us: bool,
+    pub cpu_hz: u32,
+    pub instructions_per_us: u32,
+    pub hold_in_handler: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PollConfig {
+    pub enabled: bool,
+    pub threshold: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FuzzConfig {
+    pub mode: String,
+    pub uart_name: Option<String>,
+    pub uart_max: Option<usize>,
+    pub buffer_address: Option<u32>,
+    pub buffer_max: Option<usize>,
+    pub buffer_length: Option<u32>,
+    pub crash_addresses: Vec<u32>,
+    pub checkpoint_mode: String,
+    pub checkpoint_instructions: Option<u64>,
+    pub checkpoint_idle: Option<u64>,
+    pub checkpoint_max: Option<u64>,
+    pub checkpoint_contains: Option<String>,
+    pub exec_max_instructions: Option<i64>,
+    pub exec_timeout_ms: Option<i64>,
+    pub exec_idle: Option<u64>,
+    pub hang_on_limit: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub name: String,
+    pub kind: String,
+    pub peripheral: String,
+    pub de: Option<(String, u32)>,
+    pub re_tied: bool,
+    pub re: Option<(String, u32)>,
+    pub baud: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ChipBuilt {
+    name: String,
+    cpu: String,
+    flash_base: u32,
+    regions: Vec<Region>,
+    seeds: Vec<(u32, Vec<u8>)>,
+}
+
+pub fn load_config(path: &Path) -> Result<MachineConfig, String> {
+    let text =
+        fs::read_to_string(path).map_err(|_| format!("config not found: {}", path.display()))?;
+    let value: Value = serde_yaml::from_str(&text)
+        .map_err(|err| format!("{path}: invalid YAML: {err}", path = path.display()))?;
+    if value.is_null() {
+        return Err(format!("{} is empty", path.display()));
+    }
+    parse_config(value).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
+    let root = mapping(&value, "machine config")?;
+    check_keys(&root, TOP_KEYS, "machine")?;
+    let name = req_str(&root, "name", "machine name")?;
+    if name.is_empty() {
+        return Err("machine name must be a non-empty string".to_string());
+    }
+    let arch = req_str(&root, "arch", "machine arch")?;
+    if arch.is_empty() {
+        return Err("machine arch must be a non-empty string".to_string());
+    }
+    let endian = opt_str(&root, "endian").unwrap_or_else(|| "little".to_string());
+    if endian != "little" {
+        return Err("only little-endian machines are implemented".to_string());
+    }
+    let description = opt_str(&root, "description").unwrap_or_default();
+    let mut cpu = parse_cpu(root.get("cpu"), &arch)?;
+    let clock = parse_clock(root.get("clock"))?;
+    let poll = parse_poll(root.get("poll"))?;
+    let chip = expand_chip(&root)?;
+    if cpu.is_none() {
+        if let Some(built) = &chip {
+            if arch.starts_with("cortex-m") {
+                cpu = Some(built.cpu.clone());
+            }
+        }
+    }
+    let (chip_name, mut memory, seeds, mut load_base) = match chip {
+        Some(built) => (
+            Some(built.name),
+            built.regions,
+            built.seeds,
+            built.flash_base,
+        ),
+        None => (None, parse_memory(root.get("memory"))?, Vec::new(), 0),
+    };
+    if chip_name.is_some() {
+        if let Some(extra) = root.get("memory") {
+            memory = merge_regions(memory, extra)?;
+        }
+    }
+    let boot = if chip_name.is_some() && !root.contains_key("boot") {
+        BootConfig {
+            mode: "vector".to_string(),
+            vector_base: load_base,
+            sp: None,
+            entry: None,
+        }
+    } else {
+        parse_boot(root.get("boot"))?
+    };
+    let run = parse_run(root.get("run"))?;
+    let unmapped = if chip_name.is_some() && !root.contains_key("unmapped") {
+        UnmappedConfig {
+            action: "log".to_string(),
+            read_default: 0,
+            log: true,
+        }
+    } else {
+        parse_unmapped(root.get("unmapped"))?
+    };
+    let fuzz = if root.contains_key("fuzz") && !root.get("fuzz").unwrap().is_null() {
+        Some(parse_fuzz(root.get("fuzz").unwrap(), &run)?)
+    } else {
+        None
+    };
+    if let Some(load) = root.get("load") {
+        if !load.is_null() {
+            let raw = mapping(load, "load")?;
+            check_keys(&raw, LOAD_KEYS, "load")?;
+            load_base = parse_u32(raw.get("base").unwrap_or(&Value::from(0)), "load.base")?;
+        }
+    }
+    if run.timeout_ms == 0 && run.max_instructions == 0 {
+        return Err("set run.timeout_ms or run.max_instructions so a run cannot hang".to_string());
+    }
+    let firmware = match root.get("firmware") {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("firmware must be a path".to_string()),
+    };
+    let uart_links = match root.get("uart_links") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Sequence(items)) => items.len(),
+        Some(_) => return Err("uart_links must be a list".to_string()),
+    };
+    let devices = parse_devices(root.get("devices"))?;
+    let mut watched_gpio = BTreeSet::new();
+    for device in &devices {
+        if device.kind != "uart_rs485" {
+            continue;
+        }
+        if let Some((port, _)) = &device.de {
+            watched_gpio.insert(format!("gpio{}", port.to_lowercase()));
+        }
+        if let Some((port, _)) = &device.re {
+            watched_gpio.insert(format!("gpio{}", port.to_lowercase()));
+        }
+    }
+    Ok(MachineConfig {
+        name,
+        arch,
+        description: description.trim().to_string(),
+        endian,
+        cpu,
+        chip: chip_name,
+        firmware,
+        uart_links,
+        memory,
+        boot,
+        run,
+        unmapped,
+        fuzz,
+        load_base,
+        clock,
+        poll,
+        seeds,
+        devices,
+        watched_gpio,
+    })
+}
+
+impl MachineConfig {
+    /// CLI `--firmware` wins. A relative `firmware:` key is resolved from the config file.
+    pub fn resolve_firmware(
+        &self,
+        config_path: &Path,
+        flag: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        if let Some(flag) = flag {
+            if !flag.is_file() {
+                return Err(format!("firmware not found: {}", flag.display()));
+            }
+            return Ok(flag.to_path_buf());
+        }
+        let Some(raw) = &self.firmware else {
+            return Err("pass --firmware; this config has no firmware path".to_string());
+        };
+        let path = PathBuf::from(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            config_path.parent().unwrap_or(Path::new(".")).join(path)
+        };
+        if !path.is_file() {
+            return Err(format!("firmware not found: {}", path.display()));
+        }
+        Ok(path)
+    }
+}
+
+fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, String> {
+    if !root.contains_key("chip") || root.get("chip").unwrap().is_null() {
+        if root
+            .get("chip_config")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+            || root.get("pins").map(|v| !v.is_null()).unwrap_or(false)
+            || root
+                .get("devices")
+                .and_then(|v| v.as_sequence())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+        {
+            return Err("pins, devices, and chip_config require chip".to_string());
+        }
+        return Ok(None);
+    }
+    let chip_name = req_str(root, "chip", "chip")?;
+    if chip_name.is_empty() {
+        return Err("chip must be a non-empty string".to_string());
+    }
+    let options = parse_chip_config(root.get("chip_config"))?;
+    let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
+        "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
+        "stm32f103c8" => (64, 20, 0x2003_6410, false),
+        other => return Err(format!("chip {other} is not an F1 or GD32F103 profile")),
+    };
+    let flash_kb = options.flash_kb.unwrap_or(flash_kb);
+    let sram_kb = options.sram_kb.unwrap_or(sram_kb);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let idcode = options.idcode.unwrap_or(idcode);
+    let hse = options.hse_hz.unwrap_or(8_000_000);
+    let hsi = options.hsi_hz.unwrap_or(8_000_000);
+    let mut regions = vec![
+        plain("flash", FLASH, flash_kb * 1024, "rx"),
+        plain("system_memory", SYSTEM_F1, 0x800, "r"),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        periph(
+            "sram_bitband",
+            BITBAND_SRAM,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(SRAM))]),
+        ),
+    ];
+    regions.extend(f1_peripherals(hse, hsi, idcode, dma2));
+    regions.push(periph(
+        "peripheral_bitband",
+        BITBAND_PERIPH,
+        0x0200_0000,
+        "rw",
+        "bitband",
+        BTreeMap::from([("target".into(), Value::from(0x4000_0000u32))]),
+    ));
+    regions.push(periph(
+        "dwt",
+        0xE000_1000,
+        0x1000,
+        "rw",
+        "dwt",
+        BTreeMap::new(),
+    ));
+    regions.push(periph(
+        "systick",
+        0xE000_E010,
+        0x10,
+        "rw",
+        "systick",
+        BTreeMap::new(),
+    ));
+    let uid = options.uid.unwrap_or_else(|| {
+        vec![
+            0x4a, 0x49, 0x47, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        ]
+    });
+    let mut flash_size = (flash_kb as u16).to_le_bytes().to_vec();
+    let _ = &mut flash_size;
+    let seeds = vec![
+        (SYSTEM_F1 + 0x7E8, uid),
+        (SYSTEM_F1 + 0x7E0, (flash_kb as u16).to_le_bytes().to_vec()),
+    ];
+    Ok(Some(ChipBuilt {
+        name: chip_name,
+        cpu: "cortex-m3".to_string(),
+        flash_base: FLASH,
+        regions,
+        seeds,
+    }))
+}
+
+struct ChipOptions {
+    flash_kb: Option<u32>,
+    sram_kb: Option<u32>,
+    idcode: Option<u32>,
+    hse_hz: Option<u32>,
+    hsi_hz: Option<u32>,
+    uid: Option<Vec<u8>>,
+}
+
+fn parse_chip_config(value: Option<&Value>) -> Result<ChipOptions, String> {
+    let mut options = ChipOptions {
+        flash_kb: None,
+        sram_kb: None,
+        idcode: None,
+        hse_hz: None,
+        hsi_hz: None,
+        uid: None,
+    };
+    let Some(value) = value else {
+        return Ok(options);
+    };
+    if value.is_null() {
+        return Ok(options);
+    }
+    let raw = mapping(value, "chip_config")?;
+    check_keys(&raw, CHIP_KEYS, "chip_config")?;
+    for key in ["hse_hz", "hsi_hz", "flash_kb", "sram_kb", "ccm_kb"] {
+        if let Some(item) = raw.get(key) {
+            if item.is_null() {
+                continue;
+            }
+            let number = parse_i64(item, &format!("chip_config.{key}"))?;
+            if number <= 0 {
+                return Err(format!("chip_config.{key} must be positive"));
+            }
+            let number = u32::try_from(number)
+                .map_err(|_| format!("chip_config.{key} must fit in 32 bits"))?;
+            match key {
+                "hse_hz" => options.hse_hz = Some(number),
+                "hsi_hz" => options.hsi_hz = Some(number),
+                "flash_kb" => options.flash_kb = Some(number),
+                "sram_kb" => options.sram_kb = Some(number),
+                _ => {}
+            }
+        }
+    }
+    if let Some(item) = raw.get("idcode") {
+        if !item.is_null() {
+            options.idcode = Some(parse_u32(item, "chip_config.idcode")?);
+        }
+    }
+    if let Some(item) = raw.get("svd") {
+        if !item.is_null() {
+            return Err("chip_config.svd is not loaded by the standalone runner".to_string());
+        }
+    }
+    if let Some(item) = raw.get("uid") {
+        if !item.is_null() {
+            options.uid = Some(parse_uid(item)?);
+        }
+    }
+    Ok(options)
+}
+
+fn f1_peripherals(hse: u32, hsi: u32, idcode: u32, dma2: bool) -> Vec<Region> {
+    let mut regions = Vec::new();
+    let tims = [
+        ("tim2", 0x4000_0000u32, 28i64, false),
+        ("tim3", 0x4000_0400, 29, false),
+        ("tim4", 0x4000_0800, 30, false),
+        ("tim5", 0x4000_0C00, 50, false),
+        ("tim6", 0x4000_1000, 54, false),
+        ("tim7", 0x4000_1400, 55, false),
+        ("tim1", 0x4001_2C00, 25, true),
+        ("tim8", 0x4001_3400, 44, true),
+    ];
+    for (name, base, irq, apb2) in tims {
+        let mut config = BTreeMap::new();
+        config.insert("irq".into(), Value::from(irq));
+        config.insert("bits".into(), Value::from(16));
+        config.insert("apb2".into(), Value::from(apb2));
+        regions.push(periph(name, base, 0x400, "rw", "stm32_tim", config));
+    }
+    regions.push(slot("rtc", 0x4000_2800, "stm32_mmio"));
+    regions.push(slot("wwdg", 0x4000_2C00, "stm32_wwdg"));
+    regions.push(slot("iwdg", 0x4000_3000, "stm32_iwdg"));
+    regions.push(slot("spi2", 0x4000_3800, "stm32_spi"));
+    regions.push(slot("spi3", 0x4000_3C00, "stm32_spi"));
+    regions.push(usart("usart2", 0x4000_4400, 38));
+    regions.push(usart("usart3", 0x4000_4800, 39));
+    regions.push(usart("uart4", 0x4000_4C00, 52));
+    regions.push(usart("uart5", 0x4000_5000, 53));
+    regions.push(i2c("i2c1", 0x4000_5400, 31, 32));
+    regions.push(i2c("i2c2", 0x4000_5800, 33, 34));
+    regions.push(slot("usb", 0x4000_5C00, "stm32_mmio"));
+    regions.push(slot("can1", 0x4000_6400, "stm32_mmio"));
+    regions.push(slot("bkp", 0x4000_6C00, "stm32_mmio"));
+    regions.push(slot("pwr", 0x4000_7000, "stm32_mmio"));
+    regions.push(slot("dac", 0x4000_7400, "stm32_mmio"));
+    regions.push(slot("afio", 0x4001_0000, "stm32_mmio"));
+    regions.push(slot("exti", 0x4001_0400, "stm32_exti"));
+    for (index, port) in ["a", "b", "c", "d", "e", "f", "g"].iter().enumerate() {
+        regions.push(periph(
+            &format!("gpio{port}"),
+            0x4001_0800 + index as u32 * 0x400,
+            0x400,
+            "rw",
+            "stm32f1_gpio",
+            BTreeMap::new(),
+        ));
+    }
+    regions.push(adc("adc1", 0x4001_2400, 18));
+    regions.push(adc("adc2", 0x4001_2800, 18));
+    regions.push(slot("spi1", 0x4001_3000, "stm32_spi"));
+    regions.push(usart("usart1", 0x4001_3800, 37));
+    regions.push(adc("adc3", 0x4001_3C00, 47));
+    regions.push(slot("sdio", 0x4001_8000, "stm32_mmio"));
+    regions.push(dma("dma1", 0x4002_0000, 7, 11));
+    if dma2 {
+        regions.push(dma("dma2", 0x4002_0400, 5, 56));
+    }
+    let mut rcc = BTreeMap::new();
+    rcc.insert("hse_hz".into(), Value::from(hse));
+    rcc.insert("hsi_hz".into(), Value::from(hsi));
+    regions.push(periph("rcc", 0x4002_1000, 0x400, "rw", "stm32f1_rcc", rcc));
+    regions.push(slot("flash_if", 0x4002_2000, "stm32_mmio"));
+    regions.push(slot("crc", 0x4002_3000, "stm32_crc"));
+    regions.push(periph(
+        "fsmc",
+        0xA000_0000,
+        0x1000,
+        "rw",
+        "stm32_mmio",
+        BTreeMap::new(),
+    ));
+    let mut dbg = BTreeMap::new();
+    dbg.insert("idcode".into(), Value::from(idcode));
+    regions.push(periph(
+        "dbgmcu",
+        0xE004_2000,
+        0x400,
+        "rw",
+        "stm32_dbgmcu",
+        dbg,
+    ));
+    regions
+}
+
+fn usart(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("data_offset".into(), Value::from(4));
+    config.insert("status_offset".into(), Value::from(0));
+    config.insert("tx_empty_mask".into(), Value::from(0x80));
+    config.insert("tx_complete_mask".into(), Value::from(0x40));
+    config.insert("rx_ready_mask".into(), Value::from(0x20));
+    config.insert("rx_irq".into(), Value::from(irq));
+    config.insert("cr1_offset".into(), Value::from(0x0C));
+    config.insert("txeie_mask".into(), Value::from(0x80));
+    config.insert("tcie_mask".into(), Value::from(0x40));
+    config.insert("rx_level".into(), Value::from(true));
+    periph(name, base, 0x400, "rw", "uart", config)
+}
+
+fn i2c(name: &str, base: u32, ev: i64, er: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("ev_irq".into(), Value::from(ev));
+    config.insert("er_irq".into(), Value::from(er));
+    periph(name, base, 0x400, "rw", "stm32_i2c", config)
+}
+
+fn adc(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("irq".into(), Value::from(irq));
+    periph(name, base, 0x400, "rw", "stm32f1_adc", config)
+}
+
+fn dma(name: &str, base: u32, channels: i64, irq_base: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("channels".into(), Value::from(channels));
+    config.insert("irq_base".into(), Value::from(irq_base));
+    periph(name, base, 0x400, "rw", "stm32f1_dma", config)
+}
+
+fn slot(name: &str, base: u32, peripheral: &str) -> Region {
+    periph(name, base, 0x400, "rw", peripheral, BTreeMap::new())
+}
+
+fn plain(name: &str, base: u32, size: u32, perms: &str) -> Region {
+    Region {
+        name: name.to_string(),
+        base,
+        size,
+        perms: perms.to_string(),
+        peripheral: None,
+        config: BTreeMap::new(),
+        read_default: 0,
+        save: perms.contains('w'),
+    }
+}
+
+fn periph(
+    name: &str,
+    base: u32,
+    size: u32,
+    perms: &str,
+    peripheral: &str,
+    config: BTreeMap<String, Value>,
+) -> Region {
+    Region {
+        name: name.to_string(),
+        base,
+        size,
+        perms: perms.to_string(),
+        peripheral: Some(peripheral.to_string()),
+        config,
+        read_default: 0,
+        save: false,
+    }
+}
+
+fn parse_memory(value: Option<&Value>) -> Result<Vec<Region>, String> {
+    let Some(value) = value else {
+        return Err("memory must be a non-empty list of regions".to_string());
+    };
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| "memory must be a non-empty list of regions".to_string())?;
+    if items.is_empty() {
+        return Err("memory must be a non-empty list of regions".to_string());
+    }
+    let mut regions = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        regions.push(parse_region(item, index)?);
+    }
+    Ok(regions)
+}
+
+fn parse_region(item: &Value, index: usize) -> Result<Region, String> {
+    let raw = mapping(item, &format!("memory[{index}]"))?;
+    let name = raw.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let what = if name.is_empty() {
+        format!("memory region {index}")
+    } else {
+        format!("memory region {name}")
+    };
+    check_keys(&raw, REGION_KEYS, &what)?;
+    if name.is_empty() {
+        return Err(format!("memory[{index}].name must be a non-empty string"));
+    }
+    let base = parse_u32(
+        raw.get("base")
+            .ok_or_else(|| format!("region {name} base must be an integer"))?,
+        &format!("region {name} base"),
+    )?;
+    let size = parse_i64(
+        raw.get("size")
+            .ok_or_else(|| format!("region {name} size must be an integer"))?,
+        &format!("region {name} size"),
+    )?;
+    if size <= 0 {
+        return Err(format!("region {name} size must be positive"));
+    }
+    if u64::from(base) + size as u64 > ADDRESS_SPACE {
+        return Err(format!(
+            "region {name} extends past the 32-bit address space"
+        ));
+    }
+    let perms = opt_str(&raw, "perms").unwrap_or_else(|| "rw".to_string());
+    perm_bits(&perms).map_err(|_| format!("region {name} perms must be a subset of rwx"))?;
+    let mut peripheral = opt_str(&raw, "peripheral");
+    let mmio = bool_key(&raw, "mmio", false, &format!("region {name} mmio"))?;
+    if peripheral.is_none() && mmio {
+        peripheral = Some("unimplemented".to_string());
+    }
+    let read_default = match raw.get("read_default") {
+        Some(item) if !item.is_null() => parse_u32(item, &format!("region {name} read_default"))?,
+        _ => 0,
+    };
+    let save = match raw.get("save") {
+        Some(item) if !item.is_null() => bool_val(item, &format!("region {name} save"))?,
+        _ => perms.contains('w') && peripheral.is_none(),
+    };
+    if save && !perms.contains('w') {
+        return Err(format!("region {name} is marked save but is not writable"));
+    }
+    let config = match raw.get("config") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(item) => mapping(item, &format!("region {name} config"))?.clone(),
+    };
+    Ok(Region {
+        name: name.to_string(),
+        base,
+        size: size as u32,
+        perms,
+        peripheral,
+        config,
+        read_default,
+        save,
+    })
+}
+
+fn merge_regions(mut base: Vec<Region>, extra: &Value) -> Result<Vec<Region>, String> {
+    let items = extra
+        .as_sequence()
+        .ok_or_else(|| "memory must be a list of regions".to_string())?;
+    for (index, item) in items.iter().enumerate() {
+        let region = parse_region(item, index)?;
+        if let Some(slot) = base.iter_mut().find(|old| old.name == region.name) {
+            *slot = region;
+        } else {
+            base.push(region);
+        }
+    }
+    Ok(base)
+}
+
+fn parse_boot(value: Option<&Value>) -> Result<BootConfig, String> {
+    let Some(value) = value else {
+        return Ok(BootConfig {
+            mode: "vector".into(),
+            vector_base: 0,
+            sp: None,
+            entry: None,
+        });
+    };
+    if value.is_null() {
+        return Ok(BootConfig {
+            mode: "vector".into(),
+            vector_base: 0,
+            sp: None,
+            entry: None,
+        });
+    }
+    let raw = mapping(value, "boot")?;
+    check_keys(&raw, BOOT_KEYS, "boot")?;
+    let mode = opt_str(&raw, "mode").unwrap_or_else(|| "vector".into());
+    if mode != "vector" && mode != "entry" {
+        return Err("boot.mode must be 'vector' or 'entry'".into());
+    }
+    let vector_base = match raw.get("vector_base") {
+        Some(item) if !item.is_null() => parse_u32(item, "boot.vector_base")?,
+        _ => 0,
+    };
+    let sp = optional_u32(&raw, "sp", "boot.sp")?;
+    let entry = optional_u32(&raw, "entry", "boot.entry")?;
+    if mode == "entry" && (sp.is_none() || entry.is_none()) {
+        return Err("boot.mode entry requires boot.sp and boot.entry".into());
+    }
+    Ok(BootConfig {
+        mode,
+        vector_base,
+        sp,
+        entry,
+    })
+}
+
+fn parse_run(value: Option<&Value>) -> Result<RunConfig, String> {
+    let raw = match value {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(item) => {
+            let raw = mapping(item, "run")?;
+            check_keys(&raw, RUN_KEYS, "run")?;
+            raw
+        }
+    };
+    let timeout_ms = int_or(&raw, "timeout_ms", 1000, "run.timeout_ms")?;
+    let max_instructions = int_or(&raw, "max_instructions", 1_000_000, "run.max_instructions")?;
+    if timeout_ms < 0 || max_instructions < 0 {
+        return Err("run limits must be >= 0 (0 means unlimited for that limit)".into());
+    }
+    let halt_on_bkpt = bool_key(&raw, "halt_on_bkpt", true, "run.halt_on_bkpt")?;
+    let halt_on_reset = bool_key(&raw, "halt_on_reset", false, "run.halt_on_reset")?;
+    let max_resets = int_or(&raw, "max_resets", 8, "run.max_resets")?;
+    if max_resets < 0 {
+        return Err("run.max_resets must be >= 0 (0 means no silent-reset cap)".into());
+    }
+    let halt_addresses = match raw.get("halt_addresses") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Sequence(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.push(parse_u32(item, "halt address")?);
+            }
+            out
+        }
+        Some(_) => return Err("run.halt_addresses must be a list".into()),
+    };
+    let trace_limit = int_or(&raw, "trace_limit", 256, "run.trace_limit")?;
+    if trace_limit < 0 {
+        return Err("run.trace_limit must be >= 0".into());
+    }
+    let collect_coverage = bool_key(&raw, "collect_coverage", false, "run.collect_coverage")?;
+    let execution = opt_str(&raw, "execution").unwrap_or_else(|| "instruction".into());
+    if execution != "instruction" && execution != "block" {
+        return Err("run.execution must be 'instruction' or 'block'".into());
+    }
+    let block_rejoin = bool_key(&raw, "block_rejoin", false, "run.block_rejoin")?;
+    let irq_policy = bool_key(&raw, "irq_policy", false, "run.irq_policy")?;
+    let dma_policy = bool_key(&raw, "dma_policy", false, "run.dma_policy")?;
+    let devstate = bool_key(&raw, "devstate", false, "run.devstate")?;
+    let regmodel_online = bool_key(&raw, "regmodel_online", true, "run.regmodel_online")?;
+    let mmio_trace = path_or_false(raw.get("mmio_trace"), "run.mmio_trace")?;
+    let regmodel = path_or_false(raw.get("regmodel"), "run.regmodel")?;
+    let svc_nop = match raw.get("svc_nop") {
+        None | Some(Value::Null) => BTreeSet::new(),
+        Some(Value::Sequence(items)) => {
+            let mut set = BTreeSet::new();
+            for item in items {
+                let imm = parse_i64(item, "run.svc_nop")?;
+                if !(0..=255).contains(&imm) {
+                    return Err("run.svc_nop immediates must be 0..255".into());
+                }
+                set.insert(imm as u32);
+            }
+            set
+        }
+        Some(_) => return Err("run.svc_nop must be a list".into()),
+    };
+    Ok(RunConfig {
+        timeout_ms,
+        max_instructions,
+        halt_on_bkpt,
+        halt_on_reset,
+        max_resets,
+        halt_addresses,
+        trace_limit,
+        collect_coverage,
+        execution,
+        block_rejoin,
+        irq_policy,
+        dma_policy,
+        devstate,
+        mmio_trace,
+        regmodel,
+        regmodel_online,
+        svc_nop,
+    })
+}
+
+fn parse_unmapped(value: Option<&Value>) -> Result<UnmappedConfig, String> {
+    let Some(value) = value else {
+        return Ok(UnmappedConfig {
+            action: "fault".into(),
+            read_default: 0,
+            log: true,
+        });
+    };
+    if value.is_null() {
+        return Ok(UnmappedConfig {
+            action: "fault".into(),
+            read_default: 0,
+            log: true,
+        });
+    }
+    let raw = mapping(value, "unmapped")?;
+    check_keys(&raw, UNMAPPED_KEYS, "unmapped")?;
+    let action = opt_str(&raw, "action").unwrap_or_else(|| "fault".into());
+    if action != "fault" && action != "log" {
+        return Err("unmapped.action must be 'fault' or 'log'".into());
+    }
+    let read_default = match raw.get("read_default") {
+        Some(item) if !item.is_null() => parse_u32(item, "unmapped.read_default")?,
+        _ => 0,
+    };
+    let log = bool_key(&raw, "log", true, "unmapped.log")?;
+    Ok(UnmappedConfig {
+        action,
+        read_default,
+        log,
+    })
+}
+
+fn parse_clock(value: Option<&Value>) -> Result<ClockConfig, String> {
+    let Some(value) = value else {
+        return Ok(default_clock());
+    };
+    if value.is_null() {
+        return Ok(default_clock());
+    }
+    let raw = mapping(value, "clock")?;
+    check_keys(&raw, CLOCK_KEYS, "clock")?;
+    let cycles = int_or(
+        &raw,
+        "cycles_per_instruction",
+        1,
+        "clock.cycles_per_instruction",
+    )?;
+    if cycles < 1 {
+        return Err("clock.cycles_per_instruction must be >= 1".into());
+    }
+    let cpu_hz = int_or(&raw, "cpu_hz", 16_000_000, "clock.cpu_hz")?;
+    if cpu_hz < 1 {
+        return Err("clock.cpu_hz must be >= 1".into());
+    }
+    let instructions_per_us = int_or(&raw, "instructions_per_us", 1, "clock.instructions_per_us")?;
+    if instructions_per_us < 1 {
+        return Err("clock.instructions_per_us must be >= 1".into());
+    }
+    let virtual_us = bool_key(&raw, "virtual_us", false, "clock.virtual_us")?;
+    let hold_in_handler = match raw.get("hold_in_handler") {
+        None | Some(Value::Null) => None,
+        Some(item) => Some(bool_val(item, "clock.hold_in_handler")?),
+    };
+    Ok(ClockConfig {
+        cycles_per_instruction: cycles as u32,
+        virtual_us,
+        cpu_hz: cpu_hz as u32,
+        instructions_per_us: instructions_per_us as u32,
+        hold_in_handler,
+    })
+}
+
+fn default_clock() -> ClockConfig {
+    ClockConfig {
+        cycles_per_instruction: 1,
+        virtual_us: false,
+        cpu_hz: 16_000_000,
+        instructions_per_us: 1,
+        hold_in_handler: None,
+    }
+}
+
+fn parse_poll(value: Option<&Value>) -> Result<PollConfig, String> {
+    let Some(value) = value else {
+        return Ok(PollConfig {
+            enabled: true,
+            threshold: 8,
+        });
+    };
+    if value.is_null() {
+        return Ok(PollConfig {
+            enabled: true,
+            threshold: 8,
+        });
+    }
+    let raw = mapping(value, "poll")?;
+    check_keys(&raw, POLL_KEYS, "poll")?;
+    let enabled = bool_key(&raw, "enabled", true, "poll.enabled")?;
+    let threshold = int_or(&raw, "threshold", 8, "poll.threshold")?;
+    if threshold < 2 {
+        return Err("poll.threshold must be >= 2".into());
+    }
+    Ok(PollConfig {
+        enabled,
+        threshold: threshold as u32,
+    })
+}
+
+fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
+    let raw = mapping(value, "fuzz")?;
+    check_keys(&raw, FUZZ_KEYS, "fuzz")?;
+    let mode = req_str(&raw, "mode", "fuzz.mode")?;
+    if mode != "buffer" && mode != "mmio" && mode != "uart" {
+        return Err("fuzz.mode must be 'buffer', 'mmio', or 'uart'".into());
+    }
+    if mode != "buffer" && raw.contains_key("buffer") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.buffer"));
+    }
+    if mode != "uart" && raw.contains_key("uart") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.uart"));
+    }
+    let (uart_name, uart_max) = if mode == "uart" {
+        let spec = raw
+            .get("uart")
+            .ok_or_else(|| "fuzz.mode uart requires fuzz.uart".to_string())?;
+        let spec = mapping(spec, "fuzz.uart")?;
+        check_keys(&spec, UART_FUZZ_KEYS, "fuzz.uart")?;
+        let name = match spec.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            Some(_) => return Err("fuzz.uart.name must be a peripheral name".into()),
+        };
+        let max_size = parse_i64(
+            spec.get("max_size")
+                .ok_or_else(|| "fuzz.uart.max_size must be an integer".to_string())?,
+            "fuzz.uart.max_size",
+        )?;
+        if !(1..=MAX_FUZZ_BUFFER).contains(&max_size) {
+            return Err("fuzz.uart.max_size must be between 1 and 16 MiB".into());
+        }
+        (name, Some(max_size as usize))
+    } else {
+        (None, None)
+    };
+    let (buffer_address, buffer_max, buffer_length) = if mode == "buffer" {
+        let spec = raw
+            .get("buffer")
+            .ok_or_else(|| "fuzz.mode buffer requires fuzz.buffer".to_string())?;
+        let spec = mapping(spec, "fuzz.buffer")?;
+        check_keys(&spec, BUFFER_KEYS, "fuzz.buffer")?;
+        let address = parse_u32(
+            spec.get("address")
+                .ok_or_else(|| "fuzz.buffer.address must be an integer".to_string())?,
+            "fuzz.buffer.address",
+        )?;
+        let max_size = parse_i64(
+            spec.get("max_size")
+                .ok_or_else(|| "fuzz.buffer.max_size must be an integer".to_string())?,
+            "fuzz.buffer.max_size",
+        )?;
+        if !(1..=MAX_FUZZ_BUFFER).contains(&max_size) {
+            return Err("fuzz.buffer.max_size must be between 1 and 16 MiB".into());
+        }
+        let length = optional_u32(&spec, "length_address", "fuzz.buffer.length_address")?;
+        (Some(address), Some(max_size as usize), length)
+    } else {
+        (None, None, None)
+    };
+    let crash_addresses = match raw.get("crash_addresses") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Sequence(items)) => items
+            .iter()
+            .map(|item| parse_u32(item, "fuzz.crash_addresses"))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("fuzz.crash_addresses must be a list".into()),
+    };
+    let checkpoint = parse_checkpoint(raw.get("checkpoint"), &mode)?;
+    let exec = parse_exec(raw.get("exec"), &mode)?;
+    let hang_on_limit = match raw.get("hang_on_limit") {
+        Some(item) if !item.is_null() => bool_val(item, "fuzz.hang_on_limit")?,
+        _ => mode != "uart",
+    };
+    let timeout_ms = exec.timeout_ms.unwrap_or(run.timeout_ms);
+    let max_instructions = exec.max_instructions.unwrap_or(run.max_instructions);
+    if timeout_ms == 0 && max_instructions == 0 {
+        return Err("fuzz.exec leaves the run with no timeout and no instruction limit".into());
+    }
+    Ok(FuzzConfig {
+        mode,
+        uart_name,
+        uart_max,
+        buffer_address,
+        buffer_max,
+        buffer_length,
+        crash_addresses,
+        checkpoint_mode: checkpoint.mode,
+        checkpoint_instructions: checkpoint.instructions,
+        checkpoint_idle: checkpoint.idle,
+        checkpoint_max: checkpoint.max,
+        checkpoint_contains: checkpoint.contains,
+        exec_max_instructions: exec.max_instructions,
+        exec_timeout_ms: exec.timeout_ms,
+        exec_idle: exec.idle,
+        hang_on_limit,
+    })
+}
+
+struct CheckpointParts {
+    mode: String,
+    instructions: Option<u64>,
+    idle: Option<u64>,
+    max: Option<u64>,
+    contains: Option<String>,
+}
+
+struct ExecParts {
+    timeout_ms: Option<i64>,
+    max_instructions: Option<i64>,
+    idle: Option<u64>,
+}
+
+fn boot_checkpoint() -> CheckpointParts {
+    CheckpointParts {
+        mode: "boot".into(),
+        instructions: None,
+        idle: None,
+        max: None,
+        contains: None,
+    }
+}
+
+fn parse_checkpoint(value: Option<&Value>, mode: &str) -> Result<CheckpointParts, String> {
+    let Some(value) = value else {
+        return Ok(boot_checkpoint());
+    };
+    if value.is_null() {
+        return Ok(boot_checkpoint());
+    }
+    let raw = mapping(value, "fuzz.checkpoint")?;
+    check_keys(&raw, CHECKPOINT_KEYS, "fuzz.checkpoint")?;
+    let checkpoint_mode = opt_str(&raw, "mode").unwrap_or_else(|| "boot".into());
+    if !matches!(checkpoint_mode.as_str(), "boot" | "banner" | "instructions") {
+        return Err("fuzz.checkpoint.mode must be 'boot', 'banner', or 'instructions'".into());
+    }
+    if checkpoint_mode == "banner" && mode != "uart" {
+        return Err("fuzz.checkpoint mode banner requires fuzz.mode uart".into());
+    }
+    let idle = optional_ge(
+        &raw,
+        "idle_instructions",
+        "fuzz.checkpoint.idle_instructions",
+        1,
+    )?;
+    let cap = optional_ge(
+        &raw,
+        "max_instructions",
+        "fuzz.checkpoint.max_instructions",
+        1,
+    )?;
+    let count = optional_ge(&raw, "instructions", "fuzz.checkpoint.instructions", 1)?;
+    let contains = match raw.get("contains") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("fuzz.checkpoint.contains must be a non-empty string".into()),
+    };
+    match checkpoint_mode.as_str() {
+        "boot" => {
+            if idle.is_some() {
+                return Err("fuzz.checkpoint mode boot does not use idle_instructions".into());
+            }
+            if cap.is_some() {
+                return Err("fuzz.checkpoint mode boot does not use max_instructions".into());
+            }
+            if count.is_some() {
+                return Err("fuzz.checkpoint mode boot does not use instructions".into());
+            }
+        }
+        "banner" => {
+            if idle.is_none() {
+                return Err("fuzz.checkpoint mode banner requires idle_instructions".into());
+            }
+            if count.is_some() {
+                return Err("fuzz.checkpoint mode banner does not use instructions; max_instructions is the warmup cap".into());
+            }
+        }
+        "instructions" => {
+            if count.is_none() {
+                return Err("fuzz.checkpoint mode instructions requires instructions".into());
+            }
+            if idle.is_some() {
+                return Err(
+                    "fuzz.checkpoint mode instructions does not use idle_instructions".into(),
+                );
+            }
+            if cap.is_some() {
+                return Err("fuzz.checkpoint mode instructions does not use max_instructions; set instructions to the retired-instruction count".into());
+            }
+        }
+        _ => {}
+    }
+    if let Some(text) = &contains {
+        if checkpoint_mode != "banner" {
+            return Err("fuzz.checkpoint.contains requires mode banner".into());
+        }
+        if text.is_empty() || !text.is_ascii() {
+            return Err("fuzz.checkpoint.contains must be a non-empty ASCII string".into());
+        }
+    }
+    Ok(CheckpointParts {
+        mode: checkpoint_mode,
+        instructions: count,
+        idle,
+        max: cap,
+        contains,
+    })
+}
+
+fn parse_exec(value: Option<&Value>, mode: &str) -> Result<ExecParts, String> {
+    let Some(value) = value else {
+        return Ok(ExecParts {
+            timeout_ms: None,
+            max_instructions: None,
+            idle: None,
+        });
+    };
+    if value.is_null() {
+        return Ok(ExecParts {
+            timeout_ms: None,
+            max_instructions: None,
+            idle: None,
+        });
+    }
+    let raw = mapping(value, "fuzz.exec")?;
+    check_keys(&raw, EXEC_KEYS, "fuzz.exec")?;
+    let max_instructions = match raw.get("max_instructions") {
+        Some(item) if !item.is_null() => {
+            let number = parse_i64(item, "fuzz.exec.max_instructions")?;
+            if number < 0 {
+                return Err("fuzz.exec.max_instructions must be >= 0".into());
+            }
+            Some(number)
+        }
+        _ => None,
+    };
+    let timeout_ms = match raw.get("timeout_ms") {
+        Some(item) if !item.is_null() => {
+            let number = parse_i64(item, "fuzz.exec.timeout_ms")?;
+            if number < 0 {
+                return Err("fuzz.exec.timeout_ms must be >= 0".into());
+            }
+            Some(number)
+        }
+        _ => None,
+    };
+    let idle = match raw.get("idle_instructions") {
+        Some(item) if !item.is_null() => {
+            if mode != "uart" {
+                return Err("fuzz.exec.idle_instructions requires fuzz.mode uart".into());
+            }
+            let number = parse_i64(item, "fuzz.exec.idle_instructions")?;
+            if number < 1 {
+                return Err("fuzz.exec.idle_instructions must be >= 1".into());
+            }
+            Some(number as u64)
+        }
+        _ => None,
+    };
+    Ok(ExecParts {
+        timeout_ms,
+        max_instructions,
+        idle,
+    })
+}
+
+fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| "devices must be a list".to_string())?;
+    let mut devices = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let raw = mapping(item, &format!("devices[{index}]"))?;
+        let kind = req_str(&raw, "kind", &format!("devices[{index}].kind"))?;
+        let allowed: &[&str] = match kind.as_str() {
+            "uart_rs485" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "de",
+                "de_active_high",
+                "re",
+                "re_active_low",
+                "baud",
+                "format",
+                "follow_usart",
+                "pclk",
+                "cpu_hz",
+                "min_silence_us",
+            ],
+            "spi" | "i2c" | "adc" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "miso",
+                "address",
+                "channel",
+                "value",
+            ],
+            _ => &[
+                "name",
+                "kind",
+                "peripheral",
+                "miso",
+                "address",
+                "channel",
+                "value",
+                "cs",
+                "dc",
+                "reset",
+                "sck",
+                "mosi",
+                "baud",
+                "format",
+                "de",
+                "re",
+                "tx",
+                "rx",
+                "image",
+                "data",
+                "size_kb",
+                "size_bytes",
+                "size_mb",
+                "page_size",
+                "persist",
+            ],
+        };
+        if !matches!(
+            kind.as_str(),
+            "spi"
+                | "i2c"
+                | "adc"
+                | "spi_nor"
+                | "spi_sd"
+                | "spi_lcd_st7567"
+                | "uart_tmc2209"
+                | "i2c_eeprom"
+                | "uart_rs485"
+        ) {
+            return Err(format!(
+                "devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, uart_tmc2209, i2c_eeprom, or uart_rs485"
+            ));
+        }
+        check_keys(&raw, allowed, &format!("devices[{index}]"))?;
+        let name = req_str(&raw, "name", &format!("devices[{index}].name"))?;
+        if name.is_empty() {
+            return Err(format!("devices[{index}].name must be a non-empty string"));
+        }
+        let peripheral = req_str(&raw, "peripheral", &format!("devices[{index}].peripheral"))?;
+        if peripheral.is_empty() {
+            return Err(format!(
+                "devices[{index}].peripheral must name a peripheral"
+            ));
+        }
+        let mut device = Device {
+            name,
+            kind: kind.clone(),
+            peripheral,
+            de: None,
+            re_tied: false,
+            re: None,
+            baud: 9600,
+        };
+        if kind == "uart_rs485" {
+            if let Some(item) = raw.get("de") {
+                if !item.is_null() {
+                    device.de = Some(parse_pin(item, &format!("devices[{index}].de"))?);
+                }
+            }
+            if let Some(item) = raw.get("re") {
+                if let Value::String(text) = item {
+                    if text == "tied" {
+                        device.re_tied = true;
+                    } else {
+                        return Err(format!("devices[{index}].re must be tied or a pin"));
+                    }
+                } else if !item.is_null() {
+                    device.re = Some(parse_pin(item, &format!("devices[{index}].re"))?);
+                }
+            }
+            let baud = int_or(&raw, "baud", 9600, &format!("devices[{index}].baud"))?;
+            if baud < 1 {
+                return Err(format!("devices[{index}].baud must be positive"));
+            }
+            device.baud = baud as u32;
+            let format = opt_str(&raw, "format")
+                .unwrap_or_else(|| "8N1".into())
+                .to_uppercase();
+            let bytes = format.as_bytes();
+            if bytes.len() != 3
+                || !matches!(bytes[0], b'7' | b'8')
+                || !matches!(bytes[1], b'N' | b'E' | b'O')
+                || !matches!(bytes[2], b'1' | b'2')
+            {
+                return Err(format!(
+                    "devices[{index}].format must look like 8N1, 8E1 or 8N2, got {format:?}"
+                ));
+            }
+        }
+        devices.push(device);
+    }
+    Ok(devices)
+}
+
+fn parse_pin(value: &Value, what: &str) -> Result<(String, u32), String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim().to_uppercase();
+            let mut chars = text.chars();
+            if chars.next() != Some('P') || text.len() < 3 {
+                return Err(format!("{what} must look like PA4, got {text:?}"));
+            }
+            let port = chars.next().unwrap().to_string();
+            if !port.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                return Err(format!("{what} must look like PA4, got {text:?}"));
+            }
+            let pin: u32 = chars
+                .as_str()
+                .parse()
+                .map_err(|_| format!("{what} must look like PA4, got {text:?}"))?;
+            if pin > 15 {
+                return Err(format!("{what} pin must be 0..15"));
+            }
+            Ok((port, pin))
+        }
+        Value::Mapping(_) => {
+            let raw = mapping(value, what)?;
+            check_keys(&raw, &["port", "pin"], what)?;
+            let port = req_str(&raw, "port", &format!("{what}.port"))?
+                .trim()
+                .to_uppercase();
+            if port.len() != 1 || !port.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                return Err(format!("{what}.port must be one letter"));
+            }
+            let pin = parse_i64(
+                raw.get("pin")
+                    .ok_or_else(|| format!("{what}.pin must be an integer"))?,
+                &format!("{what}.pin"),
+            )?;
+            if !(0..=15).contains(&pin) {
+                return Err(format!("{what} pin must be 0..15"));
+            }
+            Ok((port, pin as u32))
+        }
+        _ => Err(format!(
+            "{what} must be a pin such as PA4 or a mapping with port and pin"
+        )),
+    }
+}
+
+fn parse_cpu(value: Option<&Value>, arch: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if CPUS.contains(&text.as_str()) => {
+            if !arch.starts_with("cortex-m") {
+                return Err(format!("cpu {text:?} is only valid for arch cortex-m"));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(format!("cpu must be one of: {}", CPUS.join(", "))),
+    }
+}
+
+fn parse_uid(value: &Value) -> Result<Vec<u8>, String> {
+    let blob = match value {
+        Value::String(text) => {
+            let text = text.replace(' ', "");
+            hex_bytes(&text).map_err(|_| "chip_config.uid must be 12 hex bytes".to_string())?
+        }
+        Value::Sequence(items) => {
+            let mut blob = Vec::new();
+            for item in items {
+                let byte = parse_i64(item, "chip_config.uid")?;
+                if !(0..=255).contains(&byte) {
+                    return Err("chip_config.uid must be 12 bytes".into());
+                }
+                blob.push(byte as u8);
+            }
+            blob
+        }
+        _ => return Err("chip_config.uid must be a hex string or a list of bytes".into()),
+    };
+    if blob.len() != 12 {
+        return Err("chip_config.uid must be 12 bytes".into());
+    }
+    Ok(blob)
+}
+
+fn path_or_false(value: Option<&Value>, what: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{what} must be a path, false, or omitted")),
+    }
+}
+
+fn mapping(value: &Value, what: &str) -> Result<BTreeMap<String, Value>, String> {
+    let Value::Mapping(map) = value else {
+        return Err(format!("{what} must be a mapping"));
+    };
+    let mut out = BTreeMap::new();
+    for (key, val) in map {
+        let Value::String(text) = key else {
+            return Err(format!("{what} keys must be strings"));
+        };
+        out.insert(text.clone(), val.clone());
+    }
+    Ok(out)
+}
+
+trait MapRef {
+    fn map(&self) -> &BTreeMap<String, Value>;
+}
+
+impl MapRef for &BTreeMap<String, Value> {
+    fn map(&self) -> &BTreeMap<String, Value> {
+        self
+    }
+}
+
+fn check_keys(data: impl MapRef, allowed: &[&str], what: &str) -> Result<(), String> {
+    let data = data.map();
+    let mut unknown: Vec<_> = data
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    unknown.sort();
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unknown {what} field(s): {}", unknown.join(", ")))
+    }
+}
+
+fn req_str(map: impl MapRef, key: &str, what: &str) -> Result<String, String> {
+    let map = map.map();
+    match map.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(format!("{what} must be a non-empty string")),
+        None => Err(format!("{what} must be a non-empty string")),
+    }
+}
+
+fn opt_str(map: impl MapRef, key: &str) -> Option<String> {
+    let map = map.map();
+    map.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn bool_key(map: impl MapRef, key: &str, default: bool, what: &str) -> Result<bool, String> {
+    let map = map.map();
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(item) => bool_val(item, what),
+    }
+}
+
+fn bool_val(value: &Value, what: &str) -> Result<bool, String> {
+    match value {
+        Value::Bool(flag) => Ok(*flag),
+        _ => Err(format!("{what} must be true or false")),
+    }
+}
+
+fn int_or(map: impl MapRef, key: &str, default: i64, what: &str) -> Result<i64, String> {
+    let map = map.map();
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(item) => parse_i64(item, what),
+    }
+}
+
+fn optional_u32(map: impl MapRef, key: &str, what: &str) -> Result<Option<u32>, String> {
+    let map = map.map();
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(item) => Ok(Some(parse_u32(item, what)?)),
+    }
+}
+
+fn optional_ge(
+    map: impl MapRef,
+    key: &str,
+    what: &str,
+    minimum: i64,
+) -> Result<Option<u64>, String> {
+    let map = map.map();
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(item) => {
+            let number = parse_i64(item, what)?;
+            if number < minimum {
+                return Err(format!("{what} must be >= {minimum}"));
+            }
+            Ok(Some(number as u64))
+        }
+    }
+}
+
+fn parse_u32(value: &Value, what: &str) -> Result<u32, String> {
+    let number = parse_i64(value, what)?;
+    if !(0..=0xFFFF_FFFF).contains(&number) {
+        return Err(format!("{what} must fit in an unsigned 32-bit word"));
+    }
+    Ok(number as u32)
+}
+
+fn parse_i64(value: &Value, what: &str) -> Result<i64, String> {
+    match value {
+        Value::Bool(_) | Value::Null => Err(format!("{what} must be an integer, not {value:?}")),
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|n| i64::try_from(n).ok()))
+            .ok_or_else(|| format!("{what} must be an integer, not {value:?}")),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                i64::from_str_radix(hex, 16)
+                    .map_err(|_| format!("{what} is not an integer: {text:?}"))
+            } else if let Some(bin) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+                i64::from_str_radix(bin, 2)
+                    .map_err(|_| format!("{what} is not an integer: {text:?}"))
+            } else {
+                text.parse::<i64>()
+                    .map_err(|_| format!("{what} is not an integer: {text:?}"))
+            }
+        }
+        _ => Err(format!(
+            "{what} must be an integer, not a {}",
+            kind_name(value)
+        )),
+    }
+}
+
+fn kind_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Sequence(_) => "list",
+        Value::Mapping(_) => "mapping",
+        Value::Tagged(_) => "tagged",
+    }
+}
+
+fn perm_bits(text: &str) -> Result<u32, ()> {
+    let mut bits = 0u32;
+    for ch in text.chars() {
+        bits |= match ch {
+            'r' => 1,
+            'w' => 2,
+            'x' => 4,
+            _ => return Err(()),
+        };
+    }
+    if bits == 0 {
+        return Err(());
+    }
+    Ok(bits)
+}
+
+fn hex_bytes(text: &str) -> Result<Vec<u8>, ()> {
+    if !text.len().is_multiple_of(2) {
+        return Err(());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| ()))
+        .collect()
+}
+
+pub fn perm_uc(text: &str) -> Result<u32, String> {
+    perm_bits(text).map_err(|_| format!("perms {text:?} must be a subset of rwx"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fx3u_yaml_keeps_python_defaults() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fx3u_24mr_fuzz.yaml");
+        let cfg = load_config(&path).expect("fx3u yaml");
+        assert_eq!(cfg.chip.as_deref(), Some("stm32f103"));
+        assert_eq!(cfg.cpu.as_deref(), Some("cortex-m3"));
+        assert!(cfg.run.block_rejoin);
+        assert!(cfg.run.irq_policy);
+        assert!(cfg.run.devstate);
+        assert_eq!(cfg.run.execution, "block");
+        assert_eq!(
+            cfg.fuzz.as_ref().unwrap().uart_name.as_deref(),
+            Some("usart3")
+        );
+        assert_eq!(cfg.fuzz.as_ref().unwrap().checkpoint_mode, "boot");
+        assert_eq!(cfg.devices.len(), 1);
+        assert_eq!(cfg.devices[0].baud, 9600);
+        assert_eq!(cfg.devices[0].de.as_ref().map(|p| p.1), Some(14));
+        assert!(cfg.watched_gpio.contains("gpioa"));
+        let rcc = cfg.memory.iter().find(|r| r.name == "rcc").unwrap();
+        assert_eq!(
+            rcc.config.get("hse_hz").and_then(|v| v.as_u64()),
+            Some(8_000_000)
+        );
+        assert!(cfg.memory.iter().any(|r| r.name == "dma2"));
+        assert_eq!(cfg.load_base, 0x0800_0000);
+    }
+
+    #[test]
+    fn gd32_campaign_overrides_match_the_board_file() {
+        let text = r#"
+name: fx3u
+arch: cortex-m
+chip: gd32f103
+chip_config:
+  flash_kb: 512
+  sram_kb: 64
+  idcode: 697364
+  hse_hz: 8000000
+run:
+  execution: block
+  block_rejoin: true
+  irq_policy: true
+  devstate: false
+  max_instructions: 150000
+fuzz:
+  mode: uart
+  uart: {name: usart1, max_size: 64}
+  checkpoint: {mode: instructions, instructions: 100000}
+  exec: {max_instructions: 150000, idle_instructions: 4000}
+  hang_on_limit: false
+firmware: firmware.img
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).unwrap();
+        assert_eq!(cfg.chip.as_deref(), Some("gd32f103"));
+        assert!(!cfg.run.devstate);
+        assert!(cfg.run.irq_policy);
+        let flash = cfg.memory.iter().find(|r| r.name == "flash").unwrap();
+        assert_eq!(flash.size, 512 * 1024);
+        let sram = cfg.memory.iter().find(|r| r.name == "sram").unwrap();
+        assert_eq!(sram.size, 64 * 1024);
+        let dbg = cfg.memory.iter().find(|r| r.name == "dbgmcu").unwrap();
+        assert_eq!(
+            dbg.config.get("idcode").and_then(|v| v.as_u64()),
+            Some(697364)
+        );
+        let fuzz = cfg.fuzz.unwrap();
+        assert_eq!(fuzz.checkpoint_instructions, Some(100_000));
+        assert_eq!(fuzz.exec_idle, Some(4000));
+        assert_eq!(fuzz.exec_max_instructions, Some(150_000));
+        assert!(!fuzz.hang_on_limit);
+        assert_eq!(cfg.firmware.as_deref(), Some("firmware.img"));
+        let uid = &cfg
+            .seeds
+            .iter()
+            .find(|(addr, _)| *addr == 0x1FFF_F7E8)
+            .unwrap()
+            .1;
+        assert_eq!(uid.len(), 12);
+    }
+
+    #[test]
+    fn unknown_machine_field_is_rejected() {
+        let text = "name: t\narch: cortex-m\nmemory:\n  - {name: sram, base: 0x20000000, size: 0x1000, perms: rw}\nextra: 1\n";
+        let err = parse_config(serde_yaml::from_str(text).unwrap()).unwrap_err();
+        assert!(err.contains("unknown machine field"), "{err}");
+    }
+}

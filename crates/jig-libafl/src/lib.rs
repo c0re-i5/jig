@@ -8,12 +8,16 @@
 //! path is still Python.
 
 mod bounces;
+pub mod campaign;
+pub mod config;
+pub mod fuzz;
 mod guest;
 mod image;
 pub mod pathmap;
 pub mod smoke;
 mod unicorn_ffi;
 
+pub use campaign::{BootReport, Campaign, SeedReport};
 pub use guest::{ExecReport, Guest, MAP_SIZE};
 pub use image::DAC_CR;
 pub use smoke::{run, SmokeSummary};

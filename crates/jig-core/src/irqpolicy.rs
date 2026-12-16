@@ -246,6 +246,39 @@ impl IrqState {
         best.map(|(_, irq)| irq)
     }
 
+    /// Drop one execution. Kept and rejected lines survive, matching `IrqPolicy.begin_execution`.
+    pub fn begin_execution(&mut self) {
+        self.events.clear();
+        self.pc_hits.clear();
+        for line in &mut self.lines {
+            line.handler_edges = 0;
+            line.set(F_FIRED, false);
+            line.set(F_ARMED, false);
+            line.set(F_ENABLED_NOW, false);
+            line.set(F_HAS_AT, false);
+            line.set(F_IN_HANDLER, false);
+            line.set(F_COMPLETED, false);
+        }
+    }
+
+    /// Keep a fired line that retired handler edges. Reject one that faulted first.
+    pub fn finish_execution(&mut self, faulted: bool) {
+        if !self.enabled {
+            return;
+        }
+        for line in &mut self.lines {
+            let fired = line.has(F_FIRED);
+            let completed = line.has(F_COMPLETED);
+            if faulted && fired && !completed {
+                line.set(F_REJECTED, true);
+                line.set(F_KEPT, false);
+            }
+            if fired && !line.has(F_REJECTED) && line.handler_edges > 0 {
+                line.set(F_KEPT, true);
+            }
+        }
+    }
+
     pub fn record(&mut self, irq: u32, reason: u32, instructions: u64, pc: u32) {
         let Some(line) = self.lines.get_mut(irq as usize) else { return };
         line.set(F_FIRED, true);

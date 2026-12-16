@@ -1,0 +1,30 @@
+# In-repo GD32F103 fixture for the standalone Rust campaign runner.
+# The image is stage4_f1.img. It is not a .bin, so it stays in the tree.
+name: stage4-f1
+arch: cortex-m
+chip: gd32f103
+chip_config:
+  flash_kb: 16
+  sram_kb: 8
+  idcode: 697364
+  hse_hz: 8000000
+run:
+  execution: block
+  block_rejoin: true
+  irq_policy: true
+  devstate: false
+  timeout_ms: 2000
+  max_instructions: 5000
+  halt_on_bkpt: true
+fuzz:
+  mode: uart
+  uart:
+    name: usart1
+    max_size: 16
+  checkpoint:
+    mode: instructions
+    instructions: 13
+  exec:
+    max_instructions: 2000
+    idle_instructions: 32
+  hang_on_limit: false

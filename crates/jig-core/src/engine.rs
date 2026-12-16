@@ -414,6 +414,15 @@ pub struct Engine {
     /// This stepped block contains a Thumb-2 PC pop, so it used to run the
     /// Python instruction hook. `irq_policy` samples those instructions.
     step_policy: bool,
+    /// Set when a hostless yield armed the stepper, so every stepped
+    /// instruction samples `irq_policy` the way Python's instruction hook does.
+    step_sample: bool,
+    /// Standalone boot. Yields stay in this process instead of the Python hook.
+    pub hostless: bool,
+    /// BKPT (Unicorn vector 7) stops the run. `run.halt_on_bkpt`.
+    pub halt_bkpt: bool,
+    /// Why an interrupt hook or a halt address stopped the run. Empty otherwise.
+    pub stop_detail: String,
     pub exc_entries: u64,
     pub exc_returns: u64,
     pub fault_text: String,
@@ -536,6 +545,10 @@ impl Engine {
             idle_halted: false,
             stepping: false,
             step_policy: false,
+            step_sample: false,
+            hostless: false,
+            halt_bkpt: true,
+            stop_detail: String::new(),
             exc_entries: 0,
             exc_returns: 0,
             fault_text: String::new(),
@@ -982,8 +995,105 @@ impl Engine {
         self.exc_entries = 0;
         self.exc_returns = 0;
         self.fault_text.clear();
+        self.fault = false;
+        self.stop_detail.clear();
+        self.reset_request = 0;
         self.disarm_step();
         self.reset_link_clocks();
+    }
+
+    pub fn install_hook_user(
+        &self,
+        kind: i32,
+        cb: *mut c_void,
+        user: *mut c_void,
+        begin: u64,
+        end: u64,
+    ) -> bool {
+        if self.hook_add == 0 || self.uc == 0 {
+            return false;
+        }
+        let add: super::HookAdd = unsafe { std::mem::transmute(self.hook_add) };
+        let mut handle = 0u64;
+        let status = unsafe { add(self.uc as *mut c_void, &mut handle, kind, cb, user, begin, end) };
+        status == 0
+    }
+
+    pub fn faulted(&self) -> bool {
+        self.fault
+    }
+
+    /// A block the fast path refused. Retire it here when it is straight, or
+    /// arm the step gate when it has to be taken one instruction at a time.
+    pub fn finish_yielded_block(&mut self, addr: u32, size: u32) {
+        let addr = addr & !1;
+        if self.stepping {
+            self.fault = true;
+            self.fault_text = "stepper asked for a host fallback".to_string();
+            self.stop_detail = self.fault_text.clone();
+            self.emu_stop();
+            return;
+        }
+        if self.fault || self.idle_halted {
+            self.emu_stop();
+            return;
+        }
+        if self.max_instructions != 0 && self.instructions >= self.max_instructions {
+            self.emu_stop();
+            return;
+        }
+        if self.halts.iter().any(|pc| *pc == addr) {
+            self.stop_detail = format!("halt address {addr:#x}");
+            self.emu_stop();
+            return;
+        }
+        if self.it_end != 0 && addr >= self.it_end {
+            self.it_end = 0;
+        }
+        if self.reset_request != 0 {
+            self.fault = true;
+            self.fault_text = format!("core reset request {}", self.reset_request);
+            self.stop_detail = self.fault_text.clone();
+            self.emu_stop();
+            return;
+        }
+        let inside_it = self.it_end != 0 && addr < self.it_end;
+        if !inside_it && !self.consider_block(addr, size) {
+            return;
+        }
+        self.step_sample = true;
+        self.arm_step();
+    }
+
+    /// Unicorn's interrupt hook. `SVC` is 2 and `BKPT` is 7, matching the Python backend.
+    pub fn on_unicorn_intr(&mut self, vector: u32) {
+        if !self.stop_detail.is_empty() {
+            self.emu_stop();
+            return;
+        }
+        if vector == 7 {
+            if self.halt_bkpt {
+                self.stop_detail = "bkpt".to_string();
+                self.emu_stop();
+            }
+            return;
+        }
+        if vector == 2 {
+            let pc = self.r32(self.reg_pc).unwrap_or(0) & !1;
+            if self.try_enter(11, pc) || self.try_enter(3, pc) {
+                self.disarm_step();
+                return;
+            }
+            self.fault = true;
+            self.fault_text = "exception 11 escalated to lockup".to_string();
+            self.stop_detail = self.fault_text.clone();
+            self.emu_stop();
+            return;
+        }
+        self.fault = true;
+        self.fault_text = format!("exception {vector}");
+        self.stop_detail = self.fault_text.clone();
+        self.emu_stop();
     }
 
     fn reset_link_clocks(&mut self) {
@@ -1714,7 +1824,19 @@ impl Engine {
             self.emu_stop();
             return;
         }
-        if self.reset_request != 0 || self.it_end != 0 {
+        if self.hostless && self.it_end != 0 && addr >= self.it_end {
+            self.it_end = 0;
+        }
+        let inside_it = self.hostless && self.it_end != 0 && addr < self.it_end;
+        if self.reset_request != 0 || (self.it_end != 0 && !self.hostless) {
+            if self.hostless && self.reset_request != 0 {
+                self.disarm_step();
+                self.fault = true;
+                self.fault_text = format!("core reset request {}", self.reset_request);
+                self.stop_detail = self.fault_text.clone();
+                self.emu_stop();
+                return;
+            }
             self.disarm_step();
             self.call_slow(addr as u64, size);
             return;
@@ -1725,31 +1847,88 @@ impl Engine {
         // Thumb-2 PC pops used to take the Python instruction hook, which is
         // where irq_policy samples post_config. The decision stays here so a
         // restored exec does not call back on every stepped instruction.
-        if self.step_policy {
+        // A hostless yield steps the whole block, so every instruction is sampled.
+        if self.step_policy || self.step_sample {
             self.irq_before(addr);
         }
         let snap = self.snap_clocks();
         let cycles = self.take_cycles(1);
         self.clock_chunk(1, cycles);
-        match self.pending_exception() {
-            Err(()) => {
-                self.restore_clocks(snap);
-                self.disarm_step();
-                self.call_slow(addr as u64, size);
-                return;
-            }
-            Ok(Some(exc)) => {
-                if self.try_enter(exc, addr) {
-                    self.sync_due_links();
+        let half = self.read_u16(addr).unwrap_or(0);
+        if self.hostless && !inside_it && (half == 0xBF20 || half == 0xBF30) {
+            match self.pending_exception() {
+                Ok(Some(exc)) => {
+                    let ret = addr.wrapping_add(2);
+                    if self.try_enter(exc, ret) {
+                        self.sync_due_links();
+                        self.disarm_step();
+                        return;
+                    }
+                    self.restore_clocks(snap);
+                    self.disarm_step();
+                    self.fault = true;
+                    self.fault_text = format!("exception {exc} escalated to lockup");
+                    self.stop_detail = self.fault_text.clone();
+                    self.emu_stop();
+                    return;
+                }
+                Ok(None) => {
+                    let _ = self.write_thumb_pc(addr.wrapping_add(2));
+                    self.retire_one(addr);
                     self.disarm_step();
                     return;
                 }
-                self.restore_clocks(snap);
-                self.disarm_step();
-                self.call_slow(addr as u64, size);
-                return;
+                Err(()) => {
+                    self.restore_clocks(snap);
+                    self.disarm_step();
+                    self.fault = true;
+                    self.fault_text = "could not read exception state".to_string();
+                    self.stop_detail = self.fault_text.clone();
+                    self.emu_stop();
+                    return;
+                }
             }
-            Ok(None) => {}
+        }
+        if !inside_it {
+            match self.pending_exception() {
+                Err(()) => {
+                    self.restore_clocks(snap);
+                    self.disarm_step();
+                    if self.hostless {
+                        self.fault = true;
+                        self.fault_text = "could not read exception state".to_string();
+                        self.stop_detail = self.fault_text.clone();
+                        self.emu_stop();
+                    } else {
+                        self.call_slow(addr as u64, size);
+                    }
+                    return;
+                }
+                Ok(Some(exc)) => {
+                    if self.try_enter(exc, addr) {
+                        self.sync_due_links();
+                        self.disarm_step();
+                        return;
+                    }
+                    self.restore_clocks(snap);
+                    self.disarm_step();
+                    if self.hostless {
+                        self.fault = true;
+                        self.fault_text = format!("exception {exc} escalated to lockup");
+                        self.stop_detail = self.fault_text.clone();
+                        self.emu_stop();
+                    } else {
+                        self.call_slow(addr as u64, size);
+                    }
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        if self.hostless && !inside_it {
+            if let Some(end) = it_span(addr, half, |pc| self.read_u16(pc)) {
+                self.it_end = end;
+            }
         }
         self.sync_due_links();
         match self.consume_return(addr) {
@@ -2228,6 +2407,7 @@ impl Engine {
     fn disarm_step(&mut self) {
         self.stepping = false;
         self.step_policy = false;
+        self.step_sample = false;
         if self.step_gate != 0 {
             unsafe { *(self.step_gate as *mut u8) = 0 };
         }
@@ -3244,6 +3424,14 @@ impl Engine {
         self.irq.load(lines, hits, events, enabled, idle_hits, post_config);
     }
 
+    pub fn irq_begin(&mut self) {
+        self.irq.begin_execution();
+    }
+
+    pub fn irq_finish(&mut self, faulted: bool) {
+        self.irq.finish_execution(faulted);
+    }
+
     /// Sample ``irq_policy`` before this instruction is checked for an exception.
     fn irq_before(&mut self, addr: u32) {
         if !self.irq.enabled {
@@ -4168,6 +4356,32 @@ fn exc_return_error(value: u32, fpu: bool) -> Option<String> {
         return Some(format!("invalid EXC_RETURN {value:#x}"));
     }
     None
+}
+
+/// Address of the first instruction after an IT block, or `None` when `first` is not IT.
+fn it_span(addr: u32, first: u16, mut read: impl FnMut(u32) -> Option<u16>) -> Option<u32> {
+    if first & 0xFF00 != 0xBF00 {
+        return None;
+    }
+    let mask = first & 0xF;
+    if mask == 0 {
+        return None;
+    }
+    let low = mask & mask.wrapping_neg();
+    let count = match low {
+        8 => 1,
+        4 => 2,
+        2 => 3,
+        1 => 4,
+        _ => return None,
+    };
+    let mut cursor = addr.wrapping_add(2);
+    for _ in 0..count {
+        let half = read(cursor)?;
+        let step = if (half >> 11) >= 0x1D { 4 } else { 2 };
+        cursor = cursor.wrapping_add(step);
+    }
+    Some(cursor)
 }
 
 fn sensitive(first: u16, has_second: bool, second: u16) -> bool {
