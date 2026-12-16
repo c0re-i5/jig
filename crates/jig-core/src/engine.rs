@@ -7,6 +7,7 @@
 //! byte, so a GPIO ``ODR`` alias never enters Python. ``collect_dirty`` lists
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
+use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::poll::{self, Hit as PollHit};
 use super::{
@@ -43,6 +44,8 @@ pub struct Cbs {
     pub redirect: u64,
     pub link: u64,
     pub policy: u64,
+    pub irq_gate: u64,
+    pub irq_note: u64,
     pub poll: u64,
     pub user: *mut c_void,
 }
@@ -153,9 +156,22 @@ struct Rcc {
     hse: u32,
     hsi: u32,
     cells: Cells,
+    /// Words at offset >= 0x100. ``Cells`` holds the first 64.
+    extra: std::collections::BTreeMap<u32, u32>,
     sysclk: u32,
     tim1: u32,
     tim2: u32,
+}
+
+/// EXTI mask, edge, and pending bits. Pending clears on a write of 1.
+///
+/// Named registers are modeled. Every other word in the window is sticky
+/// storage whose read stays unmodeled, matching ``Exti`` / ``RegFile``.
+struct Exti {
+    base: u32,
+    size: u32,
+    cells: Cells,
+    extra: std::collections::BTreeMap<u32, u32>,
 }
 
 struct Adc {
@@ -237,6 +253,7 @@ enum Dev {
     SysTick(SysTickDev),
     Dwt(DwtDev),
     Sticky(Sticky),
+    Exti(Exti),
 }
 
 impl Dev {
@@ -251,6 +268,7 @@ impl Dev {
             Dev::SysTick(d) => (d.base, d.size),
             Dev::Dwt(d) => (d.base, d.size),
             Dev::Sticky(d) => (d.base, d.size),
+            Dev::Exti(d) => (d.base, d.size),
         }
     }
 }
@@ -401,6 +419,7 @@ pub struct Engine {
     pub fault_text: String,
     mmio_log: Option<mmio_trace::MmioLog>,
     poll: poll::PollState,
+    pub irq: IrqState,
 }
 
 impl Engine {
@@ -414,6 +433,8 @@ impl Engine {
                 redirect: 0,
                 link: 0,
                 policy: 0,
+                irq_gate: 0,
+                irq_note: 0,
                 poll: 0,
                 user: std::ptr::null_mut(),
             },
@@ -520,6 +541,7 @@ impl Engine {
             fault_text: String::new(),
             mmio_log: None,
             poll: poll::PollState::new(),
+            irq: IrqState::new(),
         }
     }
 
@@ -665,6 +687,7 @@ impl Engine {
             hse: info.hse,
             hsi: info.hsi,
             cells: Cells::new(),
+            extra: std::collections::BTreeMap::new(),
             sysclk: info.hsi.max(1),
             tim1: info.hsi.max(1),
             tim2: info.hsi.max(1),
@@ -673,6 +696,20 @@ impl Engine {
             self.rcc_index = Some(index);
         }
         index
+    }
+
+    pub fn add_exti(&mut self, base: u32, size: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Exti(Exti {
+            base,
+            size,
+            cells: Cells::new(),
+            extra: std::collections::BTreeMap::new(),
+        }));
+        Some(index)
     }
 
     pub fn add_adc(&mut self, info: &JigAdcInfo, chans: &[u32]) -> usize {
@@ -1097,12 +1134,13 @@ impl Engine {
             let word = cell.off & !3;
             match dev {
                 Dev::Gpio(d) => d.modeled(word),
-                Dev::Rcc(d) => d.modeled(word),
+                Dev::Rcc(d) => word < d.size,
                 Dev::Adc(d) => d.modeled(word),
                 Dev::Dma(d) => d.modeled(word),
                 Dev::Tim(d) => d.modeled(word),
                 Dev::Dwt(_) => true,
                 Dev::Sticky(d) => word < d.size,
+                Dev::Exti(d) => word < d.size,
                 _ => false,
             }
         }).collect();
@@ -1111,6 +1149,13 @@ impl Engine {
             Dev::Gpio(d) => d.cells.load(&filtered),
             Dev::Rcc(d) => {
                 d.cells.load(&filtered);
+                d.extra.clear();
+                for cell in &filtered {
+                    let word = cell.off & !3;
+                    if word >> 2 >= 64 {
+                        d.extra.insert(word, cell.val);
+                    }
+                }
                 d.recompute();
             }
             Dev::Adc(d) => d.cells.load(&filtered),
@@ -1125,6 +1170,16 @@ impl Engine {
                 d.cells.clear();
                 for cell in &filtered {
                     d.cells.insert(cell.off & !3, cell.val);
+                }
+            }
+            Dev::Exti(d) => {
+                d.cells.load(&filtered);
+                d.extra.clear();
+                for cell in &filtered {
+                    let word = cell.off & !3;
+                    if word >> 2 >= 64 {
+                        d.extra.insert(word, cell.val);
+                    }
                 }
             }
             _ => return false,
@@ -1149,9 +1204,14 @@ impl Engine {
             }
             return n as i32;
         }
+        if let Dev::Rcc(dev) = dev {
+            return copy_wide(&dev.cells, &dev.extra, dst, cap);
+        }
+        if let Dev::Exti(dev) = dev {
+            return copy_wide(&dev.cells, &dev.extra, dst, cap);
+        }
         let cells = match dev {
             Dev::Gpio(d) => &d.cells,
-            Dev::Rcc(d) => &d.cells,
             Dev::Adc(d) => &d.cells,
             Dev::Dma(d) => &d.cells,
             Dev::Tim(d) => &d.cells,
@@ -1662,8 +1722,11 @@ impl Engine {
         // A Thumb-2 PC pop used to take the Python instruction hook, which
         // is where irq_policy's post_config pend is sampled. Do that before
         // the clock and the exception check, matching Machine._on_code.
+        // Thumb-2 PC pops used to take the Python instruction hook, which is
+        // where irq_policy samples post_config. The decision stays here so a
+        // restored exec does not call back on every stepped instruction.
         if self.step_policy {
-            self.call_policy(addr);
+            self.irq_before(addr);
         }
         let snap = self.snap_clocks();
         let cycles = self.take_cycles(1);
@@ -2170,14 +2233,6 @@ impl Engine {
         }
     }
 
-    fn call_policy(&self, addr: u32) {
-        if self.cbs.policy == 0 {
-            return;
-        }
-        let policy: super::PolicyFn = unsafe { std::mem::transmute(self.cbs.policy) };
-        unsafe { policy(addr, self.cbs.user) };
-    }
-
     fn emu_stop(&self) {
         if self.emu_stop == 0 || self.uc == 0 {
             return;
@@ -2212,6 +2267,9 @@ impl Engine {
             if let Some(index) = self.sticky_at(addr) {
                 return self.read_sticky_guest(index, addr, size);
             }
+            if let Some(index) = self.unmodeled_at(addr, size) {
+                return self.read_unmodeled_guest(index, addr, size);
+            }
         }
         self.dev_read(addr, size)
     }
@@ -2223,6 +2281,9 @@ impl Engine {
         if !self.in_bitband(addr) {
             if let Some(index) = self.sticky_at(addr) {
                 return self.write_sticky_guest(index, addr, size, value);
+            }
+            if let Some(index) = self.unmodeled_at(addr, size) {
+                return self.write_unmodeled_guest(index, addr, size, value);
             }
         }
         let mut effect = self.dev_write(addr, size, value);
@@ -2975,8 +3036,9 @@ impl Engine {
         if self.in_bitband(addr) {
             return Some(0);
         }
-        // Python polls the alias address, not the DAC or flash word under it.
-        if self.sticky_at(addr).is_some() {
+        // Python polls the alias address, not the word under it. Unmodeled
+        // RCC and EXTI words are the same: the satisfier keys on the alias.
+        if self.sticky_at(addr).is_some() || self.unmodeled_at(addr, 1).is_some() {
             return None;
         }
         if self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr) {
@@ -2993,7 +3055,7 @@ impl Engine {
     }
 
     fn store_target_byte(&mut self, addr: u32, value: u8) -> Effect {
-        if self.sticky_at(addr).is_some() {
+        if self.sticky_at(addr).is_some() || self.unmodeled_at(addr, 1).is_some() {
             return Effect::Fallback;
         }
         let modeled = self.find_dev(addr).is_some() || (0xE000_E000..0xE000_F000).contains(&addr);
@@ -3054,6 +3116,7 @@ impl Engine {
             Dev::SysTick(st) => st.read(offset, size),
             Dev::Dwt(dwt) => dwt.read(offset, size),
             Dev::Sticky(dev) => dev.read(offset, size).map(|(value, _modeled)| value),
+            Dev::Exti(exti) => exti.read(offset, size),
         };
         if let Some((data_off, before)) = usart_before {
             let shrunk = match &self.devs[index] {
@@ -3078,6 +3141,7 @@ impl Engine {
             Dev::SysTick(_) => 6,
             Dev::Dwt(_) => 7,
             Dev::Sticky(_) => 8,
+            Dev::Exti(_) => 9,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -3100,6 +3164,7 @@ impl Engine {
             5 => self.write_tim(index, offset, size, value),
             6 => self.write_systick(index, offset, size, value),
             8 => self.write_sticky_raw(index, offset, size, value),
+            9 => self.write_simple(index, offset, size, value),
             _ => self.write_simple(index, offset, size, value),
         }
     }
@@ -3111,6 +3176,117 @@ impl Engine {
         } else {
             None
         }
+    }
+
+    /// RCC or EXTI word whose Python read is unmodeled, so the poll satisfier
+    /// may rewrite it. Modeled words (CR, CFGR, EXTI IMR, ...) stay on the
+    /// plain device path.
+    fn unmodeled_at(&self, addr: u32, size: u32) -> Option<usize> {
+        let index = self.find_dev(addr)?;
+        let base = self.devs[index].base_size().0;
+        let offset = addr.wrapping_sub(base);
+        match &self.devs[index] {
+            Dev::Rcc(dev) => {
+                let word = word_of(offset, size, dev.size)?;
+                if dev.modeled(word) { None } else { Some(index) }
+            }
+            Dev::Exti(dev) => {
+                let word = word_of(offset, size, dev.size)?;
+                if dev.modeled(word) { None } else { Some(index) }
+            }
+            _ => None,
+        }
+    }
+
+    fn read_unmodeled_guest(&mut self, index: usize, addr: u32, size: u32) -> Option<u32> {
+        let base = self.devs[index].base_size().0;
+        let offset = addr.wrapping_sub(base);
+        let value = match &self.devs[index] {
+            Dev::Rcc(dev) => dev.read(offset, size)?,
+            Dev::Exti(dev) => dev.read(offset, size)?,
+            _ => return None,
+        };
+        let updated = self.satisfy_sticky_read(addr, size, value, false);
+        if updated != value {
+            match &mut self.devs[index] {
+                Dev::Rcc(dev) => { dev.write(offset, size, updated); }
+                Dev::Exti(dev) => { dev.write(offset, size, updated); }
+                _ => {}
+            }
+        }
+        Some(updated)
+    }
+
+    fn write_unmodeled_guest(&mut self, index: usize, addr: u32, size: u32, value: u32) -> Effect {
+        let base = self.devs[index].base_size().0;
+        let offset = addr.wrapping_sub(base);
+        let ok = match &mut self.devs[index] {
+            Dev::Rcc(dev) => dev.write(offset, size, value),
+            Dev::Exti(dev) => dev.write(offset, size, value),
+            _ => false,
+        };
+        if !ok {
+            return Effect::Fallback;
+        }
+        self.poll.observe_write(addr, size);
+        Effect::Done
+    }
+
+    pub fn irq_load(
+        &mut self,
+        lines: &[irqpolicy::JigIrqLine],
+        hits: &[irqpolicy::JigIrqHit],
+        events: &[irqpolicy::JigIrqEvent],
+        enabled: u32,
+        idle_hits: u32,
+        post_config: u32,
+    ) {
+        self.irq.load(lines, hits, events, enabled, idle_hits, post_config);
+    }
+
+    /// Sample ``irq_policy`` before this instruction is checked for an exception.
+    fn irq_before(&mut self, addr: u32) {
+        if !self.irq.enabled {
+            return;
+        }
+        let addr = addr & !1;
+        let instructions = self.instructions;
+        let enabled = self.ext_enabled;
+        self.irq.observe(&enabled, instructions);
+        if self.active.iter().any(|flag| *flag != 0) {
+            return;
+        }
+        let hits = self.irq.hit(addr);
+        if matches!(self.pending_exception(), Ok(Some(_))) {
+            return;
+        }
+        let half = u32::from(self.read_u16(addr).unwrap_or(0));
+        let Some(reason) = self.irq.wait_reason(half, hits, instructions) else { return };
+        if !self.irq_gate(instructions) {
+            return;
+        }
+        let enabled = self.ext_enabled;
+        let pending = self.ext_pending;
+        let Some(irq) = self.irq.choose(&enabled, &pending) else { return };
+        self.pend_irq(irq as i32);
+        self.irq.record(irq, reason, instructions, addr);
+        self.irq_note(irq, reason, instructions, addr);
+    }
+
+    fn irq_gate(&self, instructions: u64) -> bool {
+        if self.cbs.irq_gate == 0 {
+            return true;
+        }
+        let gate: super::IrqGateFn = unsafe { std::mem::transmute(self.cbs.irq_gate) };
+        unsafe { gate(instructions, self.cbs.user) != 0 }
+    }
+
+    fn irq_note(&self, irq: u32, reason: u32, instructions: u64, pc: u32) {
+        if self.cbs.irq_note == 0 {
+            return;
+        }
+        let note: super::IrqNoteFn = unsafe { std::mem::transmute(self.cbs.irq_note) };
+        unsafe { note(irq, reason, instructions, pc, self.cbs.user) };
     }
 
     fn read_sticky_guest(&mut self, index: usize, addr: u32, size: u32) -> Option<u32> {
@@ -3221,6 +3397,7 @@ impl Engine {
             Dev::Rcc(rcc) => rcc.write(offset, size, value),
             Dev::Adc(adc) => adc.write(offset, size, value),
             Dev::Dwt(dwt) => dwt.write(offset, size, value),
+            Dev::Exti(exti) => exti.write(offset, size, value),
             _ => false,
         };
         if ok { Effect::Done } else { Effect::Fallback }
@@ -3859,6 +4036,32 @@ fn mask(size: u32) -> u32 {
     if size >= 4 { 0xFFFF_FFFF } else { (1u32 << (8 * size)) - 1 }
 }
 
+fn copy_wide(cells: &Cells, extra: &std::collections::BTreeMap<u32, u32>, dst: *mut JigCell, cap: u32) -> i32 {
+    if dst.is_null() {
+        return (cells.used.count_ones() as usize + extra.len()) as i32;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    let mut n = 0usize;
+    for index in 0..64 {
+        if cells.used & (1u64 << index) == 0 {
+            continue;
+        }
+        if n >= out.len() {
+            break;
+        }
+        out[n] = JigCell { off: (index as u32) << 2, val: cells.words[index] };
+        n += 1;
+    }
+    for (off, val) in extra {
+        if n >= out.len() {
+            break;
+        }
+        out[n] = JigCell { off: *off, val: *val };
+        n += 1;
+    }
+    n as i32
+}
+
 fn extract(word: u32, offset: u32, size: u32, word_off: u32) -> u32 {
     let shift = 8 * (offset - word_off);
     (word >> shift) & mask(size)
@@ -4283,20 +4486,34 @@ impl Rcc {
         }
     }
 
-    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+    fn word_value(&self, word: u32) -> u32 {
+        if word >> 2 < 64 {
+            self.cells.get(word)
+        } else {
+            self.extra.get(&word).copied().unwrap_or(0)
+        }
+    }
+
+    fn set_word(&mut self, word: u32, value: u32) {
+        if word >> 2 < 64 {
+            self.cells.set(word, value);
+        } else {
+            self.extra.insert(word, value);
+        }
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
         let word = word_of(offset, size, self.size)?;
-        if !self.modeled(word) { return None; }
-        let stored = self.cells.get(word);
-        let shown = self.transform(word, stored);
+        let stored = self.word_value(word);
+        let shown = if self.modeled(word) { self.transform(word, stored) } else { stored };
         Some(extract(shown, offset, size, word))
     }
 
     fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
         let Some(word) = word_of(offset, size, self.size) else { return false };
-        if !self.modeled(word) { return false; }
-        let old = self.cells.get(word);
+        let old = self.word_value(word);
         let new = insert(old, offset, size, word, value);
-        self.cells.set(word, new);
+        self.set_word(word, new);
         self.recompute();
         true
     }
@@ -4757,6 +4974,51 @@ impl DwtDev {
     }
 }
 
+impl Exti {
+    fn modeled(&self, word: u32) -> bool {
+        matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14)
+    }
+
+    fn word_value(&self, word: u32) -> u32 {
+        if word >> 2 < 64 {
+            self.cells.get(word)
+        } else {
+            self.extra.get(&word).copied().unwrap_or(0)
+        }
+    }
+
+    fn set_word(&mut self, word: u32, value: u32) {
+        if word >> 2 < 64 {
+            self.cells.set(word, value);
+        } else {
+            self.extra.insert(word, value);
+        }
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        Some(extract(self.word_value(word), offset, size, word))
+    }
+
+    /// PR clears on a write of 1. SWIER sets those pending bits and sticks.
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        let old = self.word_value(word);
+        let merged = insert(old, offset, size, word, value);
+        let stored = if word == 0x14 {
+            old & !merged
+        } else if word == 0x10 {
+            let pending = self.word_value(0x14) | merged;
+            self.set_word(0x14, pending);
+            old | merged
+        } else {
+            merged
+        };
+        self.set_word(word, stored);
+        true
+    }
+}
+
 impl Sticky {
     fn owns(&self, offset: u32, size: u32) -> Option<u32> {
         word_of(offset, size, self.size)
@@ -5142,5 +5404,78 @@ mod tests {
         assert!(eng.on_mmio_read(alias, 4).is_none());
         assert!(matches!(eng.on_mmio_write(alias, 4, 1), Effect::Fallback));
         assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0));
+    }
+
+    #[test]
+    fn rcc_keeps_ready_bits_and_unmodeled_words() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_1000,
+            size: 0x400,
+            kind: 0,
+            hse: 8_000_000,
+            hsi: 8_000_000,
+        });
+        assert!(matches!(eng.on_mmio_write(0x4002_1000, 4, 1 << 24), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_1000, 4), Some((1 << 24) | (1 << 25)));
+        assert!(matches!(eng.on_mmio_write(0x4002_1018, 4, 0x41), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_1018, 4), Some(0x41));
+        assert!(matches!(eng.on_mmio_write(0x4002_1018, 1, 0x80), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_1018, 4), Some(0x80));
+        // Past the 64-word cell file. Still inside the RCC window.
+        assert!(matches!(eng.on_mmio_write(0x4002_112C, 4, 0x55), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_112C, 4), Some(0x55));
+        assert!(eng.on_mmio_read(0x4002_1400, 4).is_none());
+    }
+
+    #[test]
+    fn rcc_unmodeled_poll_matches_the_sticky_satisfier() {
+        let mut eng = polled_sticky();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_1000,
+            size: 0x400,
+            kind: 0,
+            hse: 8_000_000,
+            hsi: 8_000_000,
+        });
+        for _ in 0..7 {
+            assert_eq!(eng.on_mmio_read(0x4002_101C, 4), Some(0));
+        }
+        assert_eq!(eng.on_mmio_read(0x4002_101C, 4), Some(1));
+        assert!(matches!(eng.on_mmio_write(0x4002_101C, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_101C, 4), Some(0));
+    }
+
+    #[test]
+    fn exti_software_event_sets_pending_and_pr_clears() {
+        let mut eng = Engine::new();
+        assert!(eng.add_exti(0x4001_0400, 0x400).is_some());
+        assert!(matches!(eng.on_mmio_write(0x4001_0400, 4, 0x5), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_0400, 4), Some(0x5));
+        assert!(matches!(eng.on_mmio_write(0x4001_0410, 4, 0x1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_0410, 4), Some(0x1));
+        assert_eq!(eng.on_mmio_read(0x4001_0414, 4), Some(0x1));
+        assert!(matches!(eng.on_mmio_write(0x4001_0414, 4, 0x1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_0414, 4), Some(0));
+        assert_eq!(eng.on_mmio_read(0x4001_0410, 4), Some(0x1));
+        assert!(matches!(eng.on_mmio_write(0x4001_0420, 4, 0x9), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_0420, 4), Some(0x9));
+    }
+
+    #[test]
+    fn irq_before_pends_once_after_post_config() {
+        let mut eng = Engine::new();
+        eng.irq_load(&[], &[], &[], 1, 8, 32);
+        eng.ext_enabled[0] = 1;
+        eng.instructions = 0;
+        eng.irq_before(0x2000);
+        assert_eq!(eng.ext_pending[0], 0);
+        eng.instructions = 32;
+        eng.irq_before(0x2000);
+        assert_eq!(eng.ext_pending[0], 1);
+        assert_eq!(eng.irq.event_count(), 1);
+        eng.irq_before(0x2002);
+        assert_eq!(eng.irq.event_count(), 1);
+        assert_eq!(eng.ext_pending_count, 1);
     }
 }

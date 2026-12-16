@@ -3,10 +3,31 @@
 
 ``crates/jig-core`` is loaded as a cdylib. Unicorn's block hook, coverage
 bitmap, dirty-granule SRAM restore, NVIC/SysTick/TIM/DWT/USART clocks, the
-Cortex-M bit-band aliases, the DAC and F1 flash-controller windows, and the
-hot STM32F1/GD32F1 (and shared F4) MMIO path stay in that library. ``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0``
+Cortex-M bit-band aliases, the DAC, AFIO, and F1 flash-controller windows,
+the F1 RCC file (including its unmodeled enable words), EXTI, and the
+hot STM32F1/GD32F1 (and shared F4) MMIO path stay in that library.
+The IRQ policy's Thumb-2 PC-pop sample also stays in the library.
+``JIG_RUST_CORE=0`` skips it. ``JIG_NATIVE_BLOCK=0``
 skips it as well and keeps the pure-Python block hook. A missing toolchain
 or a failed build falls back to the C block hook, then to Python.
+
+What still enters Python on a restored execution, and why:
+
+* Cold checkpoint / boot can still yield. ``WFI`` and ``WFE`` are not
+  stepped in the core, so that block takes the Python instruction hook
+  and samples ``IrqPolicy`` there. SVC, an IT block, a halt, and the
+  instruction cap do the same.
+* ``devstate`` gate and ``on_pend`` run only when a wait is already
+  recognized and a line would be pended. They are host predicates, not a
+  per-instruction callback. With no gate installed the sample stays in
+  Rust.
+* A linked USART (RS485 DE/RE, a paced transceiver) reports TX bytes and
+  virtual time through the link callback. That is one deadline, not a
+  yield per block. A watched GPIO pin, including the DE port, is still
+  unclaimed, so those accesses fall through per access.
+* Other ``stm32_mmio`` windows (CAN, USB, BKP, PWR, SDIO, RTC, FSMC) are
+  still Python. So are the register model, the DMA injector, and a
+  device-state stash, which all hook the Python write or instruction path.
 """
 
 from __future__ import annotations
@@ -22,6 +43,15 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _UNLIM = (1 << 64) - 1
+_IRQ_KEPT = 1
+_IRQ_REJECTED = 2
+_IRQ_FIRED = 4
+_IRQ_ENABLED_NOW = 8
+_IRQ_HAS_AT = 16
+_IRQ_ARMED = 32
+_IRQ_IN_HANDLER = 64
+_IRQ_COMPLETED = 128
+_IRQ_REASONS = ("wfi", "wfe", "idle", "config")
 _SCS = 0xE000E000
 _PHASE = {"idle": 0, "staged": 1, "shifting": 2}
 _PHASE_NAME = {0: "idle", 1: "staged", 2: "shifting"}
@@ -125,6 +155,27 @@ class _PollRun(ctypes.Structure):
         ("count", ctypes.c_uint32),
         ("value", ctypes.c_uint32),
     ]
+
+
+class _IrqLine(ctypes.Structure):
+    _fields_ = [
+        ("enabled_at", ctypes.c_uint64),
+        ("handler_edges", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class _IrqEvent(ctypes.Structure):
+    _fields_ = [
+        ("irq", ctypes.c_uint32),
+        ("reason", ctypes.c_uint32),
+        ("instructions", ctypes.c_uint64),
+        ("pc", ctypes.c_uint32),
+    ]
+
+
+class _IrqHit(ctypes.Structure):
+    _fields_ = [("pc", ctypes.c_uint32), ("count", ctypes.c_uint32)]
 
 
 class _UsartInfo(ctypes.Structure):
@@ -411,6 +462,12 @@ def load_library():
         ("jig_core_poll_runs", [void_p, ctypes.POINTER(_PollRun), u32], i32),
         ("jig_core_poll_load", [void_p, ctypes.POINTER(_Cell), u32, ctypes.POINTER(_PollRun), u32], i32),
         ("jig_core_set_poll_cb", [void_p, u64], None),
+        ("jig_core_set_irq_hooks", [void_p, u64, u64], None),
+        ("jig_core_irq_load", [void_p, ctypes.POINTER(_IrqLine), u32, ctypes.POINTER(_IrqHit), u32, ctypes.POINTER(_IrqEvent), u32, u32, u32, u32], i32),
+        ("jig_core_irq_lines", [void_p, ctypes.POINTER(_IrqLine), u32], i32),
+        ("jig_core_irq_hits", [void_p, ctypes.POINTER(_IrqHit), u32], i32),
+        ("jig_core_irq_events", [void_p, ctypes.POINTER(_IrqEvent), u32], i32),
+        ("jig_core_add_exti", [void_p, u32, u32], i32),
     ):
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -472,6 +529,7 @@ class RustEngine:
         self.link_syncs = 0
         self._link_tx: dict[int, int] = {}
         self.defer_used = False
+        self._irq_python_owns = False
         self._buffers: dict[int, bytearray] = {}
         self._buffer_views: dict[int, ctypes.Array] = {}
         self._blobs: dict[int, bytes] = {}
@@ -561,13 +619,17 @@ class RustEngine:
         uart = uart_t(self._on_uart)
         link_t = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         link = link_t(self._on_link)
-        policy_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_void_p)
-        policy = policy_t(self._on_policy)
         redirect_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         redirect = redirect_t(self._on_redirect)
         poll_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
         poll = poll_t(self._on_poll)
-        self._callbacks.extend((slow, mmio, step, uart, link, policy, redirect, poll))
+        gate_t = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p)
+        note_t = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p)
+        irq_gate = gate_t(self._on_irq_gate)
+        irq_note = note_t(self._on_irq_note)
+        self._irq_gate_cb = irq_gate
+        self._irq_note_cb = irq_note
+        self._callbacks.extend((slow, mmio, step, uart, link, redirect, poll, irq_gate, irq_note))
         self.lib.jig_core_set_callbacks(
             self.handle,
             ctypes.cast(slow, ctypes.c_void_p).value or 0,
@@ -579,7 +641,7 @@ class RustEngine:
         self.lib.jig_core_set_redirect_cb(self.handle, ctypes.cast(redirect, ctypes.c_void_p).value or 0)
         self.lib.jig_core_set_poll_cb(self.handle, ctypes.cast(poll, ctypes.c_void_p).value or 0)
         self.lib.jig_core_set_link_cb(self.handle, ctypes.cast(link, ctypes.c_void_p).value or 0)
-        self.lib.jig_core_set_policy_cb(self.handle, ctypes.cast(policy, ctypes.c_void_p).value or 0)
+        self.lib.jig_core_set_policy_cb(self.handle, 0)
         step_fn = getattr(machine.backend, "_step_fn_addr", 0)
         if step_fn:
             hook = int(self.lib.jig_core_step_hook())
@@ -753,6 +815,8 @@ class RustEngine:
             return int(self.lib.jig_core_add_dwt(self.handle, ctypes.byref(info)))
         if kind == "sticky":
             return int(self.lib.jig_core_add_sticky(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
+        if kind == "exti":
+            return int(self.lib.jig_core_add_exti(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
         return -1
 
     def begin_run(self) -> None:
@@ -791,6 +855,7 @@ class RustEngine:
         self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
         owns_idle = _owns_idle(machine)
         self.lib.jig_core_set_uart_notify(self.handle, 0 if owns_idle else (1 if machine._retire_hook is not None else 0))
+        self._irq_arm(machine)
         self.lib.jig_core_set_live(self.handle, 1, 0, 0)
 
     def end_run(self) -> None:
@@ -822,6 +887,8 @@ class RustEngine:
             self._finish_idle(machine)
         self.trace_on = False
         self.lib.jig_core_arm(self.handle, 0)
+        if not self._irq_python_owns:
+            self._irq_store(machine)
         self._warn_mmio_fallback()
         self.active = False
 
@@ -1006,6 +1073,9 @@ class RustEngine:
             self._flush_cpu(machine, self._pull_cpu())
         self.lib.jig_core_set_live(self.handle, 0, 1, 1)
         self._publish_idle(machine)
+        if not self._irq_python_owns:
+            self._irq_store(machine)
+            self._irq_python_owns = True
         machine._on_block(int(address), int(size))
         self._pull_idle(machine)
         hot, uart_hot = self._compute_hot(machine)
@@ -1040,6 +1110,8 @@ class RustEngine:
         self.lib.jig_core_load_cpu(self.handle, ctypes.byref(cpu))
         self._publish_redirect(machine)
         self._set_coverage(machine)
+        self._irq_load(machine)
+        self._irq_python_owns = False
         self.lib.jig_core_set_live(self.handle, 1, 0, 0)
 
     def _on_step(self, enabled, _user) -> None:
@@ -1055,22 +1127,180 @@ class RustEngine:
         if machine is not None:
             self._refresh_retire(machine)
 
-    def _on_policy(self, address, _user) -> None:
-        """Sample ``irq_policy`` on a Thumb-2 PC-pop block.
-
-        Those blocks used to yield into ``Machine._on_code``. ``post_config``
-        pends on that hook, so skipping it moves a boot checkpoint. The NVIC
-        image is published first (enables live in the Rust shadow) and any
-        pend is loaded back before this instruction's exception check.
-        """
+    def _on_irq_gate(self, instructions, _user) -> int:
+        """Host predicate for a pend the core has already recognized."""
         machine = self._machine()
-        if machine is None or not machine.irq_policy.enabled:
+        if machine is None:
+            return 1
+        machine._instructions = int(instructions)
+        gate = machine.irq_policy.gate
+        if gate is None:
+            return 1
+        return 1 if gate() else 0
+
+    def _on_irq_note(self, irq, reason, instructions, pc, _user) -> None:
+        """Log a pend and tell ``devstate``. The event list is stored at the boundary."""
+        machine = self._machine()
+        if machine is None:
             return
-        cpu = self._pull_cpu()
-        machine._instructions = int(cpu.instructions)
-        self._flush_nvic(machine)
-        machine.irq_policy.before_service(machine, int(address) & ~1)
-        self._load_nvic(machine)
+        machine._instructions = int(instructions)
+        reason_i = int(reason)
+        reason_s = _IRQ_REASONS[reason_i] if 0 <= reason_i < len(_IRQ_REASONS) else "config"
+        irq_i = int(irq)
+        address = int(pc) & ~1
+        logging.getLogger("rehost.irqpolicy").info(
+            "irq policy pended IRQ %d at %#x after %d instructions (%s)",
+            irq_i,
+            address,
+            int(instructions),
+            reason_s,
+        )
+        note = machine.irq_policy.on_pend
+        if note is not None:
+            note(irq_i, reason_s)
+
+    def _irq_arm(self, machine) -> None:
+        """Copy the host policy into the core for this execution."""
+        policy = machine.irq_policy
+        gate = 0
+        note = 0
+        if policy.enabled:
+            if policy.gate is not None:
+                gate = ctypes.cast(self._irq_gate_cb, ctypes.c_void_p).value or 0
+            note = ctypes.cast(self._irq_note_cb, ctypes.c_void_p).value or 0
+        self.lib.jig_core_set_irq_hooks(self.handle, gate, note)
+        self._irq_load(machine)
+        self._irq_python_owns = False
+
+    def _irq_load(self, machine) -> None:
+        """Python policy state becomes the core's copy."""
+        policy = machine.irq_policy
+        if not policy.enabled:
+            self.lib.jig_core_irq_load(self.handle, None, 0, None, 0, None, 0, 0, 8, 32)
+            return
+        lines = (_IrqLine * 256)()
+        enabled_now = policy._enabled_now
+        for irq in range(256):
+            flags = 0
+            if irq in policy.kept:
+                flags |= _IRQ_KEPT
+            if irq in policy.rejected:
+                flags |= _IRQ_REJECTED
+            if irq in policy._fired:
+                flags |= _IRQ_FIRED
+            if irq < len(enabled_now) and enabled_now[irq]:
+                flags |= _IRQ_ENABLED_NOW
+            if irq in policy._enabled_at:
+                flags |= _IRQ_HAS_AT
+                lines[irq].enabled_at = int(policy._enabled_at[irq]) & _UNLIM
+            if irq in policy.armed:
+                flags |= _IRQ_ARMED
+            if irq in policy._in_handler:
+                flags |= _IRQ_IN_HANDLER
+            if irq in policy._completed:
+                flags |= _IRQ_COMPLETED
+            lines[irq].handler_edges = int(policy.handler_edges.get(irq, 0)) & 0xFFFFFFFF
+            lines[irq].flags = flags
+        hit_items = list(policy._pc_hits.items())
+        hits = (_IrqHit * len(hit_items))() if hit_items else None
+        for slot, (pc, count) in enumerate(hit_items):
+            hits[slot].pc = int(pc) & 0xFFFFFFFF
+            hits[slot].count = int(count) & 0xFFFFFFFF
+        event_items = list(policy.events)
+        events = (_IrqEvent * len(event_items))() if event_items else None
+        reason_of = {name: index for index, name in enumerate(_IRQ_REASONS)}
+        for slot, event in enumerate(event_items):
+            events[slot].irq = int(event["irq"]) & 0xFFFFFFFF
+            events[slot].reason = reason_of.get(str(event["reason"]), 3)
+            events[slot].instructions = int(event["instructions"]) & _UNLIM
+            pc = event["pc"]
+            events[slot].pc = int(pc, 0) if isinstance(pc, str) else int(pc) & 0xFFFFFFFF
+        if self.lib.jig_core_irq_load(
+            self.handle,
+            lines,
+            256,
+            hits,
+            len(hit_items),
+            events,
+            len(event_items),
+            1,
+            int(policy.idle_hits) & 0xFFFFFFFF,
+            int(policy.post_config) & 0xFFFFFFFF,
+        ) != 0:
+            raise RuntimeError("jig_core_irq_load failed")
+
+    def _irq_store(self, machine) -> None:
+        """Core policy state becomes the host object ``finish`` reads."""
+        policy = machine.irq_policy
+        if not policy.enabled:
+            return
+        nlines = int(self.lib.jig_core_irq_lines(self.handle, None, 0))
+        lines = (_IrqLine * max(nlines, 0))()
+        if nlines > 0:
+            nlines = int(self.lib.jig_core_irq_lines(self.handle, lines, nlines))
+        nhits = int(self.lib.jig_core_irq_hits(self.handle, None, 0))
+        hits = (_IrqHit * max(nhits, 0))()
+        if nhits > 0:
+            nhits = int(self.lib.jig_core_irq_hits(self.handle, hits, nhits))
+        nevents = int(self.lib.jig_core_irq_events(self.handle, None, 0))
+        events = (_IrqEvent * max(nevents, 0))()
+        if nevents > 0:
+            nevents = int(self.lib.jig_core_irq_events(self.handle, events, nevents))
+        kept: set[int] = set()
+        rejected: set[int] = set()
+        fired: set[int] = set()
+        armed: set[int] = set()
+        in_handler: set[int] = set()
+        completed: set[int] = set()
+        enabled_now = [False] * 256
+        enabled_at: dict[int, int] = {}
+        handler_edges: dict[int, int] = {}
+        for irq in range(min(max(nlines, 0), 256)):
+            flags = int(lines[irq].flags)
+            if flags & _IRQ_KEPT:
+                kept.add(irq)
+            if flags & _IRQ_REJECTED:
+                rejected.add(irq)
+            if flags & _IRQ_FIRED:
+                fired.add(irq)
+            if flags & _IRQ_ENABLED_NOW and irq < 256:
+                enabled_now[irq] = True
+            if flags & _IRQ_HAS_AT:
+                enabled_at[irq] = int(lines[irq].enabled_at)
+            if flags & _IRQ_ARMED:
+                armed.add(irq)
+            if flags & _IRQ_IN_HANDLER:
+                in_handler.add(irq)
+            if flags & _IRQ_COMPLETED:
+                completed.add(irq)
+            edges = int(lines[irq].handler_edges)
+            if edges:
+                handler_edges[irq] = edges
+        policy.kept = kept
+        policy.rejected = rejected
+        policy._fired = fired
+        policy._enabled_now = enabled_now
+        policy._enabled_at = enabled_at
+        policy.armed = armed
+        policy._in_handler = in_handler
+        policy._completed = completed
+        policy.handler_edges = handler_edges
+        policy._pc_hits = {
+            int(hits[slot].pc) & ~1: int(hits[slot].count) for slot in range(max(nhits, 0))
+        }
+        stored = []
+        for slot in range(max(nevents, 0)):
+            reason_i = int(events[slot].reason)
+            reason_s = _IRQ_REASONS[reason_i] if 0 <= reason_i < len(_IRQ_REASONS) else "config"
+            stored.append(
+                {
+                    "irq": int(events[slot].irq),
+                    "reason": reason_s,
+                    "instructions": int(events[slot].instructions),
+                    "pc": f"0x{int(events[slot].pc):x}",
+                }
+            )
+        policy.events = stored
 
     def _on_link(self, index, steps, cycles, _user) -> int:
         """Deliver owed time and new TX bytes to a claimed UART's serial device.
@@ -1843,10 +2073,12 @@ def _claim_kind(plugin) -> str | None:
         return "systick"
     if name == "Dwt":
         return "dwt"
-    # DAC and the F1 flash controller are sticky unmodeled windows. The
-    # ready-bit poll for those reads lives in the core. Other ``stm32_mmio``
-    # blocks (AFIO, CAN, USB) stay in Python.
-    if name == "Mmio" and getattr(plugin, "name", "") in ("dac", "flash_if"):
+    if name == "Exti":
+        return "exti"
+    # Sticky unmodeled windows whose ready-bit poll lives in the core.
+    # Other ``stm32_mmio`` blocks (CAN, USB, BKP, PWR, SDIO, RTC, FSMC)
+    # stay in Python.
+    if name == "Mmio" and getattr(plugin, "name", "") in ("dac", "flash_if", "afio"):
         return "sticky"
     return None
 

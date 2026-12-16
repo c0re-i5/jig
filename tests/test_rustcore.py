@@ -824,11 +824,11 @@ inner:
     assert native.link_syncs < 64
     assert machine._fast_block_count > native.link_syncs * 100
     assert 0x40004800 not in addrs and 0x40004804 not in addrs
-    # DAC and the flash controller are claimed. AFIO and the watched GPIO
-    # port still fall through; RCC is not touched by this guest.
+    # DAC, the flash controller, and AFIO are claimed. The watched GPIO
+    # port still falls through; RCC is not touched by this guest.
     assert 0x40007400 not in addrs
     assert 0x40022000 not in addrs
-    assert 0x40010000 in addrs
+    assert 0x40010000 not in addrs
     assert any(0x40010800 <= addr < 0x40010C00 for addr in addrs)
 
 
@@ -959,3 +959,148 @@ def test_dac_and_flash_match_python_and_leave_the_fallback_log(monkeypatch, capl
     assert rust.read_mmio(0x4002200C, 4) == 1
     assert rust.poll.sticky[0x4002200C] == 1
     assert rust.peripheral("dac").cells.get(4, 0) == 0x44
+
+
+# F1 RCC enable words, AFIO.MAPR, and EXTI SWIER/PR. The poll is the same
+# shape GCC emits for ``while (!(reg & 1))`` on an unmodeled enable bit.
+_F1_WINDOWS = """
+        .word 0x20001000
+        .thumb_word reset
+reset:
+        movs r3, #1
+        movw r4, #0
+        movt r4, #0x2000
+        movw r0, #0x1000
+        movt r0, #0x4002
+        movs r1, #1
+        lsls r1, r1, #24
+        str r1, [r0]
+        ldr r2, [r0]
+        str r2, [r4]
+        movs r1, #0x41
+        str r1, [r0, #0x18]
+        ldr r2, [r0, #0x18]
+        str r2, [r4, #4]
+        movs r1, #0x55
+        str r1, [r0, #0x2C]
+        ldr r2, [r0, #0x2C]
+        str r2, [r4, #8]
+        adds r0, #0x1C
+spin:
+        ldr r2, [r0]
+        ands r2, r3
+        beq spin
+        str r2, [r4, #12]
+        movw r0, #4
+        movt r0, #0x4001
+        movs r1, #7
+        str r1, [r0]
+        ldr r2, [r0]
+        str r2, [r4, #16]
+        movw r0, #0x400
+        movt r0, #0x4001
+        movs r1, #5
+        str r1, [r0]
+        movs r1, #1
+        str r1, [r0, #0x10]
+        ldr r2, [r0, #0x14]
+        str r2, [r4, #20]
+        str r1, [r0, #0x14]
+        ldr r2, [r0, #0x14]
+        str r2, [r4, #24]
+        b done
+done:
+        bkpt #0
+"""
+
+
+def test_rcc_afio_and_exti_match_python_and_leave_the_fallback_log(monkeypatch, caplog):
+    """gd32f103 RCC, AFIO, and EXTI stay in the core, including the enable-bit poll."""
+    import logging
+
+    _require_rust()
+    caplog.set_level(logging.INFO, logger="rehost.poll")
+    image, _labels = assemble_image(_F1_WINDOWS, base=0x08000000)
+
+    def run(rust: bool) -> dict:
+        monkeypatch.setenv("JIG_RUST_CORE", "1" if rust else "0")
+        monkeypatch.setenv("JIG_NATIVE_BLOCK", "1")
+        config = parse_config(
+            {
+                "name": "f1-windows",
+                "arch": "cortex-m",
+                "chip": "gd32f103",
+                "chip_config": {"sram_kb": 64, "flash_kb": 64},
+                "boot": {"mode": "vector", "vector_base": 0x08000000},
+                "run": {
+                    "execution": "block",
+                    "block_rejoin": True,
+                    "timeout_ms": 2000,
+                    "max_instructions": 5000,
+                    "halt_on_bkpt": True,
+                    "trace_limit": 0,
+                },
+            }
+        )
+        machine = Machine(config)
+        machine.load_image(image, base=0x08000000)
+        machine.boot()
+        result = machine.run()
+        native = machine._native
+        return {
+            "status": result.status,
+            "detail": result.detail,
+            "sram": machine.read_memory(0x20000000, 28),
+            "cr": machine.peripheral("rcc").cells.get(0, 0),
+            "apb2enr": machine.peripheral("rcc").cells.get(0x18, 0),
+            "cfg1": machine.peripheral("rcc").cells.get(0x2C, 0),
+            "apb1enr": machine.peripheral("rcc").cells.get(0x1C, 0),
+            "mapr": machine.peripheral("afio").cells.get(4, 0),
+            "imr": machine.peripheral("exti").cells.get(0, 0),
+            "swier": machine.peripheral("exti").cells.get(0x10, 0),
+            "pr": machine.peripheral("exti").cells.get(0x14, 0),
+            "sticky": dict(machine.poll.sticky),
+            "events": list(machine.poll.events),
+            "fallback": list(getattr(native, "mmio_fallback_addrs", []) or []),
+            "slow": 0 if native is None else int(getattr(native, "slow_trips", 0)),
+            "native": type(native).__name__ if native is not None else "",
+            "claimed": sorted(
+                name
+                for name in ("rcc", "afio", "exti")
+                if native is not None
+                and hasattr(native, "_by_plugin")
+                and id(machine.peripheral(name)) in native._by_plugin
+            ),
+        }
+
+    python = run(False)
+    assert python["status"] == "halted", python["detail"]
+    rust = run(True)
+    assert rust["native"] == "RustEngine"
+    assert rust["claimed"] == ["afio", "exti", "rcc"]
+    assert rust["status"] == python["status"]
+    assert rust["sram"] == python["sram"]
+    for key in ("cr", "apb2enr", "cfg1", "apb1enr", "mapr", "imr", "swier", "pr", "sticky", "events"):
+        assert rust[key] == python[key], key
+    assert rust["cr"] == 1 << 24
+    assert rust["apb2enr"] == 0x41
+    assert rust["cfg1"] == 0x55
+    assert rust["apb1enr"] == 1
+    assert rust["mapr"] == 7
+    assert rust["imr"] == 5
+    assert rust["swier"] == 1
+    assert rust["pr"] == 0
+    assert rust["sticky"][0x4002101C] == 1
+    for addr in (
+        0x40021000,
+        0x40021018,
+        0x4002101C,
+        0x4002102C,
+        0x40010004,
+        0x40010400,
+        0x40010410,
+        0x40010414,
+    ):
+        assert addr not in rust["fallback"], hex(addr)
+    assert rust["fallback"] == []
+    assert rust["slow"] <= 1
