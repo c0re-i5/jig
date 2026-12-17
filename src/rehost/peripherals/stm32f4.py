@@ -873,30 +873,37 @@ def _crc_word(crc: int, word: int) -> int:
     return crc
 
 
+# GRSTCTL bits the core clears by itself: CSRST, RXFFLSH, TXFFLSH.
+_GRST_SELF_CLEAR = (1 << 0) | (1 << 4) | (1 << 5)
+_GRST_AHBIDL = 1 << 31
+
+
 @register("stm32_otg")
 class Otg(RegFile):
-    """USB OTG core-reset handshake. Enumeration is not modeled.
+    """USB OTG core-reset and FIFO-flush handshake. Enumeration is not modeled.
 
-    ``GRSTCTL.CSRST`` reads as 0 after the write that set it, and
-    ``AHBIDL`` reads as 1 so the core-reset poll finishes.
-    ``irq``, ``usb_cdc``, and ``connect_after_us`` are board wiring for the
-    Rust DWC2 model. This plugin still only answers the core-reset poll.
+    ``GRSTCTL.CSRST``, ``RXFFLSH``, and ``TXFFLSH`` read as 0 after the write
+    that set them, and ``AHBIDL`` reads as 1 so a core-reset or FIFO-flush
+    poll finishes. ``irq``, ``usb_cdc``, and ``connect_after_us`` are wiring
+    for the Rust DWC2 model. This plugin still only answers that handshake.
     """
 
     config_keys = RegFile.config_keys | {"irq", "usb_cdc", "connect_after_us"}
     modeled_offsets = frozenset({0x10, 0x14})
     reset_values: ClassVar[dict[int, int]] = {0x10: 0x80000000}
     register_names: ClassVar[dict[int, str]] = {0x10: "GRSTCTL", 0x14: "GINTSTS", 0x18: "GINTMSK"}
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x10: {0: "CSRST", 31: "AHBIDL"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x10: {0: "CSRST", 4: "RXFFLSH", 5: "TXFFLSH", 31: "AHBIDL"}
+    }
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x10:
-            return (stored & ~1) | (1 << 31)
+            return (stored & ~_GRST_SELF_CLEAR) | _GRST_AHBIDL
         return stored
 
     def transform_write(self, offset: int, old: int, new: int) -> int:
         if offset == 0x10:
-            return new & ~1
+            return new & ~_GRST_SELF_CLEAR
         return new
 
 

@@ -769,6 +769,31 @@ def test_instructions_per_us_slows_virtual_timers():
     assert fast > slow >= 1
 
 
+def test_otg_fifo_flush_bits_clear_on_write_and_read():
+    """GRSTCTL.RXFFLSH and TXFFLSH clear themselves, the same way CSRST does."""
+    otg = create_peripheral("stm32_otg", name="otg", base=0x50000000, size=0x400)
+    csrst = 1 << 0
+    rxfflsh = 1 << 4
+    txfflsh = 1 << 5
+    ahbidl = 1 << 31
+    txfnum = 0x10 << 6
+    other = 1 << 11
+    assert otg.read(0x10, 4) & ahbidl
+    otg.write(0x10, 4, csrst | rxfflsh | txfflsh | txfnum)
+    shown = otg.read(0x10, 4)
+    assert shown & (csrst | rxfflsh | txfflsh) == 0
+    assert shown & ahbidl
+    assert shown & txfnum == txfnum
+    # A read masks the flush bits even when storage still has them set.
+    otg.cells[0x10] = rxfflsh | txfflsh | other
+    shown = otg.read(0x10, 4)
+    assert shown & (csrst | rxfflsh | txfflsh) == 0
+    assert shown & ahbidl
+    assert shown & other
+    otg.write(0x10, 1, rxfflsh)
+    assert otg.read(0x10, 4) & rxfflsh == 0
+
+
 def test_decode_poll_matches_gcc_ready_bit_loops():
     # ldr r3, [r0]; tst.w r3, #1<<25; beq.n back to the load
     blob = bytes.fromhex("0368 13f0 007f fbd0".replace(" ", ""))

@@ -138,6 +138,9 @@ pub struct Campaign {
     rams: Vec<SavedRam>,
     sram_base: u32,
     snap: GuestSnap,
+    /// Set by `restore`. The next `execute` loads `snap.it_end` and clears
+    /// this. Boot chunks that did not restore keep the engine's `it_end`.
+    resume_snapshot: bool,
     kinds: Vec<DevKind>,
     uart: Option<u32>,
     uart_max: usize,
@@ -395,6 +398,7 @@ impl Campaign {
                 devices: Vec::new(),
                 fpu: fpu_state,
             },
+            resume_snapshot: false,
             kinds,
             uart: uart_index,
             uart_max,
@@ -760,6 +764,17 @@ impl Campaign {
         self.edges[0] = 1;
         self.eng
             .set_coverage(self.edges.as_mut_ptr() as u64, (MAP_SIZE - 1) as u32, 0);
+        // `snap.it_end` is 0 until `capture`. A boot slice that stops inside
+        // an IT span must keep the engine's end address for the next chunk.
+        // `restore` asks for the checkpoint value instead.
+        let it_end = if self.resume_snapshot {
+            self.resume_snapshot = false;
+            self.snap.it_end
+        } else {
+            let mut held = zero_cpu();
+            self.eng.store_cpu(&mut held);
+            held.it_end
+        };
         self.eng.load_cpu(&JigCpu {
             instructions: 0,
             cycle_acc: 0,
@@ -776,7 +791,7 @@ impl Campaign {
             in_handler: 0,
             reset_request: 0,
             fault: 0,
-            it_end: self.snap.it_end,
+            it_end,
             retire_consumed: 0,
             fast_blocks: 0,
             shadow_live: 1,
@@ -788,10 +803,42 @@ impl Campaign {
         } else {
             self.eng.set_idle(-1, 0, 0, 0);
         }
-        let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? | 1;
-        let status = unsafe { uc_emu_start(self.uc, pc, 0, timeout_ms.saturating_mul(1000), 0) };
+        let mut start_pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? | 1;
+        let wall = Instant::now();
+        let mut status = unicorn_ffi::UC_ERR_OK;
         let mut timed_out = 0usize;
-        unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
+        // How many times this slice has already resumed at a redirect target.
+        let mut restarts = 0u32;
+        loop {
+            let timeout_us = match remaining_timeout_us(timeout_ms, wall) {
+                Some(us) => us,
+                None => {
+                    timed_out = 1;
+                    break;
+                }
+            };
+            let retired_before = self.eng.instructions;
+            status = unsafe { uc_emu_start(self.uc, start_pc, 0, timeout_us, 0) };
+            unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
+            // A redirect miss stops with UC_ERR_OK and an empty detail. Python
+            // starts again at redirect_pc from the callback. Resume here, at
+            // the same CPU and peripheral state, with the time still left.
+            let Some(target) = self.eng.take_redirect_restart() else {
+                break;
+            };
+            let instructions = self.eng.instructions;
+            let under_limit = max_instructions == 0 || instructions < max_instructions;
+            if status != unicorn_ffi::UC_ERR_OK || self.eng.faulted() || timed_out != 0 || !under_limit {
+                break;
+            }
+            // The miss itself often retires nothing: it is the block hook.
+            // A later resume that also retires nothing would spin.
+            if restarts > 0 && instructions == retired_before {
+                break;
+            }
+            restarts = restarts.saturating_add(1);
+            start_pc = u64::from(target & !1) | 1;
+        }
         let pc_now = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
         let instructions = self.eng.instructions;
         let detail = if !self.eng.stop_detail.is_empty() {
@@ -930,8 +977,21 @@ impl Campaign {
         self.eng.load_nvic(&self.snap.nvic);
         self.eng.load_fpu(&self.snap.fpu);
         restore_devices(&mut self.eng, &self.snap.devices);
+        self.resume_snapshot = true;
         Ok(())
     }
+}
+
+/// Microseconds still left in `timeout_ms`, or `None` when the budget is spent.
+///
+/// A zero timeout is unlimited, matching `uc_emu_start`.
+fn remaining_timeout_us(timeout_ms: u64, wall: Instant) -> Option<u64> {
+    if timeout_ms == 0 {
+        return Some(0);
+    }
+    let budget = timeout_ms.saturating_mul(1000);
+    let elapsed = wall.elapsed().as_micros() as u64;
+    budget.checked_sub(elapsed)
 }
 
 impl Drop for Campaign {
@@ -944,6 +1004,7 @@ impl Drop for Campaign {
     }
 }
 
+#[derive(Debug)]
 struct RunStop {
     status: String,
     detail: String,
@@ -2216,5 +2277,157 @@ devices:
         assert_eq!(frame_usb(b"abc\r", 8, true), b"abc\r");
         assert_eq!(frame_usb(b"", 8, true), b"\n");
         assert_eq!(frame_usb(b"abcdef", 4, true), b"abcd");
+    }
+}
+
+#[cfg(test)]
+mod redirect_restart {
+    use super::*;
+    use crate::config::parse_config;
+
+    const FLASH: u32 = 0x0800_0000;
+    const SRAM: u32 = 0x2000_0000;
+    const MISS: u32 = FLASH + 0x100;
+    const HANDLER: u32 = FLASH + 0x200;
+    const IT: u32 = FLASH + 0x180;
+    const SENTINEL: u32 = 0x3C;
+
+    fn slice_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x220];
+        put_word(&mut image, 0x00, SRAM + 0x2000);
+        put_word(&mut image, 0x04, FLASH + 0x09);
+        put_half(&mut image, 0x08, 0xBE00);
+        // Straight block that must not run when a redirect is outstanding.
+        put_half(&mut image, 0x100, 0x2007);
+        put_half(&mut image, 0x102, 0xE7FE);
+        // ittt cs ; three movs ; mov ; bkpt. The span ends at IT + 8.
+        put_half(&mut image, 0x180, 0xBF2E);
+        put_half(&mut image, 0x182, 0x2001);
+        put_half(&mut image, 0x184, 0x2102);
+        put_half(&mut image, 0x186, 0x2203);
+        put_half(&mut image, 0x188, 0x2304);
+        put_half(&mut image, 0x18A, 0xBE00);
+        // Resume target: store a sentinel, then bkpt.
+        put_half(&mut image, 0x200, 0x2000 | SENTINEL as u16);
+        put_half(&mut image, 0x202, 0x4901);
+        put_half(&mut image, 0x204, 0x6008);
+        put_half(&mut image, 0x206, 0xBE00);
+        put_word(&mut image, 0x208, SRAM);
+        image
+    }
+
+    fn put_half(image: &mut [u8], off: u32, half: u16) {
+        let off = off as usize;
+        image[off..off + 2].copy_from_slice(&half.to_le_bytes());
+    }
+
+    fn put_word(image: &mut [u8], off: u32, word: u32) {
+        let off = off as usize;
+        image[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    fn boot_slice() -> Campaign {
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                r#"
+name: slice
+arch: cortex-m
+chip: stm32f103
+chip_config:
+  flash_kb: 16
+  sram_kb: 8
+run:
+  execution: block
+  block_rejoin: true
+  timeout_ms: 2000
+  max_instructions: 1000
+  halt_on_bkpt: true
+"#,
+            )
+            .unwrap(),
+        )
+        .expect("yaml");
+        Campaign::boot(&cfg, &slice_image()).expect("boot")
+    }
+
+    fn it_end_of(eng: &Engine) -> u32 {
+        let mut cpu = zero_cpu();
+        eng.store_cpu(&mut cpu);
+        cpu.it_end
+    }
+
+    #[test]
+    fn hostless_redirect_miss_restarts_instead_of_halting() {
+        let mut campaign = boot_slice();
+        assert_eq!(campaign.sram_base, SRAM);
+        write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC, u64::from(MISS)).expect("pc");
+        campaign.eng.redirect_valid = true;
+        campaign.eng.redirect_pc = HANDLER;
+        let stop = campaign.execute(64, 1000, None).expect("execute");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        assert_eq!(stop.detail, "bkpt", "{stop:?}");
+        assert_eq!(stop.pc & !1, HANDLER + 6, "{stop:?}");
+        assert!(stop.instructions > 0, "{stop:?}");
+        assert_eq!(campaign.sram_u32(0).unwrap(), SENTINEL, "{stop:?}");
+        assert_eq!(campaign.eng.take_redirect_restart(), None);
+    }
+
+    #[test]
+    fn execute_keeps_it_end_across_chunks_until_restore() {
+        let mut campaign = boot_slice();
+        write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC, u64::from(IT)).expect("pc");
+        // Carry set so the `ittt cs` body retires instead of being skipped.
+        write_reg(
+            campaign.uc,
+            unicorn_ffi::UC_ARM_REG_XPSR,
+            (1 << 24) | (1 << 29),
+        )
+        .expect("xpsr");
+        let first = campaign.execute(2, 1000, None).expect("first chunk");
+        assert_eq!(first.status, "instruction_limit", "{first:?}");
+        assert_eq!(it_end_of(&campaign.eng), IT + 8, "{first:?}");
+        // A stop inside the span can land on the first instruction after it
+        // when Unicorn defers `emu_stop` until the IT block ends. Step back
+        // into the span so the next chunk is still inside it.
+        write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC, u64::from(IT + 2)).expect("rewind");
+
+        // Drop the IT opcode so a lookback cannot rediscover the span.
+        let page = u64::from(FLASH);
+        check(
+            unsafe {
+                unicorn_ffi::uc_mem_protect(
+                    campaign.uc,
+                    page,
+                    PAGE as usize,
+                    unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE | unicorn_ffi::UC_PROT_EXEC,
+                )
+            },
+            "open flash",
+        )
+        .expect("protect");
+        write_mem(campaign.uc, IT, &0xBF00u16.to_le_bytes()).expect("patch");
+        check(
+            unsafe {
+                unicorn_ffi::uc_mem_protect(
+                    campaign.uc,
+                    page,
+                    PAGE as usize,
+                    unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_EXEC,
+                )
+            },
+            "close flash",
+        )
+        .expect("protect");
+        unsafe { unicorn_ffi::uc_ctl(campaign.uc, unicorn_ffi::ctl_flush_tb()) };
+
+        let second = campaign.execute(1, 1000, None).expect("second chunk");
+        assert_eq!(second.status, "instruction_limit", "{second:?}");
+        assert_eq!(it_end_of(&campaign.eng), IT + 8, "{second:?}");
+
+        campaign.restore().expect("restore");
+        let restored = campaign.execute(4, 1000, None).expect("restored chunk");
+        assert_eq!(restored.status, "halted", "{restored:?}");
+        assert_eq!(restored.detail, "bkpt", "{restored:?}");
+        assert_eq!(it_end_of(&campaign.eng), 0, "{restored:?}");
     }
 }
