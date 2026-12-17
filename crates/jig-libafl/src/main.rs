@@ -81,6 +81,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut stats_secs: u64 = 2;
     let mut cmplog = true;
     let mut keep_duplicates = false;
+    let mut tui = false;
     let mut protocol = jig_libafl::protocol::ProtocolMode::Auto;
     let mut verify = false;
     let mut index = 0;
@@ -164,6 +165,10 @@ fn drive(args: &[String]) -> Result<(), String> {
                 keep_duplicates = true;
                 index += 1;
             }
+            "--tui" => {
+                tui = true;
+                index += 1;
+            }
             "--protocol" => {
                 protocol = jig_libafl::protocol::parse_protocol(&next()?)?;
                 index += 2;
@@ -220,6 +225,15 @@ fn drive(args: &[String]) -> Result<(), String> {
     options.cmplog = cmplog;
     options.keep_duplicates = keep_duplicates;
     options.protocol = protocol;
+    options.tui = tui;
+    options.firmware_name = firmware_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("firmware")
+        .to_string();
+    options.machine_name = cfg.name.clone();
+    options.chip_name = cfg.chip.clone().unwrap_or_default();
+    options.flash_alias = cfg.memory.iter().any(|region| region.name == "flash_alias");
     options.reboot = Some((cfg, image));
     let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
     println!("execs: {}", summary.execs);
@@ -435,6 +449,11 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
                       (kind, crash PC, and LR) so a resumed run does not
                       fill crashes/ with the same bucket again.
                       unique_crashes in the stats line counts signatures
+  --tui               open the bench dashboard on a terminal. Workers keep
+                      fuzzing; the screen redraws on the UI thread. q or
+                      ctrl-c stops the run and prints the usual summary.
+                      When stdout is not a terminal, fuzzing continues with
+                      the --stats-secs lines
 ";
     let frontier = "\
 jig-libafl frontier --config <yaml> [--firmware <image>] --corpus <dir> [--top N]

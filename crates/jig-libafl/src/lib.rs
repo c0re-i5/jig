@@ -20,6 +20,7 @@ pub mod pathmap;
 pub mod protocol;
 pub mod smoke;
 pub mod triage;
+mod tui;
 mod unicorn_ffi;
 
 pub use campaign::{BootReport, Campaign, SeedReport};

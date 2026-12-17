@@ -218,4 +218,5 @@ fn triage_help_mentions_json_and_fuzz_help_mentions_duplicates() {
     let fuzz_text = String::from_utf8(fuzz.stdout).unwrap();
     assert!(fuzz_text.contains("--keep-duplicates"), "{fuzz_text}");
     assert!(fuzz_text.contains("unique_crashes"), "{fuzz_text}");
+    assert!(fuzz_text.contains("--tui"), "{fuzz_text}");
 }
