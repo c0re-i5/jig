@@ -195,6 +195,8 @@ _FUZZ_KEYS = {
     "mode",
     "buffer",
     "uart",
+    "peripheral",
+    "usb_cdc",
     "crash_addresses",
     "checkpoint",
     "exec",
@@ -204,6 +206,7 @@ _FUZZ_KEYS = {
 _PROTOCOLS = {"auto", "none", "fx3u", "modbus-rtu"}
 _BUFFER_KEYS = {"address", "max_size", "length_address"}
 _UART_FUZZ_KEYS = {"name", "max_size"}
+_USB_CDC_FUZZ_KEYS = {"max_size", "newline"}
 _CHECKPOINT_KEYS = {"mode", "idle_instructions", "max_instructions", "contains", "instructions"}
 _EXEC_KEYS = {"max_instructions", "timeout_ms", "idle_instructions"}
 _LOAD_KEYS = {"base"}
@@ -389,6 +392,13 @@ class FuzzConfig:
     # Framing for the Rust runner: ``auto``, ``none``, ``fx3u``, or
     # ``modbus-rtu``. Omitted means auto, which inspects the seeds.
     protocol: str | None = None
+    # ``usb_cdc`` target. A device name or the peripheral it attaches to.
+    # None selects the first ``devices`` entry of kind ``usb_cdc``.
+    peripheral: str | None = None
+    # Bulk OUT clip for ``usb_cdc``. Unused by the other modes.
+    usb_max: int = 4096
+    # Append a newline unless the testcase already ends in ``\\n`` or ``\\r``.
+    usb_newline: bool = False
 
 
 @dataclass
@@ -538,6 +548,8 @@ def parse_config(data: Any) -> MachineConfig:
     else:
         unmapped = _parse_unmapped(root.get("unmapped"))
     fuzz = _parse_fuzz(root.get("fuzz")) if "fuzz" in root and root.get("fuzz") is not None else None
+    if fuzz is not None and fuzz.mode == "usb_cdc":
+        _check_usb_cdc(root, fuzz)
     if fuzz is not None:
         _check_exec_limits(run, fuzz)
     load_base = flash_base if chip_name else 0
@@ -1291,14 +1303,24 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
     raw = _mapping(value, "fuzz")
     _check_keys(raw, _FUZZ_KEYS, "fuzz")
     mode = raw.get("mode")
-    if mode not in {"buffer", "mmio", "uart"}:
-        raise ConfigError("fuzz.mode must be 'buffer', 'mmio', or 'uart'")
+    if mode not in {"buffer", "mmio", "uart", "usb_cdc"}:
+        raise ConfigError("fuzz.mode must be 'buffer', 'mmio', 'uart', or 'usb_cdc'")
     if mode != "buffer" and "buffer" in raw:
         raise ConfigError(f"fuzz.mode {mode} does not use fuzz.buffer")
     if mode != "uart" and "uart" in raw:
         raise ConfigError(f"fuzz.mode {mode} does not use fuzz.uart")
+    if mode != "usb_cdc" and "peripheral" in raw:
+        raise ConfigError(f"fuzz.mode {mode} does not use fuzz.peripheral")
+    if mode != "usb_cdc" and "usb_cdc" in raw:
+        raise ConfigError(f"fuzz.mode {mode} does not use fuzz.usb_cdc")
     buffer = _parse_fuzz_buffer(raw) if mode == "buffer" else None
     uart = _parse_fuzz_uart(raw) if mode == "uart" else None
+    peripheral = None
+    usb_max = 4096
+    usb_newline = False
+    if mode == "usb_cdc":
+        peripheral = _parse_fuzz_peripheral(raw)
+        usb_max, usb_newline = _parse_fuzz_usb_cdc(raw)
     addresses = raw.get("crash_addresses", [])
     if not isinstance(addresses, list):
         raise ConfigError("fuzz.crash_addresses must be a list")
@@ -1308,9 +1330,9 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
     if "hang_on_limit" in raw and raw["hang_on_limit"] is not None:
         hang_on_limit = _bool(raw["hang_on_limit"], "fuzz.hang_on_limit")
     else:
-        # A serial command loop runs until the cap. That stop is the end of
+        # A command loop runs until the cap. That stop is the end of
         # the case, not a hang, unless the file says otherwise.
-        hang_on_limit = mode != "uart"
+        hang_on_limit = mode not in {"uart", "usb_cdc"}
     protocol = raw.get("protocol")
     if protocol is not None and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
         raise ConfigError("fuzz.protocol must be auto, none, fx3u, or modbus-rtu")
@@ -1323,7 +1345,58 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
         exec=exec_limits,
         hang_on_limit=hang_on_limit,
         protocol=protocol,
+        peripheral=peripheral,
+        usb_max=usb_max,
+        usb_newline=usb_newline,
     )
+
+
+def _parse_fuzz_peripheral(raw: dict[str, Any]) -> str | None:
+    if "peripheral" not in raw or raw["peripheral"] is None:
+        return None
+    name = raw["peripheral"]
+    if not isinstance(name, str) or not name:
+        raise ConfigError(
+            "fuzz.peripheral must name a usb_cdc device or the peripheral it attaches to"
+        )
+    return name
+
+
+def _parse_fuzz_usb_cdc(raw: dict[str, Any]) -> tuple[int, bool]:
+    spec = raw.get("usb_cdc")
+    if spec is None:
+        return 4096, False
+    spec = _mapping(spec, "fuzz.usb_cdc")
+    _check_keys(spec, _USB_CDC_FUZZ_KEYS, "fuzz.usb_cdc")
+    max_size = 4096
+    if "max_size" in spec and spec["max_size"] is not None:
+        max_size = parse_int(spec["max_size"], what="fuzz.usb_cdc.max_size")
+        if not 1 <= max_size <= _MAX_FUZZ_BUFFER:
+            raise ConfigError("fuzz.usb_cdc.max_size must be between 1 and 16 MiB")
+    newline = False
+    if "newline" in spec and spec["newline"] is not None:
+        newline = _bool(spec["newline"], "fuzz.usb_cdc.newline")
+    return max_size, newline
+
+
+def _check_usb_cdc(root: dict[str, Any], fuzz: FuzzConfig) -> None:
+    """``fuzz.mode: usb_cdc`` needs a configured CDC host."""
+    devices = root.get("devices") or []
+    if not isinstance(devices, list):
+        raise ConfigError("fuzz.mode usb_cdc requires a devices entry of kind usb_cdc")
+    hosts = [
+        item
+        for item in devices
+        if isinstance(item, dict) and item.get("kind") == "usb_cdc"
+    ]
+    if not hosts:
+        raise ConfigError("fuzz.mode usb_cdc requires a devices entry of kind usb_cdc")
+    want = fuzz.peripheral
+    if want is None:
+        return
+    if any(item.get("name") == want or item.get("peripheral") == want for item in hosts):
+        return
+    raise ConfigError(f"fuzz.peripheral {want!r} does not match a usb_cdc device")
 
 
 def _parse_fuzz_buffer(raw: dict[str, Any]) -> FuzzBufferConfig:

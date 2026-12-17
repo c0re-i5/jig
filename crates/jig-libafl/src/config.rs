@@ -96,6 +96,8 @@ const FUZZ_KEYS: &[&str] = &[
     "mode",
     "buffer",
     "uart",
+    "peripheral",
+    "usb_cdc",
     "crash_addresses",
     "checkpoint",
     "exec",
@@ -104,6 +106,7 @@ const FUZZ_KEYS: &[&str] = &[
 ];
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
+const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline"];
 const CHECKPOINT_KEYS: &[&str] = &[
     "mode",
     "idle_instructions",
@@ -230,6 +233,14 @@ pub struct FuzzConfig {
     pub hang_on_limit: bool,
     /// `auto`, `none`, `fx3u`, or `modbus-rtu`. Omitted yaml means `auto`.
     pub protocol: String,
+    /// `usb_cdc` target. Matches a device `name` or the peripheral it attaches
+    /// to. `None` is the first `devices` entry of kind `usb_cdc`.
+    pub peripheral: Option<String>,
+    /// Bulk OUT clip for `usb_cdc`. `None` unless that mode is selected.
+    pub usb_max: Option<usize>,
+    /// When set, a `usb_cdc` testcase gains a trailing newline unless it
+    /// already ends in `\n` or `\r`. Raw bytes are the default.
+    pub usb_newline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -357,6 +368,11 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
     let devices = parse_devices(root.get("devices"))?;
     if chip_name.is_some() {
         apply_devices(&mut memory, &devices)?;
+    }
+    if let Some(fuzz) = &fuzz {
+        if fuzz.mode == "usb_cdc" {
+            check_usb_cdc(fuzz, &devices)?;
+        }
     }
     let mut watched_gpio = BTreeSet::new();
     for device in &devices {
@@ -1444,14 +1460,20 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     let raw = mapping(value, "fuzz")?;
     check_keys(&raw, FUZZ_KEYS, "fuzz")?;
     let mode = req_str(&raw, "mode", "fuzz.mode")?;
-    if mode != "buffer" && mode != "mmio" && mode != "uart" {
-        return Err("fuzz.mode must be 'buffer', 'mmio', or 'uart'".into());
+    if mode != "buffer" && mode != "mmio" && mode != "uart" && mode != "usb_cdc" {
+        return Err("fuzz.mode must be 'buffer', 'mmio', 'uart', or 'usb_cdc'".into());
     }
     if mode != "buffer" && raw.contains_key("buffer") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.buffer"));
     }
     if mode != "uart" && raw.contains_key("uart") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.uart"));
+    }
+    if mode != "usb_cdc" && raw.contains_key("peripheral") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.peripheral"));
+    }
+    if mode != "usb_cdc" && raw.contains_key("usb_cdc") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.usb_cdc"));
     }
     let (uart_name, uart_max) = if mode == "uart" {
         let spec = raw
@@ -1475,6 +1497,25 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         (name, Some(max_size as usize))
     } else {
         (None, None)
+    };
+    let peripheral = if mode == "usb_cdc" {
+        match raw.get("peripheral") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            Some(_) => {
+                return Err(
+                    "fuzz.peripheral must name a usb_cdc device or the peripheral it attaches to"
+                        .into(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let (usb_max, usb_newline) = if mode == "usb_cdc" {
+        parse_usb_cdc_fuzz(raw.get("usb_cdc"))?
+    } else {
+        (None, false)
     };
     let (buffer_address, buffer_max, buffer_length) = if mode == "buffer" {
         let spec = raw
@@ -1512,7 +1553,9 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     let exec = parse_exec(raw.get("exec"), &mode)?;
     let hang_on_limit = match raw.get("hang_on_limit") {
         Some(item) if !item.is_null() => bool_val(item, "fuzz.hang_on_limit")?,
-        _ => mode != "uart",
+        // A command loop runs until the cap. That stop is the end of the
+        // case, not a hang, unless the file says otherwise.
+        _ => mode != "uart" && mode != "usb_cdc",
     };
     let protocol = match raw.get("protocol") {
         None | Some(Value::Null) => "auto".to_string(),
@@ -1547,7 +1590,61 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         exec_idle: exec.idle,
         hang_on_limit,
         protocol,
+        peripheral,
+        usb_max,
+        usb_newline,
     })
+}
+
+fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<(Option<usize>, bool), String> {
+    let Some(value) = value else {
+        return Ok((Some(4096), false));
+    };
+    if value.is_null() {
+        return Ok((Some(4096), false));
+    }
+    let spec = mapping(value, "fuzz.usb_cdc")?;
+    check_keys(&spec, USB_CDC_FUZZ_KEYS, "fuzz.usb_cdc")?;
+    let max_size = match spec.get("max_size") {
+        None | Some(Value::Null) => 4096,
+        Some(item) => {
+            let max_size = parse_i64(item, "fuzz.usb_cdc.max_size")?;
+            if !(1..=MAX_FUZZ_BUFFER).contains(&max_size) {
+                return Err("fuzz.usb_cdc.max_size must be between 1 and 16 MiB".into());
+            }
+            max_size
+        }
+    };
+    let newline = match spec.get("newline") {
+        None | Some(Value::Null) => false,
+        Some(item) => bool_val(item, "fuzz.usb_cdc.newline")?,
+    };
+    Ok((Some(max_size as usize), newline))
+}
+
+/// `fuzz.mode: usb_cdc` names a configured CDC host. The device list order is
+/// the default; `fuzz.peripheral` picks one by device name or peripheral.
+pub fn usb_cdc_device<'a>(fuzz: &FuzzConfig, devices: &'a [Device]) -> Result<&'a Device, String> {
+    let cdc: Vec<&Device> = devices.iter().filter(|dev| dev.kind == "usb_cdc").collect();
+    if cdc.is_empty() {
+        return Err("fuzz.mode usb_cdc requires a devices entry of kind usb_cdc".into());
+    }
+    let Some(want) = &fuzz.peripheral else {
+        return Ok(cdc[0]);
+    };
+    if let Some(dev) = cdc.iter().copied().find(|dev| &dev.name == want) {
+        return Ok(dev);
+    }
+    if let Some(dev) = cdc.iter().copied().find(|dev| &dev.peripheral == want) {
+        return Ok(dev);
+    }
+    Err(format!(
+        "fuzz.peripheral {want} does not match a usb_cdc device"
+    ))
+}
+
+fn check_usb_cdc(fuzz: &FuzzConfig, devices: &[Device]) -> Result<(), String> {
+    usb_cdc_device(fuzz, devices).map(|_| ())
 }
 
 struct CheckpointParts {
@@ -2776,5 +2873,73 @@ devices:
         ).unwrap())
         .unwrap_err();
         assert!(err.contains("not a USB OTG"), "{err}");
+    }
+
+    #[test]
+    fn usb_cdc_fuzz_mode_targets_a_device_and_rejects_a_bare_board() {
+        let text = r#"
+name: cdc
+arch: cortex-m
+chip: stm32f407
+run: {execution: block, max_instructions: 1000}
+fuzz:
+  mode: usb_cdc
+  peripheral: late
+  usb_cdc: {max_size: 32, newline: true}
+devices:
+  - {name: console, kind: usb_cdc, peripheral: otg_fs}
+  - {name: late, kind: usb_cdc, peripheral: otg_hs, connect_after_us: 0}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).unwrap();
+        let fuzz = cfg.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.mode, "usb_cdc");
+        assert_eq!(fuzz.peripheral.as_deref(), Some("late"));
+        assert_eq!(fuzz.usb_max, Some(32));
+        assert!(fuzz.usb_newline);
+        assert!(!fuzz.hang_on_limit);
+        let picked = super::usb_cdc_device(fuzz, &cfg.devices).unwrap();
+        assert_eq!(picked.name, "late");
+        assert_eq!(picked.peripheral, "otg_hs");
+
+        let first = r#"
+name: cdc
+arch: cortex-m
+chip: stm32f407
+fuzz: {mode: usb_cdc}
+devices:
+  - {name: console, kind: usb_cdc, peripheral: otg_fs}
+  - {name: late, kind: usb_cdc, peripheral: otg_hs}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(first).unwrap()).unwrap();
+        let fuzz = cfg.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.usb_max, Some(4096));
+        assert!(!fuzz.usb_newline);
+        let picked = super::usb_cdc_device(fuzz, &cfg.devices).unwrap();
+        assert_eq!(picked.name, "console");
+
+        let bare = parse_config(
+            serde_yaml::from_str(
+                "name: bare\narch: cortex-m\nchip: stm32f407\nfuzz: {mode: usb_cdc}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            bare.contains("requires a devices entry of kind usb_cdc"),
+            "{bare}"
+        );
+        let missing = parse_config(serde_yaml::from_str(
+            "name: cdc\narch: cortex-m\nchip: stm32f407\nfuzz: {mode: usb_cdc, peripheral: nope}\ndevices:\n  - {name: console, kind: usb_cdc, peripheral: otg_fs}\n",
+        ).unwrap())
+        .unwrap_err();
+        assert!(
+            missing.contains("does not match a usb_cdc device"),
+            "{missing}"
+        );
+        let uart = parse_config(serde_yaml::from_str(
+            "name: cdc\narch: cortex-m\nchip: stm32f103\nfuzz: {mode: uart, peripheral: usart1, uart: {max_size: 4}}\n",
+        ).unwrap())
+        .unwrap_err();
+        assert!(uart.contains("does not use fuzz.peripheral"), "{uart}");
     }
 }

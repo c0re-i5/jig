@@ -65,6 +65,7 @@ pub fn arm_cpu(name: &str) -> Option<ArmCpu> {
 pub const UC_CTL_CPU_MODEL: u32 = 7;
 /// `UC_CTL_TB_FLUSH`. Three controls after `UC_CTL_CPU_MODEL`.
 pub const UC_CTL_TB_FLUSH: u32 = 10;
+pub const UC_CTL_TLB_FLUSH: u32 = 11;
 pub const UC_CTL_IO_WRITE: u32 = 1;
 
 pub const UC_ARM_REG_R0: u32 = 66;
@@ -78,6 +79,9 @@ pub const UC_ARM_REG_CONTROL: u32 = 117;
 pub const UC_ARM_REG_PRIMASK: u32 = 123;
 pub const UC_ARM_REG_BASEPRI: u32 = 124;
 pub const UC_ARM_REG_FAULTMASK: u32 = 126;
+/// Unicorn's `UC_ARM_REG_FPSCR` and `UC_ARM_REG_S0`. S1..S31 follow S0.
+pub const UC_ARM_REG_FPSCR: u32 = 6;
+pub const UC_ARM_REG_S0: u32 = 79;
 
 /// `UC_CTL_WRITE(UC_CTL_CPU_MODEL, 1)` from unicorn.h.
 pub const fn ctl_set_cpu_model() -> u32 {
@@ -88,6 +92,12 @@ pub const fn ctl_set_cpu_model() -> u32 {
 /// after the first execution is actually compiled in.
 pub const fn ctl_flush_tb() -> u32 {
     UC_CTL_TB_FLUSH | (UC_CTL_IO_WRITE << 30)
+}
+
+/// Drop the softmmu TLB so a value just published into an MMIO page is what
+/// the next load actually reads.
+pub const fn ctl_flush_tlb() -> u32 {
+    UC_CTL_TLB_FLUSH | (UC_CTL_IO_WRITE << 30)
 }
 
 extern "C" {
