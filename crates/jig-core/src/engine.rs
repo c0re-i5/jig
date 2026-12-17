@@ -233,6 +233,19 @@ struct DwtDev {
     cells: Cells,
 }
 
+/// Boot-critical STM32F4 register blocks. SPI, I2C, ADC, and USB enumeration
+/// stay out of this model.
+///
+/// `key_stage` is the FLASH KEYR sequence. `idcode` is DBGMCU.IDCODE.
+struct F4Block {
+    base: u32,
+    size: u32,
+    kind: u32,
+    cells: std::collections::BTreeMap<u32, u32>,
+    key_stage: u8,
+    idcode: u32,
+}
+
 /// Sticky register file for an unmodeled window (`stm32_mmio`).
 ///
 /// Writes read back. Reads stay unmodeled until the poll satisfier stores
@@ -257,6 +270,7 @@ enum Dev {
     Dwt(DwtDev),
     Sticky(Sticky),
     Exti(Exti),
+    F4(F4Block),
 }
 
 impl Dev {
@@ -272,8 +286,32 @@ impl Dev {
             Dev::Dwt(d) => (d.base, d.size),
             Dev::Sticky(d) => (d.base, d.size),
             Dev::Exti(d) => (d.base, d.size),
+            Dev::F4(d) => (d.base, d.size),
         }
     }
+}
+
+pub const F4_PWR: u32 = 1;
+pub const F4_FLASH: u32 = 2;
+pub const F4_SYSCFG: u32 = 3;
+pub const F4_IWDG: u32 = 4;
+pub const F4_WWDG: u32 = 5;
+pub const F4_RTC: u32 = 6;
+pub const F4_CRC: u32 = 7;
+pub const F4_DMA: u32 = 8;
+pub const F4_OTG: u32 = 9;
+pub const F4_DBGMCU: u32 = 10;
+
+/// Sentinel cell that carries FLASH KEYR stage through a snapshot.
+const F4_KEY_STAGE: u32 = 0xFFFF_FFF0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FpuState {
+    pub fpca: u32,
+    pub fpccr: u32,
+    pub fpcar: u32,
+    pub fpdscr: u32,
+    pub cpacr: u32,
 }
 
 struct ClockSnap {
@@ -394,6 +432,11 @@ pub struct Engine {
     scr: u32,
     shcsr: u32,
     cpuid: u32,
+    fpca: bool,
+    fpccr: u32,
+    fpcar: u32,
+    fpdscr: u32,
+    cpacr: u32,
     nmi: bool,
     pendsv: bool,
     systick_nvic: bool,
@@ -527,6 +570,11 @@ impl Engine {
             scr: 0,
             shcsr: 0,
             cpuid: 0x410FC231,
+            fpca: false,
+            fpccr: 0,
+            fpcar: 0,
+            fpdscr: 0,
+            cpacr: 0,
             nmi: false,
             pendsv: false,
             systick_nvic: false,
@@ -726,6 +774,75 @@ impl Engine {
             extra: std::collections::BTreeMap::new(),
         }));
         Some(index)
+    }
+
+    pub fn add_f4(&mut self, kind: u32, base: u32, size: u32, idcode: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() || !(F4_PWR..=F4_DBGMCU).contains(&kind) {
+            return None;
+        }
+        let mut block = F4Block {
+            base,
+            size,
+            kind,
+            cells: std::collections::BTreeMap::new(),
+            key_stage: 0,
+            idcode,
+        };
+        block.reset();
+        let index = self.devs.len();
+        self.devs.push(Dev::F4(block));
+        Some(index)
+    }
+
+    /// Architectural FPU reset. `configure` owns the `fpu` flag; this owns the
+    /// registers a hostless Cortex-M4F stacks.
+    pub fn reset_fpu(&mut self, enabled: bool) {
+        self.fpca = false;
+        self.fpcar = 0;
+        self.fpdscr = 0;
+        self.cpacr = 0;
+        self.fpccr = if enabled { 0xC000_0000 } else { 0 };
+    }
+
+    pub fn store_fpu(&self) -> FpuState {
+        FpuState {
+            fpca: u32::from(self.fpca),
+            fpccr: self.fpccr,
+            fpcar: self.fpcar,
+            fpdscr: self.fpdscr,
+            cpacr: self.cpacr,
+        }
+    }
+
+    pub fn load_fpu(&mut self, state: &FpuState) {
+        self.fpca = state.fpca != 0;
+        self.fpccr = state.fpccr;
+        self.fpcar = state.fpcar;
+        self.fpdscr = state.fpdscr;
+        self.cpacr = state.cpacr;
+    }
+
+    pub fn sysclk(&self) -> u32 {
+        self.cpu_hz()
+    }
+
+    fn set_f4_cells(&mut self, index: u32, cells: &[JigCell]) -> bool {
+        let Some(Dev::F4(dev)) = self.devs.get_mut(index as usize) else {
+            return false;
+        };
+        dev.cells.clear();
+        dev.key_stage = 0;
+        for cell in cells {
+            if cell.off == F4_KEY_STAGE {
+                dev.key_stage = cell.val as u8;
+                continue;
+            }
+            let word = cell.off & !3;
+            if word < dev.size {
+                dev.cells.insert(word, cell.val);
+            }
+        }
+        true
     }
 
     pub fn add_adc(&mut self, info: &JigAdcInfo, chans: &[u32]) -> usize {
@@ -1243,22 +1360,33 @@ impl Engine {
     }
 
     pub fn set_cells(&mut self, index: u32, cells: &[JigCell]) -> bool {
-        let Some(dev) = self.devs.get(index as usize) else { return false };
-        let filtered: Vec<JigCell> = cells.iter().copied().filter(|cell| {
-            let word = cell.off & !3;
-            match dev {
-                Dev::Gpio(d) => d.modeled(word),
-                Dev::Rcc(d) => word < d.size,
-                Dev::Adc(d) => d.modeled(word),
-                Dev::Dma(d) => d.modeled(word),
-                Dev::Tim(d) => word < d.size,
-                Dev::Dwt(_) => true,
-                Dev::Sticky(d) => word < d.size,
-                Dev::Exti(d) => word < d.size,
-                _ => false,
-            }
-        }).collect();
-        let Some(dev) = self.devs.get_mut(index as usize) else { return false };
+        if matches!(self.devs.get(index as usize), Some(Dev::F4(_))) {
+            return self.set_f4_cells(index, cells);
+        }
+        let Some(dev) = self.devs.get(index as usize) else {
+            return false;
+        };
+        let filtered: Vec<JigCell> = cells
+            .iter()
+            .copied()
+            .filter(|cell| {
+                let word = cell.off & !3;
+                match dev {
+                    Dev::Gpio(d) => d.modeled(word),
+                    Dev::Rcc(d) => word < d.size,
+                    Dev::Adc(d) => d.modeled(word),
+                    Dev::Dma(d) => d.modeled(word),
+                    Dev::Tim(d) => word < d.size,
+                    Dev::Dwt(_) => true,
+                    Dev::Sticky(d) => word < d.size,
+                    Dev::Exti(d) => word < d.size,
+                    _ => false,
+                }
+            })
+            .collect();
+        let Some(dev) = self.devs.get_mut(index as usize) else {
+            return false;
+        };
         match dev {
             Dev::Gpio(d) => d.cells.load(&filtered),
             Dev::Rcc(d) => {
@@ -1311,7 +1439,12 @@ impl Engine {
     }
 
     pub fn get_cells(&self, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
-        let Some(dev) = self.devs.get(index as usize) else { return -1 };
+        let Some(dev) = self.devs.get(index as usize) else {
+            return -1;
+        };
+        if let Dev::F4(dev) = dev {
+            return copy_f4_cells(dev, dst, cap);
+        }
         if let Dev::Sticky(dev) = dev {
             if dst.is_null() {
                 return dev.cells.len() as i32;
@@ -1970,6 +2103,11 @@ impl Engine {
             }
             ReturnAction::None => {}
         }
+        self.stack_lazy_fp(addr);
+        if self.fault {
+            self.disarm_step();
+            return;
+        }
         let taken = self.idle_take(1);
         if taken == 1 {
             self.retire_one(addr);
@@ -1991,7 +2129,13 @@ impl Engine {
     }
 
     fn try_enter(&mut self, exc: i32, return_pc: u32) -> bool {
-        if self.fpu || self.reg_control == 0 || self.reg_lr == 0 || self.reg_r0 == 0 {
+        // Python still owns FPU entry when a host is attached. A hostless
+        // Cortex-M4F stacks the extended frame itself.
+        if (self.fpu && !self.hostless)
+            || self.reg_control == 0
+            || self.reg_lr == 0
+            || self.reg_r0 == 0
+        {
             return false;
         }
         if !(0..272).contains(&exc) || self.active[exc as usize] != 0 {
@@ -2008,13 +2152,17 @@ impl Engine {
         let ipsr = xpsr & 0x1FF;
         let in_handler = ipsr != 0;
         let use_psp = !in_handler && (control & 2) != 0;
-        let exc_lr = if in_handler {
+        let extended = self.hostless && self.fpu && self.fpca && self.fpccr & (1 << 31) != 0;
+        let mut exc_lr = if in_handler {
             0xFFFFFFF1
         } else if use_psp {
             0xFFFFFFFD
         } else {
             0xFFFFFFF9
         };
+        if extended {
+            exc_lr &= !0x10;
+        }
         let bank = if use_psp { self.reg_psp } else { self.reg_msp };
         let Some(raw_sp) = self.r32(bank) else { return false };
         let bank_sp = raw_sp & !3;
@@ -2023,8 +2171,13 @@ impl Engine {
         if vector & 1 == 0 {
             return false;
         }
-        let align = if self.ccr & (1 << 9) != 0 && bank_sp & 4 != 0 { 1u32 } else { 0 };
-        let frame = bank_sp.wrapping_sub(align.wrapping_mul(4).wrapping_add(32));
+        let align = if self.ccr & (1 << 9) != 0 && bank_sp & 4 != 0 {
+            1u32
+        } else {
+            0
+        };
+        let frame_bytes = if extended { 0x68 } else { 32 };
+        let frame = bank_sp.wrapping_sub(align.wrapping_mul(4).wrapping_add(frame_bytes));
         let stacked = (xpsr & !(1 << 9)) | (align << 9);
         let mut blob = [0u8; 32];
         for (slot, word) in [r0, r1, r2, r3, r12, lr, return_pc & !1, stacked].into_iter().enumerate() {
@@ -2033,7 +2186,12 @@ impl Engine {
         if !self.write_bytes(frame, &blob) {
             return false;
         }
-        let Some(msp_now) = self.r32(self.reg_msp) else { return false };
+        if extended && !self.open_fp_frame(frame, in_handler, control) {
+            return false;
+        }
+        let Some(msp_now) = self.r32(self.reg_msp) else {
+            return false;
+        };
         let handler_sp = if use_psp { msp_now & !3 } else { frame };
         if use_psp {
             if !self.w_reg(self.reg_psp, frame) {
@@ -2192,7 +2350,8 @@ impl Engine {
     }
 
     fn exception_return(&mut self, exc_return: u32, pop: Option<&SoftPop>) -> bool {
-        if self.fpu && exc_return & 0x10 == 0 {
+        let extended = self.fpu && exc_return & 0x10 == 0;
+        if extended && !self.hostless {
             return false;
         }
         let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
@@ -2234,6 +2393,20 @@ impl Engine {
             self.fail_return("exception return stacked xPSR.T is clear");
             return true;
         }
+        if self.fpu && self.hostless {
+            if extended {
+                if self.fpccr & 1 != 0 {
+                    self.fpccr &= !1;
+                } else if !self.read_fp_context(frame_sp.wrapping_add(32)) {
+                    self.fail_return("exception return could not unstack floating-point context");
+                    return true;
+                }
+                self.fpca = true;
+            } else {
+                self.fpca = false;
+            }
+            self.mirror_fpca();
+        }
         if let Some(pop) = pop {
             for reg in 0..15u32 {
                 if pop.mask & (1 << reg) != 0 && !self.w_gpr(reg, pop.values[reg as usize]) {
@@ -2246,8 +2419,18 @@ impl Engine {
                 }
             }
         }
-        let new_sp = frame_sp.wrapping_add(32).wrapping_add(if stacked & (1 << 9) != 0 { 4 } else { 0 });
-        for (reg, value) in [(0u32, words[0]), (1, words[1]), (2, words[2]), (3, words[3]), (12, words[4]), (14, words[5])] {
+        let frame_bytes = if extended { 0x68 } else { 32 };
+        let new_sp = frame_sp
+            .wrapping_add(frame_bytes)
+            .wrapping_add(if stacked & (1 << 9) != 0 { 4 } else { 0 });
+        for (reg, value) in [
+            (0u32, words[0]),
+            (1, words[1]),
+            (2, words[2]),
+            (3, words[3]),
+            (12, words[4]),
+            (14, words[5]),
+        ] {
             if !self.w_gpr(reg, value) {
                 return false;
             }
@@ -2283,6 +2466,147 @@ impl Engine {
         self.exc_returns += 1;
         self.redirect_to(words[6] & !1);
         true
+    }
+
+    /// First coprocessor instruction after a lazy exception writes the
+    /// caller's S0-S15, then marks this context as using the FPU.
+    fn stack_lazy_fp(&mut self, addr: u32) {
+        if !self.hostless || !self.fpu || self.fault {
+            return;
+        }
+        let Some(half) = self.read_u16(addr) else {
+            return;
+        };
+        if half & 0xFC00 != 0xEC00 {
+            return;
+        }
+        if self.fpccr & 1 != 0 {
+            if !self.write_fp_context(self.fpcar) {
+                self.fail_return("could not stack floating-point context");
+                return;
+            }
+            self.fpccr &= !1;
+        }
+        if !self.fpca {
+            self.fpca = true;
+            self.mirror_fpca();
+        }
+    }
+
+    fn open_fp_frame(&mut self, frame: u32, in_handler: bool, control: u32) -> bool {
+        self.fpcar = frame.wrapping_add(0x20);
+        let mut fpccr = self.fpccr & !((1 << 3) | (1 << 1) | 1);
+        if !in_handler {
+            fpccr |= 1 << 3;
+        }
+        if control & 1 != 0 {
+            fpccr |= 1 << 1;
+        }
+        if fpccr & (1 << 30) != 0 {
+            fpccr |= 1;
+            self.fpccr = fpccr;
+        } else {
+            self.fpccr = fpccr;
+            if !self.write_fp_context(self.fpcar) {
+                return false;
+            }
+        }
+        self.fpca = false;
+        self.mirror_fpca();
+        true
+    }
+
+    fn write_fp_context(&self, addr: u32) -> bool {
+        let mut words = [0u32; 18];
+        for index in 0..16u32 {
+            let Some(value) = self.reg_read(UC_ARM_REG_S0 + index) else {
+                return false;
+            };
+            words[index as usize] = value as u32;
+        }
+        let Some(fpscr) = self.reg_read(UC_ARM_REG_FPSCR) else {
+            return false;
+        };
+        words[16] = fpscr as u32;
+        let mut blob = [0u8; 72];
+        for (index, word) in words.iter().enumerate() {
+            blob[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        self.mem_write(addr as u64, blob.as_ptr() as *const c_void, blob.len())
+    }
+
+    fn read_fp_context(&mut self, addr: u32) -> bool {
+        let Some(blob) = self.read_bytes(addr, 68) else {
+            return false;
+        };
+        if blob.len() != 68 {
+            return false;
+        }
+        for index in 0..16u32 {
+            let word = u32::from_le_bytes(
+                blob[index as usize * 4..index as usize * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if !self.reg_write(UC_ARM_REG_S0 + index, word as u64) {
+                return false;
+            }
+        }
+        let fpscr = u32::from_le_bytes(blob[64..68].try_into().unwrap());
+        self.reg_write(UC_ARM_REG_FPSCR, fpscr as u64)
+    }
+
+    fn mirror_fpca(&mut self) {
+        let Some(mut control) = self.r32(self.reg_control) else {
+            return;
+        };
+        if self.fpca {
+            control |= 4;
+        } else {
+            control &= !4;
+        }
+        let _ = self.w_reg(self.reg_control, control);
+    }
+
+    fn fpu_word(&self, owner: &str) -> u32 {
+        match owner {
+            "cpacr" => self.cpacr & 0x00F0_0000,
+            "fpccr" => self.fpccr | FPU_READY,
+            "fpcar" => self.fpcar & !7,
+            "fpdscr" => self.fpdscr,
+            "mvfr0" => 0x1011_0021,
+            "mvfr1" => 0x1100_0011,
+            _ => 0,
+        }
+    }
+
+    fn fpu_write(&mut self, owner: &str, addr: u32, size: u32, value: u32) {
+        let base = match owner {
+            "cpacr" => 0xE000_ED88,
+            "fpccr" => 0xE000_EF34,
+            "fpcar" => 0xE000_EF38,
+            "fpdscr" => 0xE000_EF3C,
+            _ => return,
+        };
+        let shift = 8 * (addr - base);
+        let field = mask(size) << shift;
+        let bits = (value & mask(size)) << shift;
+        let (cur, limit) = match owner {
+            "cpacr" => (self.cpacr, 0x00F0_0000u32),
+            "fpccr" => (self.fpccr, (1 << 31) | (1 << 30)),
+            "fpcar" => (self.fpcar, 0xFFFF_FFF8),
+            "fpdscr" => (self.fpdscr, 0xFC00_0000),
+            _ => return,
+        };
+        let writable = field & limit;
+        let next = (cur & !writable) | (bits & writable);
+        match owner {
+            "cpacr" => self.cpacr = next,
+            "fpccr" => self.fpccr = next,
+            "fpcar" => self.fpcar = next,
+            "fpdscr" => self.fpdscr = next,
+            _ => {}
+        }
     }
 
     fn fail_return(&mut self, text: &str) {
@@ -3312,6 +3636,7 @@ impl Engine {
             Dev::Dwt(dwt) => dwt.read(offset, size),
             Dev::Sticky(dev) => dev.read(offset, size).map(|(value, _modeled)| value),
             Dev::Exti(exti) => exti.read(offset, size),
+            Dev::F4(dev) => dev.read(offset, size),
         };
         if let Some((data_off, before)) = usart_before {
             let shrunk = match &self.devs[index] {
@@ -3337,6 +3662,7 @@ impl Engine {
             Dev::Dwt(_) => 7,
             Dev::Sticky(_) => 8,
             Dev::Exti(_) => 9,
+            Dev::F4(_) => 10,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -3393,6 +3719,14 @@ impl Engine {
                 let word = word_of(offset, size, dev.size)?;
                 if dev.modeled(word) { None } else { Some(index) }
             }
+            Dev::F4(dev) => {
+                let word = word_of(offset, size, dev.size)?;
+                if dev.modeled(word) {
+                    None
+                } else {
+                    Some(index)
+                }
+            }
             _ => None,
         }
     }
@@ -3404,14 +3738,24 @@ impl Engine {
             Dev::Rcc(dev) => dev.read(offset, size)?,
             Dev::Exti(dev) => dev.read(offset, size)?,
             Dev::Tim(dev) => dev.read(offset, size)?,
+            Dev::F4(dev) => dev.read(offset, size)?,
             _ => return None,
         };
         let updated = self.satisfy_sticky_read(addr, size, value, false);
         if updated != value {
             match &mut self.devs[index] {
-                Dev::Rcc(dev) => { dev.write(offset, size, updated); }
-                Dev::Exti(dev) => { dev.write(offset, size, updated); }
-                Dev::Tim(dev) => { dev.write(offset, size, updated); }
+                Dev::Rcc(dev) => {
+                    dev.write(offset, size, updated);
+                }
+                Dev::Exti(dev) => {
+                    dev.write(offset, size, updated);
+                }
+                Dev::Tim(dev) => {
+                    dev.write(offset, size, updated);
+                }
+                Dev::F4(dev) => {
+                    dev.write(offset, size, updated);
+                }
                 _ => {}
             }
         }
@@ -3425,6 +3769,7 @@ impl Engine {
             Dev::Rcc(dev) => dev.write(offset, size, value),
             Dev::Exti(dev) => dev.write(offset, size, value),
             Dev::Tim(dev) => dev.write(offset, size, value),
+            Dev::F4(dev) => dev.write(offset, size, value),
             _ => false,
         };
         if !ok {
@@ -3608,6 +3953,7 @@ impl Engine {
             Dev::Adc(adc) => adc.write(offset, size, value),
             Dev::Dwt(dwt) => dwt.write(offset, size, value),
             Dev::Exti(exti) => exti.write(offset, size, value),
+            Dev::F4(dev) => dev.write(offset, size, value),
             _ => false,
         };
         if ok { Effect::Done } else { Effect::Fallback }
@@ -3887,7 +4233,11 @@ impl Engine {
         }
         let owner = scs_owner(addr, self.fpu)?;
         if is_fpu_owner(owner) {
-            return None;
+            if !self.hostless {
+                return None;
+            }
+            let word = self.fpu_word(owner);
+            return Some(extract(word, addr, size, addr & !3));
         }
         if is_word_owner(owner) {
             let word = self.scs_word(owner);
@@ -3907,7 +4257,14 @@ impl Engine {
         }
         let Some(owner) = scs_owner(addr, self.fpu) else { return false };
         if is_fpu_owner(owner) {
-            return false;
+            if !self.hostless {
+                return false;
+            }
+            if addr + size > (addr & !3) + 4 {
+                return false;
+            }
+            self.fpu_write(owner, addr, size, value);
+            return true;
         }
         if is_word_owner(owner) {
             // A sub-word access must stay inside the word.
@@ -4246,7 +4603,44 @@ fn mask(size: u32) -> u32 {
     if size >= 4 { 0xFFFF_FFFF } else { (1u32 << (8 * size)) - 1 }
 }
 
-fn copy_wide(cells: &Cells, extra: &std::collections::BTreeMap<u32, u32>, dst: *mut JigCell, cap: u32) -> i32 {
+const UC_ARM_REG_FPSCR: u32 = 6;
+const UC_ARM_REG_S0: u32 = 79;
+const FPU_READY: u32 = (1 << 8) | (1 << 6) | (1 << 5) | (1 << 4);
+
+fn copy_f4_cells(dev: &F4Block, dst: *mut JigCell, cap: u32) -> i32 {
+    let extra = u32::from(dev.kind == F4_FLASH);
+    let total = dev.cells.len() as u32 + extra;
+    if dst.is_null() {
+        return total as i32;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    let mut n = 0usize;
+    for (off, val) in &dev.cells {
+        if n >= out.len() {
+            break;
+        }
+        out[n] = JigCell {
+            off: *off,
+            val: *val,
+        };
+        n += 1;
+    }
+    if dev.kind == F4_FLASH && n < out.len() {
+        out[n] = JigCell {
+            off: F4_KEY_STAGE,
+            val: dev.key_stage as u32,
+        };
+        n += 1;
+    }
+    n as i32
+}
+
+fn copy_wide(
+    cells: &Cells,
+    extra: &std::collections::BTreeMap<u32, u32>,
+    dst: *mut JigCell,
+    cap: u32,
+) -> i32 {
     if dst.is_null() {
         return (cells.used.count_ones() as usize + extra.len()) as i32;
     }
@@ -5269,6 +5663,191 @@ impl Exti {
     }
 }
 
+impl F4Block {
+    fn reset(&mut self) {
+        match self.kind {
+            F4_FLASH => {
+                self.cells.insert(0x10, 1 << 31);
+            }
+            F4_RTC => {
+                self.cells.insert(0x0C, 0x27);
+            }
+            F4_CRC => {
+                self.cells.insert(0, 0xFFFF_FFFF);
+            }
+            F4_OTG => {
+                self.cells.insert(0x10, 0x8000_0000);
+            }
+            F4_DBGMCU => {
+                self.cells.insert(0, self.idcode);
+            }
+            _ => {}
+        }
+    }
+
+    fn modeled(&self, word: u32) -> bool {
+        match self.kind {
+            F4_PWR => matches!(word, 0x00 | 0x04),
+            F4_FLASH => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10),
+            F4_SYSCFG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x20),
+            F4_IWDG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
+            F4_WWDG => matches!(word, 0x00 | 0x04 | 0x08),
+            F4_RTC => word == 0x0C,
+            F4_CRC => matches!(word, 0x00 | 0x04 | 0x08),
+            F4_DMA => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C) || dma_stream_cr(word),
+            F4_OTG => matches!(word, 0x10 | 0x14),
+            F4_DBGMCU => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
+            _ => false,
+        }
+    }
+
+    fn word_value(&self, word: u32) -> u32 {
+        self.cells.get(&word).copied().unwrap_or(0)
+    }
+
+    fn read(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        let stored = self.word_value(word);
+        let shown = if self.modeled(word) {
+            self.transform_read(word, stored)
+        } else {
+            stored
+        };
+        Some(extract(shown, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else {
+            return false;
+        };
+        let old = self.word_value(word);
+        let new = insert(old, offset, size, word, value);
+        let stored = if self.modeled(word) {
+            self.transform_write(word, old, new)
+        } else {
+            new
+        };
+        self.cells.insert(word, stored);
+        true
+    }
+
+    fn transform_read(&self, word: u32, stored: u32) -> u32 {
+        match self.kind {
+            F4_PWR if word == 0x04 => {
+                let vos = (self.word_value(0) >> 14) & 3;
+                if vos != 0 {
+                    stored | (1 << 14)
+                } else {
+                    stored & !(1 << 14)
+                }
+            }
+            F4_FLASH if word == 0x04 || word == 0x08 => 0,
+            F4_FLASH if word == 0x0C => stored & !(1 << 16),
+            F4_SYSCFG if word == 0x20 => follow(stored, &[(0, 8)]),
+            F4_IWDG if word == 0x00 || word == 0x0C => 0,
+            F4_RTC if word == 0x0C => {
+                let mut value = stored | 0x27;
+                if stored & (1 << 7) != 0 {
+                    value |= 1 << 6;
+                } else {
+                    value &= !(1 << 6);
+                }
+                value
+            }
+            F4_CRC if word == 0x08 => 0,
+            F4_CRC if word == 0x04 => stored & 0xFF,
+            F4_OTG if word == 0x10 => (stored & !1) | (1 << 31),
+            F4_DBGMCU if word == 0 => self.idcode,
+            _ => stored,
+        }
+    }
+
+    fn transform_write(&mut self, word: u32, old: u32, new: u32) -> u32 {
+        match self.kind {
+            F4_FLASH if word == 0x04 => {
+                const KEY1: u32 = 0x4567_0123;
+                const KEY2: u32 = 0xCDEF_89AB;
+                if self.key_stage == 0 && new == KEY1 {
+                    self.key_stage = 1;
+                } else if self.key_stage == 1 && new == KEY2 {
+                    let cr = self.word_value(0x10) & !(1 << 31);
+                    self.cells.insert(0x10, cr);
+                    self.key_stage = 0;
+                } else {
+                    self.key_stage = 0;
+                }
+                0
+            }
+            F4_FLASH if word == 0x0C => old & !new & !(1 << 16),
+            F4_IWDG if word == 0x00 => 0,
+            F4_WWDG if word == 0x08 => old & new,
+            F4_CRC if word == 0x00 => crc_word(old, new),
+            F4_CRC if word == 0x08 => {
+                if new & 1 != 0 {
+                    self.cells.insert(0, 0xFFFF_FFFF);
+                }
+                0
+            }
+            F4_CRC if word == 0x04 => new & 0xFF,
+            F4_DMA if word == 0x08 || word == 0x0C => {
+                let status = if word == 0x08 { 0 } else { 4 };
+                let cleared = self.word_value(status) & !new;
+                self.cells.insert(status, cleared);
+                0
+            }
+            F4_DMA if dma_stream_cr(word) => {
+                let stream = (word - 0x10) / 0x18;
+                if new & 1 != 0 && old & 1 == 0 {
+                    self.cells.insert(word + 4, 0);
+                    dma_set_tc(self, stream);
+                    if new & (1 << 8) == 0 {
+                        new & !1
+                    } else {
+                        new
+                    }
+                } else {
+                    new
+                }
+            }
+            F4_OTG if word == 0x10 => new & !1,
+            F4_DBGMCU if word == 0 => self.idcode,
+            _ => new,
+        }
+    }
+}
+
+fn dma_stream_cr(word: u32) -> bool {
+    if word < 0x10 {
+        return false;
+    }
+    let rel = word - 0x10;
+    rel % 0x18 == 0 && rel / 0x18 < 8
+}
+
+fn dma_set_tc(dev: &mut F4Block, stream: u32) {
+    const TCIF: [u32; 4] = [5, 11, 21, 27];
+    if stream > 7 {
+        return;
+    }
+    let group = if stream < 4 { stream } else { stream - 4 };
+    let bit = TCIF[group as usize];
+    let status = if stream < 4 { 0 } else { 4 };
+    let value = dev.word_value(status) | (1 << bit);
+    dev.cells.insert(status, value);
+}
+
+fn crc_word(crc: u32, word: u32) -> u32 {
+    let mut crc = crc ^ word;
+    for _ in 0..32 {
+        if crc & 0x8000_0000 != 0 {
+            crc = (crc << 1) ^ 0x04C1_1DB7;
+        } else {
+            crc <<= 1;
+        }
+    }
+    crc
+}
+
 impl Sticky {
     fn owns(&self, offset: u32, size: u32) -> Option<u32> {
         word_of(offset, size, self.size)
@@ -5654,6 +6233,148 @@ mod tests {
         assert!(eng.on_mmio_read(alias, 4).is_none());
         assert!(matches!(eng.on_mmio_write(alias, 4, 1), Effect::Fallback));
         assert_eq!(eng.on_mmio_read(0x4000_7400, 4), Some(0));
+    }
+
+    #[test]
+    fn f4_boot_blocks_match_the_python_handshakes() {
+        let mut eng = Engine::new();
+        let pwr = eng.add_f4(F4_PWR, 0x4000_7000, 0x400, 0).unwrap();
+        assert_eq!(pwr, 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_7000, 4, 3 << 14),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4000_7004, 4).unwrap() & (1 << 14), 0);
+        assert_eq!(
+            eng.on_mmio_read(0x4000_7004, 4).unwrap() & (1 << 14),
+            1 << 14
+        );
+
+        let flash = eng.add_f4(F4_FLASH, 0x4002_3C00, 0x400, 0).unwrap();
+        assert_eq!(
+            eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 31),
+            1 << 31
+        );
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C00, 4, 5 | (1 << 8)),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3C00, 4).unwrap() & 0xF, 5);
+        assert_eq!(eng.on_mmio_read(0x4002_3C0C, 4).unwrap() & (1 << 16), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C04, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 31), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C04, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 31), 0);
+        assert_eq!(eng.on_mmio_read(0x4002_3C04, 4).unwrap(), 0);
+        let _ = flash;
+
+        eng.add_f4(F4_SYSCFG, 0x4001_3800, 0x400, 0).unwrap();
+        assert!(matches!(eng.on_mmio_write(0x4001_3820, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4001_3820, 4).unwrap() & (1 << 8), 1 << 8);
+
+        eng.add_f4(F4_IWDG, 0x4000_3000, 0x400, 0).unwrap();
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_3000, 4, 0x5555),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4000_3000, 4).unwrap(), 0);
+        assert_eq!(eng.on_mmio_read(0x4000_300C, 4).unwrap(), 0);
+
+        eng.add_f4(F4_WWDG, 0x4000_2C00, 0x400, 0).unwrap();
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_2C08, 4, 0x3),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4000_2C08, 4).unwrap(), 0);
+
+        eng.add_f4(F4_RTC, 0x4000_2800, 0x400, 0).unwrap();
+        assert_eq!(eng.on_mmio_read(0x4000_280C, 4).unwrap() & 0x27, 0x27);
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_280C, 4, 1 << 7),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4000_280C, 4).unwrap() & (1 << 6), 0);
+
+        eng.add_f4(F4_CRC, 0x4002_3000, 0x400, 0).unwrap();
+        assert_eq!(eng.on_mmio_read(0x4002_3000, 4).unwrap(), 0xFFFF_FFFF);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3000, 4, 0x1234_5678),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3000, 4).unwrap(), 0xDF8A_8A2B);
+        assert!(matches!(eng.on_mmio_write(0x4002_3008, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_3000, 4).unwrap(), 0xFFFF_FFFF);
+        assert_eq!(eng.on_mmio_read(0x4002_3008, 4).unwrap(), 0);
+
+        eng.add_f4(F4_DMA, 0x4002_6000, 0x400, 0).unwrap();
+        assert!(matches!(eng.on_mmio_write(0x4002_6010, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_6010, 4).unwrap() & 1, 0);
+        assert_ne!(eng.on_mmio_read(0x4002_6000, 4).unwrap() & (1 << 5), 0);
+
+        eng.add_f4(F4_OTG, 0x5000_0000, 0x4000, 0).unwrap();
+        assert_ne!(eng.on_mmio_read(0x5000_0010, 4).unwrap() & (1 << 31), 0);
+        assert!(matches!(eng.on_mmio_write(0x5000_0010, 4, 1), Effect::Done));
+        let grst = eng.on_mmio_read(0x5000_0010, 4).unwrap();
+        assert_eq!(grst & 1, 0);
+        assert_ne!(grst & (1 << 31), 0);
+
+        eng.add_f4(F4_DBGMCU, 0xE004_2000, 0x400, 0x1007_6413)
+            .unwrap();
+        assert_eq!(eng.on_mmio_read(0xE004_2000, 4).unwrap(), 0x1007_6413);
+        assert!(matches!(eng.on_mmio_write(0xE004_2000, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0xE004_2000, 4).unwrap(), 0x1007_6413);
+    }
+
+    #[test]
+    fn f4_rcc_reaches_168_mhz_and_bitband_lsi() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_3800,
+            size: 0x400,
+            kind: 1,
+            hse: 8_000_000,
+            hsi: 16_000_000,
+        });
+        eng.set_cells(
+            0,
+            &[
+                JigCell { off: 0, val: 0x83 },
+                JigCell {
+                    off: 4,
+                    val: 0x2400_3010,
+                },
+            ],
+        );
+        assert_eq!(eng.sysclk(), 16_000_000);
+        let cr = eng.on_mmio_read(0x4002_3800, 4).unwrap();
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3800, 4, cr | (1 << 16)),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4002_3800, 4).unwrap() & (1 << 17), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3804, 4, 8 | (336 << 6) | (1 << 22) | (7 << 24)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x4002_3800, 4).unwrap();
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3800, 4, cr | (1 << 24)),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4002_3800, 4).unwrap() & (1 << 25), 0);
+        assert!(matches!(eng.on_mmio_write(0x4002_3808, 4, 2), Effect::Done));
+        let cfgr = eng.on_mmio_read(0x4002_3808, 4).unwrap();
+        assert_eq!((cfgr >> 2) & 3, 2);
+        assert_eq!(eng.sysclk(), 168_000_000);
+        assert!(eng.add_bitband(0x4200_0000, 0x0200_0000, 0x4000_0000));
+        assert!(matches!(eng.on_mmio_write(0x4247_0E80, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_3874, 4).unwrap() & 3, 3);
     }
 
     #[test]
