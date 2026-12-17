@@ -648,11 +648,13 @@ version = "0.1.0"
 name = "jig-libafl"
 version = "0.1.0"
 dependencies = [
+ "crossterm",
  "jig-core",
  "libafl",
  "libafl_bolts",
  "libafl_derive",
  "libc",
+ "ratatui",
  "serde",
  "serde_yaml",
 ]
