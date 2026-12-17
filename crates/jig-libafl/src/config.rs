@@ -245,6 +245,7 @@ pub struct Device {
     pub address: Option<u32>,
     pub channel: Option<u32>,
     pub value: Option<u32>,
+    pub connect_after_us: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -825,13 +826,17 @@ fn f4_peripherals(hse: u32, hsi: u32, idcode: u32, has_eth: bool, has_otg_hs: bo
             BTreeMap::new(),
         ));
     }
+    let mut otg_fs = BTreeMap::new();
+    // RM0090 OTG_FS global interrupt is IRQ 67. The 256 KiB window covers the
+    // EP0..EP3 DFIFOs at 0x1000..0x4FFF and the debug FIFO at 0x20000.
+    otg_fs.insert("irq".into(), Value::from(67));
     regions.push(periph(
         "otg_fs",
         0x5000_0000,
-        0x4000,
+        0x4_0000,
         "rw",
         "stm32_otg",
-        BTreeMap::new(),
+        otg_fs,
     ));
     regions.push(slot("dcmi", 0x5005_0000, "stm32_mmio"));
     regions.push(slot("rng", 0x5006_0800, "stm32_mmio"));
@@ -1742,6 +1747,7 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 "cpu_hz",
                 "min_silence_us",
             ],
+            "usb_cdc" => &["name", "kind", "peripheral", "connect_after_us"],
             "spi" | "i2c" | "adc" => &[
                 "name",
                 "kind",
@@ -1844,9 +1850,10 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 | "uart_tmc2209"
                 | "i2c_eeprom"
                 | "uart_rs485"
+                | "usb_cdc"
         ) {
             return Err(format!(
-                "devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, uart_tmc2209, i2c_eeprom, or uart_rs485"
+                "devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, uart_tmc2209, i2c_eeprom, uart_rs485, or usb_cdc"
             ));
         }
         check_keys(&raw, allowed, &format!("devices[{index}]"))?;
@@ -1872,7 +1879,21 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             address: None,
             channel: None,
             value: None,
+            connect_after_us: None,
         };
+        if kind == "usb_cdc" {
+            let delay = match raw.get("connect_after_us") {
+                None | Some(Value::Null) => 100_000u64,
+                Some(item) => {
+                    let delay = parse_i64(item, &format!("devices[{index}].connect_after_us"))?;
+                    if delay < 0 {
+                        return Err(format!("devices[{index}].connect_after_us must be >= 0"));
+                    }
+                    delay as u64
+                }
+            };
+            device.connect_after_us = Some(delay);
+        }
         if kind == "spi" {
             if let Some(item) = raw.get("miso") {
                 if !item.is_null() {
@@ -1978,6 +1999,26 @@ fn apply_devices(regions: &mut [Region], devices: &[Device]) -> Result<(), Strin
                 region
                     .config
                     .insert("channels".into(), Value::Mapping(mapping));
+            }
+            "usb_cdc" => {
+                let region = device_region(regions, device)?;
+                if region.peripheral.as_deref() != Some("stm32_otg") {
+                    return Err(format!(
+                        "device {} is attached to {}, which is not a USB OTG peripheral",
+                        device.name, device.peripheral
+                    ));
+                }
+                if region.config.get("usb_cdc").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "device {}: {} already has a USB CDC host",
+                        device.name, device.peripheral
+                    ));
+                }
+                let delay = device.connect_after_us.unwrap_or(100_000);
+                region.config.insert("usb_cdc".into(), Value::from(true));
+                region
+                    .config
+                    .insert("connect_after_us".into(), Value::from(delay));
             }
             _ => {}
         }
@@ -2428,8 +2469,14 @@ firmware: firmware.img
             region(&f407, "pwr").peripheral.as_deref(),
             Some("stm32_pwr")
         );
-        assert_eq!(region(&f407, "otg_fs").base, 0x5000_0000);
+        let otg_fs = region(&f407, "otg_fs");
+        assert_eq!(otg_fs.base, 0x5000_0000);
+        assert_eq!(otg_fs.size, 0x4_0000);
+        assert_eq!(otg_fs.config.get("irq").and_then(Value::as_u64), Some(67));
+        let dcmi = region(&f407, "dcmi");
+        assert!(otg_fs.base + otg_fs.size <= dcmi.base);
         assert_eq!(region(&f407, "otg_hs").base, 0x4004_0000);
+        assert_eq!(region(&f407, "otg_hs").size, 0x4000);
         assert!(f407.memory.iter().any(|r| r.name == "eth"));
         assert_eq!(
             region(&f407, "dbgmcu")
@@ -2681,5 +2728,53 @@ devices:
             .find(|region| region.name == "spi1")
             .unwrap();
         assert_eq!(spi1.config.get("miso").and_then(|v| v.as_u64()), Some(0xFF));
+    }
+
+    #[test]
+    fn usb_cdc_device_attaches_to_otg_fs() {
+        let text = r#"
+name: cdc
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: console, kind: usb_cdc, peripheral: otg_fs}
+  - {name: late, kind: usb_cdc, peripheral: otg_hs, connect_after_us: 250}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).unwrap();
+        let fs = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "otg_fs")
+            .unwrap();
+        assert_eq!(fs.size, 0x4_0000);
+        assert_eq!(fs.config.get("irq").and_then(Value::as_u64), Some(67));
+        assert_eq!(
+            fs.config.get("usb_cdc").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            fs.config.get("connect_after_us").and_then(Value::as_u64),
+            Some(100_000)
+        );
+        let hs = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "otg_hs")
+            .unwrap();
+        assert_eq!(
+            hs.config.get("connect_after_us").and_then(Value::as_u64),
+            Some(250)
+        );
+        let dcmi = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "dcmi")
+            .unwrap();
+        assert!(fs.base + fs.size <= dcmi.base);
+        let err = parse_config(serde_yaml::from_str(
+            "name: bad\narch: cortex-m\nchip: stm32f407\ndevices:\n  - {name: no, kind: usb_cdc, peripheral: spi1}\n",
+        ).unwrap())
+        .unwrap_err();
+        assert!(err.contains("not a USB OTG"), "{err}");
     }
 }

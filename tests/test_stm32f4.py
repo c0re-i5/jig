@@ -109,6 +109,40 @@ def test_minimal_chip_config_has_no_hand_written_peripherals():
     assert gpio.levels[13] == 1
 
 
+def test_usb_cdc_device_attaches_to_otg_fs():
+    cfg = parse_config(
+        {
+            "name": "cdc",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "devices": [
+                {"name": "console", "kind": "usb_cdc", "peripheral": "otg_fs"},
+                {"name": "late", "kind": "usb_cdc", "peripheral": "otg_hs", "connect_after_us": 250},
+            ],
+        }
+    )
+    fs = next(region for region in cfg.memory if region.name == "otg_fs")
+    assert fs.size == 0x40000
+    assert fs.peripheral_config["irq"] == 67
+    assert fs.peripheral_config["usb_cdc"] is True
+    assert fs.peripheral_config["connect_after_us"] == 100_000
+    assert fs.base + fs.size <= next(region for region in cfg.memory if region.name == "dcmi").base
+    hs = next(region for region in cfg.memory if region.name == "otg_hs")
+    assert hs.peripheral_config["connect_after_us"] == 250
+    machine = Machine(cfg)
+    assert machine.peripheral("otg_fs").config["irq"] == 67
+    assert machine.read_mmio(0x50000010, 4) & (1 << 31)
+    with pytest.raises(ConfigError, match="not a USB OTG"):
+        parse_config(
+            {
+                "name": "bad",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "devices": [{"name": "no", "kind": "usb_cdc", "peripheral": "spi1"}],
+            }
+        )
+
+
 def test_f405_drops_eth_and_f429_grows_flash():
     f405 = parse_config({"name": "a", "arch": "cortex-m", "chip": "stm32f405"})
     assert all(region.name != "eth" for region in f405.memory)

@@ -15,7 +15,8 @@ use std::time::Instant;
 use jig_core::{
     Engine, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu,
     JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo, JigSpiState,
-    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate,
+    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbSnap,
+    DEFAULT_CONNECT_US, DEFAULT_IRQ,
 };
 use serde_yaml::Value;
 
@@ -75,6 +76,7 @@ enum DevKind {
     Spi,
     I2c,
     AdcF4,
+    Usb,
 }
 
 enum DevSnap {
@@ -108,6 +110,7 @@ enum DevSnap {
         state: JigAdcF4State,
         cells: Vec<JigCell>,
     },
+    Usb(Box<UsbSnap>),
 }
 
 struct GuestSnap {
@@ -956,6 +959,18 @@ fn claim(
                     .ok_or_else(|| format!("add_i2c rejected {}", region.name))?;
                 note(index, DevKind::I2c);
             }
+            Some("stm32_otg") if flag(&region.config, "usb_cdc") => {
+                let irq = num(&region.config, "irq")
+                    .map(|n| n as i32)
+                    .unwrap_or(DEFAULT_IRQ);
+                let connect = num(&region.config, "connect_after_us")
+                    .map(u64::from)
+                    .unwrap_or(DEFAULT_CONNECT_US);
+                let index = eng
+                    .add_usb(region.base, region.size, irq, connect)
+                    .ok_or_else(|| format!("add_usb rejected {}", region.name))?;
+                note(index, DevKind::Usb);
+            }
             Some("stm32_adc") => {
                 let channels = adc_pairs(region);
                 let index = eng
@@ -1384,6 +1399,7 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                         cells: read_cells(eng, index),
                     }
                 }
+                DevKind::Usb => DevSnap::Usb(Box::new(eng.usb_snap(index).expect("usb snapshot"))),
             }
         })
         .collect()
@@ -1429,6 +1445,9 @@ fn restore_devices(eng: &mut Engine, devices: &[DevSnap]) {
             DevSnap::AdcF4 { state, cells } => {
                 eng.set_cells(index, cells);
                 eng.load_adc_f4(index, state);
+            }
+            DevSnap::Usb(snap) => {
+                eng.usb_restore(index, snap);
             }
         }
     }
@@ -1906,5 +1925,76 @@ devices:
         assert_ne!(eng.on_mmio_read(adc, 4).unwrap() & 2, 0);
         assert_eq!(eng.on_mmio_read(adc + 0x4C, 4), Some(3000));
         assert_eq!(eng.on_mmio_read(spi + 0x0C, 4), Some(0x5A));
+    }
+
+    #[test]
+    fn claim_usb_cdc_snapshots_and_leaves_a_bare_otg_on_reset() {
+        let text = r#"
+name: cdc
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: console, kind: usb_cdc, peripheral: otg_fs, connect_after_us: 10}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).expect("yaml");
+        let mut uc = std::ptr::null_mut();
+        crate::unicorn_ffi::check(
+            unsafe {
+                crate::unicorn_ffi::uc_open(
+                    crate::unicorn_ffi::UC_ARCH_ARM,
+                    crate::unicorn_ffi::UC_MODE_THUMB
+                        | crate::unicorn_ffi::UC_MODE_MCLASS
+                        | crate::unicorn_ffi::UC_MODE_LITTLE_ENDIAN,
+                    &mut uc,
+                )
+            },
+            "uc_open",
+        )
+        .expect("uc_open");
+        struct CloseUc(*mut std::os::raw::c_void);
+        impl Drop for CloseUc {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { crate::unicorn_ffi::uc_close(self.0) };
+                }
+            }
+        }
+        let _close = CloseUc(uc);
+        let mut eng = Engine::new();
+        eng.bind(&JigBind {
+            uc: uc as u64,
+            mem_read: fn_addr(crate::unicorn_ffi::uc_mem_read as *const ()),
+            mem_write: fn_addr(crate::unicorn_ffi::uc_mem_write as *const ()),
+            reg_read: fn_addr(crate::unicorn_ffi::uc_reg_read as *const ()),
+            reg_write: fn_addr(crate::unicorn_ffi::uc_reg_write as *const ()),
+            hook_add: fn_addr(crate::unicorn_ffi::uc_hook_add as *const ()),
+            emu_stop: fn_addr(crate::unicorn_ffi::uc_emu_stop as *const ()),
+            reg_sp: 0,
+            reg_msp: 0,
+            reg_psp: 0,
+            reg_xpsr: 0,
+            reg_primask: 0,
+            reg_basepri: 0,
+            reg_faultmask: 0,
+            reg_pc: 0,
+            gate: 0,
+            step_gate: 0,
+            reg_lr: 0,
+            reg_control: 0,
+            reg_r0: 0,
+        });
+        let mut baseline = Vec::new();
+        let (_uart, kinds) = claim(&mut eng, &cfg, &mut baseline).expect("claim");
+        assert!(kinds.iter().any(|kind| matches!(kind, DevKind::Usb)));
+        assert_eq!(eng.on_mmio_read(0x5000_0040, 4), Some(0x4F54_281A));
+        assert_eq!(eng.on_mmio_read(0x5002_0000, 4), Some(0));
+        assert_ne!(eng.on_mmio_read(0x4004_0010, 4).unwrap() & (1 << 31), 0);
+        assert_eq!(eng.on_mmio_read(0x4004_0040, 4), Some(0));
+        let snap = snap_devices(&eng, &kinds);
+        assert!(eng.guest_write(0x5000_0008, 4, 1));
+        assert_eq!(eng.on_mmio_read(0x5000_0008, 4), Some(1));
+        restore_devices(&mut eng, &snap);
+        assert_eq!(eng.on_mmio_read(0x5000_0008, 4), Some(0));
+        assert!(!eng.usb_cdc_ready(0));
     }
 }

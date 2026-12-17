@@ -107,6 +107,7 @@ _I2C_EEPROM_KEYS = {
     "write_cycle_instructions",
 }
 _DEVICE_KEYS = {"name", "kind", "peripheral", "miso", "address", "channel", "value"}
+_USB_CDC_KEYS = {"name", "kind", "peripheral", "connect_after_us"}
 _SPI_NOR_KEYS = {
     "name",
     "kind",
@@ -907,6 +908,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             allowed = _I2C_EEPROM_KEYS
         elif kind == "uart_rs485":
             allowed = _UART_RS485_KEYS
+        elif kind == "usb_cdc":
+            allowed = _USB_CDC_KEYS
         else:
             allowed = _DEVICE_KEYS
         _check_keys(raw, allowed, f"devices[{index}]")
@@ -914,10 +917,21 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         target = raw.get("peripheral")
         if not isinstance(name, str) or not name:
             raise ConfigError(f"devices[{index}].name must be a non-empty string")
-        if kind not in {"spi", "i2c", "adc", "spi_nor", "spi_sd", "spi_lcd_st7567", "uart_tmc2209", "i2c_eeprom", "uart_rs485"}:
+        if kind not in {
+            "spi",
+            "i2c",
+            "adc",
+            "spi_nor",
+            "spi_sd",
+            "spi_lcd_st7567",
+            "uart_tmc2209",
+            "i2c_eeprom",
+            "uart_rs485",
+            "usb_cdc",
+        }:
             raise ConfigError(
                 f"devices[{index}].kind must be spi, i2c, adc, spi_nor, spi_sd, spi_lcd_st7567, "
-                "uart_tmc2209, i2c_eeprom, or uart_rs485"
+                "uart_tmc2209, i2c_eeprom, uart_rs485, or usb_cdc"
             )
         if not isinstance(target, str) or not target:
             raise ConfigError(f"devices[{index}].peripheral must name a peripheral")
@@ -934,6 +948,16 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device.update(_parse_i2c_eeprom(raw, f"devices[{index}]"))
         elif kind == "uart_rs485":
             device.update(_parse_uart_rs485(raw, f"devices[{index}]"))
+        elif kind == "usb_cdc":
+            if "connect_after_us" in raw and raw["connect_after_us"] is not None:
+                delay = parse_int(
+                    raw["connect_after_us"], what=f"devices[{index}].connect_after_us"
+                )
+                if delay < 0:
+                    raise ConfigError(f"devices[{index}].connect_after_us must be >= 0")
+            else:
+                delay = 100_000
+            device["connect_after_us"] = delay
         elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")

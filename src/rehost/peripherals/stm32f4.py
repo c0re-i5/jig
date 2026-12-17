@@ -879,8 +879,11 @@ class Otg(RegFile):
 
     ``GRSTCTL.CSRST`` reads as 0 after the write that set it, and
     ``AHBIDL`` reads as 1 so the core-reset poll finishes.
+    ``irq``, ``usb_cdc``, and ``connect_after_us`` are board wiring for the
+    Rust DWC2 model. This plugin still only answers the core-reset poll.
     """
 
+    config_keys = RegFile.config_keys | {"irq", "usb_cdc", "connect_after_us"}
     modeled_offsets = frozenset({0x10, 0x14})
     reset_values: ClassVar[dict[int, int]] = {0x10: 0x80000000}
     register_names: ClassVar[dict[int, str]] = {0x10: "GRSTCTL", 0x14: "GINTSTS", 0x18: "GINTMSK"}
