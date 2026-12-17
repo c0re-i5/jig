@@ -90,6 +90,7 @@ const FUZZ_KEYS: &[&str] = &[
     "checkpoint",
     "exec",
     "hang_on_limit",
+    "protocol",
 ];
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
@@ -217,6 +218,8 @@ pub struct FuzzConfig {
     pub exec_timeout_ms: Option<i64>,
     pub exec_idle: Option<u64>,
     pub hang_on_limit: bool,
+    /// `auto`, `none`, `fx3u`, or `modbus-rtu`. Omitted yaml means `auto`.
+    pub protocol: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1126,6 +1129,16 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         Some(item) if !item.is_null() => bool_val(item, "fuzz.hang_on_limit")?,
         _ => mode != "uart",
     };
+    let protocol = match raw.get("protocol") {
+        None | Some(Value::Null) => "auto".to_string(),
+        Some(Value::String(text)) => {
+            crate::protocol::parse_protocol(text)?;
+            text.clone()
+        }
+        Some(_) => {
+            return Err("fuzz.protocol must be auto, none, fx3u, or modbus-rtu".into());
+        }
+    };
     let timeout_ms = exec.timeout_ms.unwrap_or(run.timeout_ms);
     let max_instructions = exec.max_instructions.unwrap_or(run.max_instructions);
     if timeout_ms == 0 && max_instructions == 0 {
@@ -1148,6 +1161,7 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         exec_timeout_ms: exec.timeout_ms,
         exec_idle: exec.idle,
         hang_on_limit,
+        protocol,
     })
 }
 
@@ -1752,6 +1766,7 @@ mod tests {
             cfg.fuzz.as_ref().unwrap().uart_name.as_deref(),
             Some("usart3")
         );
+        assert_eq!(cfg.fuzz.as_ref().unwrap().protocol, "fx3u");
         assert_eq!(cfg.fuzz.as_ref().unwrap().checkpoint_mode, "boot");
         assert_eq!(cfg.devices.len(), 1);
         assert_eq!(cfg.devices[0].baud, 9600);
@@ -1809,6 +1824,7 @@ firmware: firmware.img
         assert_eq!(fuzz.exec_idle, Some(4000));
         assert_eq!(fuzz.exec_max_instructions, Some(150_000));
         assert!(!fuzz.hang_on_limit);
+        assert_eq!(fuzz.protocol, "auto");
         assert_eq!(cfg.firmware.as_deref(), Some("firmware.img"));
         let uid = &cfg
             .seeds

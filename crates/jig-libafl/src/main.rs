@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 //! `jig-libafl replay` boots a YAML campaign and runs seeds.
 //! `jig-libafl fuzz` mutates those seeds from the checkpoint.
+//! `jig-libafl frontier` replays a corpus and lists one-sided branches.
 //! `jig-libafl [N]` is the original USART echo smoke.
 
 use std::fs;
@@ -15,7 +16,9 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let which = args
             .iter()
-            .find(|arg| arg.as_str() == "replay" || arg.as_str() == "fuzz")
+            .find(|arg| {
+                arg.as_str() == "replay" || arg.as_str() == "fuzz" || arg.as_str() == "frontier"
+            })
             .map(|arg| arg.as_str());
         print!("{}", usage(which));
         return ExitCode::SUCCESS;
@@ -62,6 +65,9 @@ fn main() -> ExitCode {
 }
 
 fn drive(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("frontier") {
+        return frontier_cli(&args[1..]);
+    }
     let mut mode = String::new();
     let mut config: Option<PathBuf> = None;
     let mut firmware: Option<PathBuf> = None;
@@ -72,6 +78,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut cores: usize = 1;
     let mut stats_secs: u64 = 2;
     let mut cmplog = true;
+    let mut protocol = jig_libafl::protocol::ProtocolMode::Auto;
     let mut verify = false;
     let mut index = 0;
     if let Some(first) = args.first() {
@@ -150,6 +157,10 @@ fn drive(args: &[String]) -> Result<(), String> {
                 cmplog = false;
                 index += 1;
             }
+            "--protocol" => {
+                protocol = jig_libafl::protocol::parse_protocol(&next()?)?;
+                index += 2;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -200,6 +211,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     options.cores = cores;
     options.stats_every = std::time::Duration::from_secs(stats_secs);
     options.cmplog = cmplog;
+    options.protocol = protocol;
     options.reboot = Some((cfg, image));
     let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
     println!("execs: {}", summary.execs);
@@ -208,8 +220,67 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("coverage: {}", summary.coverage);
     println!("crashes: {}", summary.crashes);
     println!("hangs: {}", summary.hangs);
+    println!("protocol: {}", summary.protocol.as_str());
     println!("cmplog: {}", if summary.cmplog { "on" } else { "off" });
     println!("cmplog_entries: {}", summary.cmplog_entries);
+    Ok(())
+}
+
+fn frontier_cli(args: &[String]) -> Result<(), String> {
+    let mut config: Option<PathBuf> = None;
+    let mut firmware: Option<PathBuf> = None;
+    let mut corpus: Option<PathBuf> = None;
+    let mut top: usize = 30;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--config" => {
+                config = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--corpus" | "--seeds" => {
+                if corpus.is_some() {
+                    return Err("pass only one of --corpus and --seeds".into());
+                }
+                corpus = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--top" => {
+                top = next()?
+                    .parse()
+                    .map_err(|_| "--top must be an integer".to_string())?;
+                index += 2;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let config_path = config.ok_or("pass --config <yaml>")?;
+    let cfg = load_config(&config_path)?;
+    let firmware_path = cfg.resolve_firmware(&config_path, firmware.as_deref())?;
+    let image = fs::read(&firmware_path)
+        .map_err(|err| format!("cannot read {}: {err}", firmware_path.display()))?;
+    let mut campaign = Campaign::boot(&cfg, &image)?;
+    let boot = &campaign.boot;
+    println!("checkpoint_pc: {:#010x}", boot.checkpoint_pc);
+    println!("boot_instructions: {}", boot.boot_instructions);
+    println!("boot_fallbacks: {}", format_list(&boot.boot_fallbacks));
+    println!("boot_slow: {}", boot.boot_slow);
+    println!("boot_ms: {:.3}", boot.boot_ms);
+    let corpus = corpus.ok_or("pass --corpus <dir>")?;
+    let files = read_seeds(&corpus)?;
+    let bodies: Vec<Vec<u8>> = files.into_iter().map(|(_, bytes)| bytes).collect();
+    let report = jig_libafl::frontier::analyze(&mut campaign, &bodies, top)?;
+    print!("{}", jig_libafl::frontier::format_report(&report));
     Ok(())
 }
 
@@ -280,9 +351,21 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
   --seconds <S>       stop after S seconds of wall time
   --cores <N>         worker count (default 1). Workers share <out>/corpus
   --stats-secs <S>    progress line interval in seconds (default 2)
+  --protocol <mode>   auto (default), none, fx3u, or modbus-rtu.
+                      auto uses fuzz.protocol when the yaml sets it, otherwise
+                      the seed framing. none leaves checksums untouched so a
+                      run can be compared with --protocol fx3u
   --cmplog            trace Thumb compares on the scheduled input, then
                       input-to-state before havoc (default)
   --no-cmplog         havoc only, for an A/B run at full execution speed
+";
+    let frontier = "\
+jig-libafl frontier --config <yaml> [--firmware <image>] --corpus <dir> [--top N]
+
+  Replay the corpus from the checkpoint and list conditional branches that
+  only ever fall through or only ever are taken.
+  --seeds <dir>   alias of --corpus
+  --top <N>       one-sided branches to print (default 30)
 ";
     let smoke = "\
 jig-libafl [N]
@@ -292,7 +375,8 @@ jig-libafl [N]
     match which {
         Some("replay") => format!("Usage:\n{replay}"),
         Some("fuzz") => format!("Usage:\n{fuzz}"),
-        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}"),
+        Some("frontier") => format!("Usage:\n{frontier}"),
+        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}\n{frontier}"),
     }
 }
 

@@ -188,7 +188,9 @@ _FUZZ_KEYS = {
     "checkpoint",
     "exec",
     "hang_on_limit",
+    "protocol",
 }
+_PROTOCOLS = {"auto", "none", "fx3u", "modbus-rtu"}
 _BUFFER_KEYS = {"address", "max_size", "length_address"}
 _UART_FUZZ_KEYS = {"name", "max_size"}
 _CHECKPOINT_KEYS = {"mode", "idle_instructions", "max_instructions", "contains", "instructions"}
@@ -373,6 +375,9 @@ class FuzzConfig:
     # is expected to halt. A UART command loop does not halt, so the default
     # there is to treat the cap as a finished execution and keep coverage.
     hang_on_limit: bool = True
+    # Framing for the Rust runner: ``auto``, ``none``, ``fx3u``, or
+    # ``modbus-rtu``. Omitted means auto, which inspects the seeds.
+    protocol: str | None = None
 
 
 @dataclass
@@ -1267,6 +1272,9 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
         # A serial command loop runs until the cap. That stop is the end of
         # the case, not a hang, unless the file says otherwise.
         hang_on_limit = mode != "uart"
+    protocol = raw.get("protocol")
+    if protocol is not None and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
+        raise ConfigError("fuzz.protocol must be auto, none, fx3u, or modbus-rtu")
     return FuzzConfig(
         mode=mode,
         buffer=buffer,
@@ -1275,6 +1283,7 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
         checkpoint=checkpoint,
         exec=exec_limits,
         hang_on_limit=hang_on_limit,
+        protocol=protocol,
     )
 
 
