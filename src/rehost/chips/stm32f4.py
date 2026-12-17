@@ -219,7 +219,12 @@ class Stm32F4:
             regions.append(_slot("eth", 0x40028000, "stm32_mmio", size=0x2000, names={0: "MACCR"}))
         if self.has_otg_hs:
             regions.append(_slot("otg_hs", 0x40040000, "stm32_otg", size=0x4000))
-        regions.append(_slot("otg_fs", 0x50000000, "stm32_otg", size=0x4000))
+        # RM0090: OTG_FS is 0x50000000..0x5003FFFF. The 256 KiB window covers
+        # DFIFO 0x1000..0x4FFF (EP0..EP3) and the debug FIFO at 0x20000, and it
+        # stops before DCMI at 0x50050000.
+        regions.append(
+            _slot("otg_fs", 0x50000000, "stm32_otg", size=0x40000, config={"irq": 67})
+        )
         regions.append(_slot("dcmi", 0x50050000, "stm32_mmio"))
         regions.append(_slot("rng", 0x50060800, "stm32_mmio", names={0: "CR", 4: "SR", 8: "DR"}))
         regions.append(_slot("fsmc", 0xA0000000, "stm32_mmio", size=0x1000))
@@ -322,6 +327,17 @@ class Stm32F4:
                 channels = dict(config.get("channels") or {})
                 channels[device["channel"]] = device["value"]
                 config["channels"] = channels
+            elif kind == "usb_cdc":
+                if region.get("peripheral") != "stm32_otg":
+                    raise ConfigError(
+                        f"device {device['name']!r}: {target!r} is not a USB OTG peripheral"
+                    )
+                if config.get("usb_cdc"):
+                    raise ConfigError(
+                        f"device {device['name']!r}: {target!r} already has a USB CDC host"
+                    )
+                config["usb_cdc"] = True
+                config["connect_after_us"] = int(device.get("connect_after_us", 100_000))
             else:
                 raise ConfigError(f"device {device['name']!r} has unknown kind {kind!r}")
 

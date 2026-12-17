@@ -15,6 +15,7 @@ mod handshake;
 mod irqpolicy;
 mod mmio_trace;
 mod poll;
+mod usb_otg;
 
 pub use boot::StepGate;
 pub use engine::{
@@ -22,6 +23,7 @@ pub use engine::{
     F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
 };
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
+pub use usb_otg::{CdcMap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ};
 use std::os::raw::{c_char, c_void};
 
 type MemRead = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> u32;

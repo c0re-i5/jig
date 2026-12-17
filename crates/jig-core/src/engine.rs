@@ -8,6 +8,7 @@
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
 use super::handshake::Handshake;
+use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::poll::{self, Hit as PollHit};
@@ -235,8 +236,9 @@ struct DwtDev {
     cells: Cells,
 }
 
-/// Boot-critical STM32F4 register blocks. SPI, I2C, ADC, and USB enumeration
-/// stay out of this model.
+/// Boot-critical STM32F4 register blocks. SPI, I2C, and ADC handshakes live
+/// in `handshake`. USB enumeration lives in `usb_otg` when a board attaches
+/// `usb_cdc`; a bare OTG window keeps the core-reset handshake below.
 ///
 /// `key_stage` is the FLASH KEYR sequence. `idcode` is DBGMCU.IDCODE.
 struct F4Block {
@@ -274,6 +276,7 @@ enum Dev {
     Exti(Exti),
     F4(F4Block),
     Bus(Handshake),
+    Usb(UsbOtg),
 }
 
 impl Dev {
@@ -291,6 +294,7 @@ impl Dev {
             Dev::Exti(d) => (d.base, d.size),
             Dev::F4(d) => (d.base, d.size),
             Dev::Bus(d) => (d.base, d.size),
+            Dev::Usb(d) => (d.base(), d.size()),
         }
     }
 }
@@ -427,6 +431,8 @@ pub struct Engine {
     systick_index: Option<usize>,
     dwt_index: Option<usize>,
     rcc_index: Option<usize>,
+    usb_index: Vec<usize>,
+    usb_frac: u64,
     cache: Vec<CacheEnt>,
     block_n: u32,
     block_pc: [u32; MAX_INSNS],
@@ -565,6 +571,8 @@ impl Engine {
             systick_index: None,
             dwt_index: None,
             rcc_index: None,
+            usb_index: Vec::new(),
+            usb_frac: 0,
             cache: (0..2048).map(|_| CacheEnt::empty()).collect(),
             block_n: 0,
             block_pc: [0; MAX_INSNS],
@@ -968,6 +976,101 @@ impl Engine {
         let index = self.devs.len();
         self.devs.push(Dev::Bus(Handshake::adc(base, size, default_sample, channels)));
         Some(index)
+    }
+
+    /// Full DWC2 FS device plus a CDC ACM host. `irq` is the NVIC line the
+    /// core asserts. `connect_after_us` is the attach debounce in emulated
+    /// microseconds.
+    pub fn add_usb(&mut self, base: u32, size: u32, irq: i32, connect_after_us: u64) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Usb(UsbOtg::new(base, size, irq, connect_after_us)));
+        self.usb_index.push(index);
+        Some(index)
+    }
+
+    fn usb_slot(&self, index: usize) -> Option<usize> {
+        self.usb_index.get(index).copied()
+    }
+
+    pub fn usb_cdc_ready(&self, index: usize) -> bool {
+        let Some(slot) = self.usb_slot(index) else {
+            return false;
+        };
+        matches!(&self.devs.get(slot), Some(Dev::Usb(usb)) if usb.ready())
+    }
+
+    pub fn usb_cdc_push_out(&mut self, index: usize, bytes: &[u8]) -> bool {
+        let Some(slot) = self.usb_slot(index) else {
+            return false;
+        };
+        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
+            return false;
+        };
+        let ok = usb.push_out(bytes);
+        self.sync_usb_irq(slot);
+        ok
+    }
+
+    pub fn usb_cdc_drain_in(&mut self, index: usize) -> Vec<u8> {
+        let Some(slot) = self.usb_slot(index) else {
+            return Vec::new();
+        };
+        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
+            return Vec::new();
+        };
+        usb.drain_in()
+    }
+
+    pub fn usb_snap(&self, dev_index: u32) -> Option<UsbSnap> {
+        match self.devs.get(dev_index as usize) {
+            Some(Dev::Usb(usb)) => Some(usb.snapshot()),
+            _ => None,
+        }
+    }
+
+    pub fn usb_restore(&mut self, dev_index: u32, snap: &UsbSnap) -> bool {
+        let Some(Dev::Usb(usb)) = self.devs.get_mut(dev_index as usize) else {
+            return false;
+        };
+        usb.restore(snap);
+        true
+    }
+
+    fn sync_usb_irq(&mut self, slot: usize) {
+        let irq = match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) if usb.irq_asserted() => usb.irq(),
+            _ => return,
+        };
+        if (0..256).contains(&irq) {
+            self.pend_irq(irq);
+        }
+    }
+
+    fn usb_us(&mut self, cycles: u32) -> u64 {
+        if cycles == 0 {
+            return 0;
+        }
+        let hz = u64::from(self.cpu_hz().max(1));
+        self.usb_frac = self.usb_frac.saturating_add(u64::from(cycles).saturating_mul(1_000_000));
+        let us = self.usb_frac / hz;
+        self.usb_frac %= hz;
+        us
+    }
+
+    fn usb_chunk(&mut self, us: u64) {
+        if self.usb_index.is_empty() {
+            return;
+        }
+        let slots = self.usb_index.clone();
+        for slot in slots {
+            if let Dev::Usb(usb) = &mut self.devs[slot] {
+                usb.tick(us);
+            }
+            self.sync_usb_irq(slot);
+        }
     }
 
     pub fn load_spi(&mut self, index: u32, state: &JigSpiState) -> bool {
@@ -3229,6 +3332,8 @@ impl Engine {
         for index in uarts {
             self.uart_chunk(index, steps, cycles);
         }
+        let us = self.usb_us(cycles);
+        self.usb_chunk(us);
     }
 
     fn tim_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
@@ -3734,7 +3839,11 @@ impl Engine {
             Dev::Exti(exti) => exti.read(offset, size),
             Dev::F4(dev) => dev.read(offset, size),
             Dev::Bus(bus) => bus.read(offset, size),
+            Dev::Usb(usb) => usb.read(offset, size),
         };
+        if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
+            self.sync_usb_irq(index);
+        }
         if let Some((data_off, before)) = usart_before {
             let shrunk = match &self.devs[index] {
                 Dev::Usart(uart) => notify && offset == data_off && uart.rx.len() != before,
@@ -3761,6 +3870,7 @@ impl Engine {
             Dev::Exti(_) => 9,
             Dev::F4(_) => 10,
             Dev::Bus(_) => 11,
+            Dev::Usb(_) => 12,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -3786,6 +3896,14 @@ impl Engine {
             9 => self.write_simple(index, offset, size, value),
             10 => self.write_simple(index, offset, size, value),
             11 => self.write_bus(index, offset, size, value),
+            12 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::Usb(usb) => usb.write(offset, size, value),
+                    _ => false,
+                };
+                self.sync_usb_irq(index);
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
             _ => self.write_simple(index, offset, size, value),
         }
     }
@@ -6934,5 +7052,43 @@ mod tests {
             BusSnap::Spi { state, .. } => *state,
             _ => panic!("spi snap"),
         }
+    }
+
+    #[test]
+    fn usb_cdc_uses_virtual_time_and_a_bare_otg_keeps_the_reset_handshake() {
+        let mut eng = Engine::new();
+        eng.configure(&JigConfig {
+            block_rejoin: 0,
+            virtual_us: 1,
+            hold: 0,
+            fpu: 0,
+            cpi: 1,
+            cpu_hz: 1_000_000,
+            denom: 1_000_000,
+            max_instructions: 0,
+            trace_limit: 0,
+            poll_enabled: 0,
+            poll_threshold: 0,
+        });
+        let index = eng.add_usb(0x5000_0000, 0x4_0000, 67, 5_000).unwrap();
+        assert_eq!(eng.on_mmio_read(0x5000_0040, 4), Some(0x4F54_281A));
+        assert_eq!(eng.on_mmio_read(0x5002_0000, 4), Some(0));
+        assert!(matches!(eng.on_mmio_write(0x5000_0018, 4, 1 << 14), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(0x5000_0008, 4, 1), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(0x5000_0804, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        eng.clock_chunk(1, 4_999);
+        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        eng.clock_chunk(1, 1);
+        assert_ne!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        assert_eq!(eng.ext_pending[67], 1);
+        assert!(!eng.usb_cdc_ready(0));
+        let snap = eng.usb_snap(index as u32).unwrap();
+        assert!(matches!(eng.on_mmio_write(0x5000_0018, 4, 0), Effect::Done));
+        assert!(eng.usb_restore(index as u32, &snap));
+        assert_ne!(eng.on_mmio_read(0x5000_0018, 4).unwrap() & (1 << 14), 0);
+        eng.add_f4(F4_OTG, 0x4004_0000, 0x4000, 0).unwrap();
+        assert_ne!(eng.on_mmio_read(0x4004_0010, 4).unwrap() & (1 << 31), 0);
+        assert_eq!(eng.on_mmio_read(0x4004_0040, 4), Some(0));
     }
 }
