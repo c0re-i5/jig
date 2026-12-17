@@ -72,7 +72,7 @@ pub const SITES: &[Site] = &[
     Site {
         step: "claimed MMIO",
         owner: "rust",
-        note: "USART including one with serial_devices, GpioF1/Gpio without a watch, RccF1/Rcc, AdcF1, DmaF1, Tim (F4 class, also the F1 stm32_tim windows), SysTick, Dwt, bit-band, and the SCS registers scs_owner names.",
+        note: "USART including one with serial_devices, GpioF1/Gpio without a watch, RccF1/Rcc, AdcF1, the F4 ADC block, SPI, I2C, DmaF1, Tim (F4 class, also the F1 stm32_tim windows), SysTick, Dwt, bit-band, and the SCS registers scs_owner names.",
     },
     Site {
         step: "DAC, flash controller, other stm32_mmio",

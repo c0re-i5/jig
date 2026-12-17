@@ -8,7 +8,9 @@
 
 use std::os::raw::c_void;
 
-use jig_core::{Cbs, Engine, JigBind, JigConfig, JigCpu, JigNvic, JigUsartInfo, JigUsartState};
+use jig_core::{
+    BusSnap, Cbs, Engine, JigBind, JigConfig, JigCpu, JigNvic, JigUsartInfo, JigUsartState,
+};
 
 use crate::bounces::{self, Bounces};
 use crate::image::{self, echo_image, DAC_CR, FLASH, RESET, SRAM, SRAM_SIZE, USART1};
@@ -52,6 +54,8 @@ pub struct Guest {
     edges: Box<[u8; MAP_SIZE]>,
     baseline: Vec<u8>,
     regs: Vec<(u32, u64)>,
+    /// SPI, I2C, and F4 ADC state at boot. `restore_checkpoint` puts it back.
+    buses: Vec<BusSnap>,
 }
 
 impl Guest {
@@ -74,6 +78,7 @@ impl Guest {
             edges: Box::new([0; MAP_SIZE]),
             baseline: vec![0; SRAM_SIZE as usize],
             regs: checkpoint_regs(),
+            buses: Vec::new(),
         };
         if let Err(err) = guest.bring_up() {
             unsafe { uc_close(uc) };
@@ -151,6 +156,7 @@ impl Guest {
 
         self.install_hooks()?;
         self.restore_registers()?;
+        self.buses = self.eng.capture_buses();
         Ok(())
     }
 
@@ -301,6 +307,9 @@ impl Guest {
         self.restore_registers()?;
         if !self.eng.restore_dirty(SRAM) {
             return Err("restore_dirty rejected SRAM".to_string());
+        }
+        if !self.eng.restore_buses(&self.buses) {
+            return Err("restore rejected a bus peripheral".to_string());
         }
         Ok(())
     }
