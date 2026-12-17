@@ -404,6 +404,13 @@ pub struct Engine {
     pub many_halts: bool,
     pub redirect_valid: bool,
     pub redirect_pc: u32,
+    /// PC a hostless run must resume at after Unicorn drops a redirect.
+    ///
+    /// Python re-enters `uc_emu_start` from the redirect callback. A hostless
+    /// campaign has no such callback, so the miss records the target here and
+    /// `take_redirect_restart` hands it to the next `uc_emu_start`. Cleared by
+    /// `arm_run` and by a landing that matches `redirect_pc`.
+    redirect_restart: Option<u32>,
     block_rejoin: bool,
     virtual_us: bool,
     hold: bool,
@@ -545,6 +552,7 @@ impl Engine {
             many_halts: false,
             redirect_valid: false,
             redirect_pc: 0,
+            redirect_restart: None,
             block_rejoin: true,
             virtual_us: false,
             hold: false,
@@ -1313,6 +1321,7 @@ impl Engine {
         self.fault = false;
         self.stop_detail.clear();
         self.reset_request = 0;
+        self.redirect_restart = None;
         self.disarm_step();
         self.reset_link_clocks();
     }
@@ -1965,10 +1974,19 @@ impl Engine {
             let landed = addr & !1;
             if landed == self.redirect_pc {
                 self.redirect_valid = false;
+                self.redirect_restart = None;
                 self.call_redirect(0, self.redirect_pc);
             } else {
+                // Unicorn executed this block instead of the PC `redirect_to`
+                // wrote. Python's redirect callback starts the core again at
+                // `redirect_pc`. Hostless mode only has `emu_stop`, so remember
+                // that target for the caller to resume without resetting state.
+                let target = self.redirect_pc & !1;
                 self.call_redirect(2, landed);
                 self.redirect_valid = false;
+                if self.hostless {
+                    self.redirect_restart = Some(target);
+                }
                 self.emu_stop();
                 return false;
             }
@@ -2845,8 +2863,17 @@ impl Engine {
         let pc = pc & !1;
         self.redirect_valid = true;
         self.redirect_pc = pc;
+        self.redirect_restart = None;
         self.call_redirect(1, pc);
         let _ = self.write_thumb_pc(pc);
+    }
+
+    /// Pending hostless resume PC from a `redirect_valid` miss, if one is waiting.
+    ///
+    /// Consumes the target. `None` after `arm_run`, after a matching landing,
+    /// and when the miss happened on a hosted engine.
+    pub fn take_redirect_restart(&mut self) -> Option<u32> {
+        self.redirect_restart.take()
     }
 
     fn write_thumb_pc(&mut self, pc: u32) -> bool {
@@ -7330,5 +7357,39 @@ mod tests {
             0x1008,
             "stacked PC is the instruction after the IT block"
         );
+    }
+
+    #[test]
+    fn hostless_redirect_miss_records_the_resume_pc() {
+        let mut eng = Engine::new();
+        eng.armed = true;
+        eng.hostless = true;
+        eng.redirect_valid = true;
+        eng.redirect_pc = 0x2001;
+        assert!(!eng.consider_block(0x1000, 2));
+        assert!(!eng.redirect_valid);
+        assert_eq!(eng.take_redirect_restart(), Some(0x2000));
+        assert_eq!(eng.take_redirect_restart(), None);
+
+        eng.redirect_valid = true;
+        eng.redirect_pc = 0x3000;
+        assert!(!eng.consider_block(0x1000, 2));
+        eng.arm_run();
+        assert_eq!(eng.take_redirect_restart(), None);
+
+        eng.armed = true;
+        eng.hostless = true;
+        eng.redirect_valid = true;
+        eng.redirect_pc = 0x1000;
+        assert!(!eng.consider_block(0x1000, 2));
+        assert!(!eng.redirect_valid);
+        assert_eq!(eng.take_redirect_restart(), None);
+
+        eng.hostless = false;
+        eng.armed = true;
+        eng.redirect_valid = true;
+        eng.redirect_pc = 0x2000;
+        assert!(!eng.consider_block(0x1004, 2));
+        assert_eq!(eng.take_redirect_restart(), None);
     }
 }
