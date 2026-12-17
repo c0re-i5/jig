@@ -46,8 +46,9 @@ const PCGCCTL: u32 = 0xE00;
 
 const GINT: u32 = 1 << 0;
 const RXFLVL: u32 = 1 << 4;
-const USBRST: u32 = 1 << 14;
-const ENUMDNE: u32 = 1 << 15;
+// OTG_FS_GINTSTS: USBRST is bit 12 and ENUMDNE is bit 13.
+const USBRST: u32 = 1 << 12;
+const ENUMDNE: u32 = 1 << 13;
 const IEPINT: u32 = 1 << 18;
 const OEPINT: u32 = 1 << 19;
 const GINT_DYNAMIC: u32 = RXFLVL | IEPINT | OEPINT;
@@ -82,6 +83,9 @@ const EPDISD: u32 = 1 << 1;
 const STUP: u32 = 1 << 3;
 const TXFE: u32 = 1 << 7;
 const XFRSIZ_MASK: u32 = 0x7_FFFF;
+/// DOEPTSIZ0.STUPCNT, bits [30:29]. A count of 1..=3 arms EP0 for SETUP.
+const STUPCNT_SHIFT: u32 = 29;
+const STUPCNT_MASK: u32 = 0x3;
 
 const ASVLD: u32 = 1 << 18;
 const BSVLD: u32 = 1 << 19;
@@ -847,6 +851,15 @@ impl UsbOtg {
         self.diepctl[0] & STALL != 0 || self.doepctl[0] & STALL != 0
     }
 
+    fn stupcnt0(&self) -> u32 {
+        (self.doeptsiz[0] >> STUPCNT_SHIFT) & STUPCNT_MASK
+    }
+
+    fn set_stupcnt0(&mut self, count: u32) {
+        self.doeptsiz[0] = (self.doeptsiz[0] & !(STUPCNT_MASK << STUPCNT_SHIFT))
+            | ((count & STUPCNT_MASK) << STUPCNT_SHIFT);
+    }
+
     fn poll(&mut self) {
         for _ in 0..16 {
             if !self.progress() {
@@ -955,8 +968,12 @@ impl UsbOtg {
         let Ctrl::NeedSetup(pkt) = self.ctrl else {
             return false;
         };
+        // EP0 SETUP is armed by DOEPTSIZ0.STUPCNT, not by DOEPCTL0.EPENA.
+        // The count stays 1..=3 while NAK is set and EPENA is clear. Each
+        // delivered SETUP consumes one count so the host waits until the
+        // guest programs the field again.
         if self.ep0_stalled()
-            || !self.out_armed(0)
+            || self.stupcnt0() == 0
             || !self.rx_q.is_empty()
             || self.active.is_some()
         {
@@ -966,6 +983,7 @@ impl UsbOtg {
         self.ctrl = Ctrl::SetupSent(pkt);
         self.enqueue(0, PKT_SETUP, &raw);
         self.enqueue(0, PKT_SETUP_COMP, &[]);
+        self.set_stupcnt0(self.stupcnt0() - 1);
         true
     }
 
@@ -1363,7 +1381,7 @@ mod tests {
         wr(&mut usb, GINTSTS, USBRST);
         wr(&mut usb, DOEPMSK, XFRC | STUP);
         wr(&mut usb, DAINTMSK, 1 << 16);
-        wr(&mut usb, 0xB10, 8 | (1 << 19));
+        wr(&mut usb, 0xB10, 8 | (1 << 19) | (1 << 29));
         wr(&mut usb, 0xB00, EPENA | CNAK | USBAEP);
         wr(&mut usb, GINTSTS, ENUMDNE);
         let peek = rd(&mut usb, GRXSTSR);
@@ -1473,7 +1491,7 @@ mod tests {
         wr(&mut usb, GINTSTS, USBRST);
         wr(&mut usb, DOEPMSK, XFRC | STUP);
         wr(&mut usb, DAINTMSK, 1 << 16);
-        wr(&mut usb, 0xB10, 8 | (1 << 19));
+        wr(&mut usb, 0xB10, 8 | (1 << 19) | (1 << 29));
         wr(&mut usb, 0xB00, EPENA | CNAK | USBAEP);
         wr(&mut usb, GINTSTS, ENUMDNE);
         let staged = rd(&mut usb, GRXSTSR);
@@ -1833,5 +1851,58 @@ mod tests {
         raw[3] = total[1];
         assert!(raw.len() > 64);
         raw
+    }
+
+    #[test]
+    fn ep0_setup_uses_stupcnt_while_epena_is_clear_and_nak_is_set() {
+        let mut usb = dev(0);
+        arm_host(&mut usb);
+        wr(&mut usb, GINTSTS, USBRST);
+        wr(&mut usb, GINTSTS, ENUMDNE);
+        assert_eq!(rd(&mut usb, 0xB00) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB00) & NAKSTS, 0);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0, "SETUP waits for STUPCNT");
+
+        wr(&mut usb, 0xB10, 8 | (1 << 19) | (1 << 29));
+        let status = rd(&mut usb, GRXSTSR);
+        assert_eq!((status >> 17) & 0xF, u32::from(PKT_SETUP));
+        assert_eq!(rd(&mut usb, 0xB00) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB00) & NAKSTS, 0);
+        assert_eq!(
+            (rd(&mut usb, 0xB10) >> 29) & 0x3,
+            0,
+            "one SETUP consumes the count"
+        );
+        assert_eq!(rd(&mut usb, GRXSTSR), status);
+    }
+
+    #[test]
+    fn stupcnt_stops_setup_delivery_at_zero_until_rearmed() {
+        let mut usb = dev(0);
+        usb.doepctl[0] = NAKSTS | USBAEP;
+        usb.doeptsiz[0] = 2 << 29;
+        let pkt = setup(0x80, GET_DESCRIPTOR, DEV_DESC, 0, 8);
+        usb.ctrl = Ctrl::NeedSetup(pkt);
+        assert!(usb.kick_setup());
+        assert_eq!(usb.stupcnt0(), 1);
+        assert_eq!(usb.doepctl[0] & EPENA, 0);
+        assert_ne!(usb.doepctl[0] & NAKSTS, 0);
+
+        usb.rx_q.clear();
+        usb.active = None;
+        usb.ctrl = Ctrl::NeedSetup(pkt);
+        assert!(usb.kick_setup());
+        assert_eq!(usb.stupcnt0(), 0);
+
+        usb.rx_q.clear();
+        usb.active = None;
+        usb.ctrl = Ctrl::NeedSetup(pkt);
+        assert!(!usb.kick_setup(), "STUPCNT 0 does not accept another SETUP");
+        assert!(usb.rx_q.is_empty());
+
+        usb.set_stupcnt0(1);
+        assert!(usb.kick_setup(), "programming STUPCNT arms SETUP again");
+        assert_eq!(usb.stupcnt0(), 0);
+        assert_eq!(usb.rx_q.len(), 2);
     }
 }

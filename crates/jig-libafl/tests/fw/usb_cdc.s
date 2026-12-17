@@ -29,7 +29,7 @@ reset:
     movw r5, #0x0100
     movt r5, #0x2000
     movw r0, #0x18
-    movw r1, #0x4010
+    movw r1, #0x1010
     movt r1, #0x000c
     mov r2, r4
     adds r2, r0
@@ -89,13 +89,13 @@ no_stall:
     ldr r1, [r2]
     ldr r1, [r2]
     mov r3, r1
-    movw r2, #0x4000
+    movw r2, #0x1000
     ands r3, r2
     beq no_rst
     b do_rst
 no_rst:
     mov r3, r1
-    movw r2, #0x8000
+    movw r2, #0x2000
     ands r3, r2
     beq no_enum
     b do_enum
@@ -124,7 +124,7 @@ no_iep:
 
 do_rst:
     movw r0, #0x14
-    movw r1, #0x4000
+    movw r1, #0x1000
     mov r2, r4
     adds r2, r0
     str r1, [r2]
@@ -132,7 +132,7 @@ do_rst:
 
 do_enum:
     movw r0, #0x14
-    movw r1, #0x8000
+    movw r1, #0x2000
     mov r2, r4
     adds r2, r0
     str r1, [r2]
