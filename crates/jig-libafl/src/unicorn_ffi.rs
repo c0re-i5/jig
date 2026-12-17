@@ -34,7 +34,34 @@ pub const UC_MEM_WRITE_PROT: i32 = 22;
 pub const UC_MEM_READ_PROT: i32 = 23;
 pub const UC_MEM_FETCH_PROT: i32 = 24;
 
+pub const UC_CPU_ARM_CORTEX_M0: i32 = 7;
 pub const UC_CPU_ARM_CORTEX_M3: i32 = 8;
+pub const UC_CPU_ARM_CORTEX_M4: i32 = 9;
+pub const UC_CPU_ARM_CORTEX_M7: i32 = 10;
+pub const UC_CPU_ARM_CORTEX_M33: i32 = 11;
+
+/// Unicorn CPU model, CPUID, and whether the core has an FPU.
+///
+/// The numbers match `rehost.backends.unicorn_cortexm._CPU_MODELS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArmCpu {
+    pub model: i32,
+    pub cpuid: u32,
+    pub fpu: bool,
+}
+
+/// `cortex-m4` and `cortex-m4f` are the same Unicorn core. Both have the FPU.
+pub fn arm_cpu(name: &str) -> Option<ArmCpu> {
+    let (model, cpuid, fpu) = match name {
+        "cortex-m0" => (UC_CPU_ARM_CORTEX_M0, 0x410C_C200, false),
+        "cortex-m3" => (UC_CPU_ARM_CORTEX_M3, 0x410F_C231, false),
+        "cortex-m4" | "cortex-m4f" => (UC_CPU_ARM_CORTEX_M4, 0x410F_C241, true),
+        "cortex-m7" => (UC_CPU_ARM_CORTEX_M7, 0x411F_C270, true),
+        "cortex-m33" => (UC_CPU_ARM_CORTEX_M33, 0x410F_D213, true),
+        _ => return None,
+    };
+    Some(ArmCpu { model, cpuid, fpu })
+}
 pub const UC_CTL_CPU_MODEL: u32 = 7;
 /// `UC_CTL_TB_FLUSH`. Three controls after `UC_CTL_CPU_MODEL`.
 pub const UC_CTL_TB_FLUSH: u32 = 10;

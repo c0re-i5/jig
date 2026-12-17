@@ -84,10 +84,12 @@ impl Guest {
     }
 
     fn bring_up(&mut self) -> Result<(), String> {
-        // CPU model before any mapping. Unicorn rejects a late change.
-        let model = unicorn_ffi::UC_CPU_ARM_CORTEX_M3;
+        // The echo image is Thumb on a Cortex-M3. The model and FPU bit come
+        // from the same table a board file's `cpu:` uses. Unicorn rejects a
+        // CPU change after the first mapping.
+        let cpu = unicorn_ffi::arm_cpu("cortex-m3").ok_or("cortex-m3 is not a known cpu")?;
         check(
-            unsafe { uc_ctl(self.uc, unicorn_ffi::ctl_set_cpu_model(), model) },
+            unsafe { uc_ctl(self.uc, unicorn_ffi::ctl_set_cpu_model(), cpu.model) },
             "uc_ctl_set_cpu_model",
         )?;
         self.map(
@@ -118,7 +120,7 @@ impl Guest {
             block_rejoin: 1,
             virtual_us: 0,
             hold: 0,
-            fpu: 0,
+            fpu: u32::from(cpu.fpu),
             cpi: 1,
             cpu_hz: 8_000_000,
             denom: 1_000_000,

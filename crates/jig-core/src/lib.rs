@@ -16,8 +16,11 @@ mod mmio_trace;
 mod poll;
 
 pub use boot::StepGate;
+pub use engine::{
+    Cbs, Engine, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA, F4_FLASH, F4_IWDG, F4_OTG, F4_PWR,
+    F4_RTC, F4_SYSCFG, F4_WWDG,
+};
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
-pub use engine::{Cbs, Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
 
 type MemRead = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, usize) -> u32;

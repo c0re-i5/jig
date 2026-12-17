@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-//! Standalone Cortex-M3 campaign: YAML machine, cold boot, checkpoint, replay.
+//! Standalone Cortex-M campaign: YAML machine, cold boot, checkpoint, replay.
 //!
-//! The memory map matches `Stm32F1.build`. Claimed peripherals are the same
-//! set `rustcore._claim_kind` keeps in `jig-core`. The step gate is the x86_64
+//! The memory map matches `Stm32F1.build` or `Stm32F4.build`. Claimed
+//! peripherals are the set `rustcore._claim_kind` keeps in `jig-core`, plus
+//! the F4 boot blocks (PWR, FLASH, SYSCFG, watchdogs, RTC, CRC, DMA, OTG
+//! reset, DBGMCU). The step gate is the x86_64
 //! trampoline, so a return block does not leave the process. WFI, WFE, SVC,
 //! IT, the instruction cap, and halt addresses are handled here.
 
@@ -11,9 +13,9 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use jig_core::{
-    Engine, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState,
-    JigGpioInfo, JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo,
-    JigUsartState, StepGate,
+    Engine, FpuState, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo,
+    JigDwtState, JigGpioInfo, JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo,
+    JigUsartInfo, JigUsartState, StepGate,
 };
 use serde_yaml::Value;
 
@@ -98,6 +100,7 @@ struct GuestSnap {
     nvic: JigNvic,
     it_end: u32,
     devices: Vec<DevSnap>,
+    fpu: FpuState,
 }
 
 pub struct Campaign {
@@ -124,6 +127,7 @@ pub struct Campaign {
     hold: u32,
     poll_enabled: u32,
     poll_threshold: u32,
+    fpu: u32,
     hang_on_limit: bool,
     crash_pcs: Vec<u32>,
     /// Non-zero while a tracing pass holds `UC_HOOK_CODE`. Havoc leaves this at 0.
@@ -142,12 +146,10 @@ impl Campaign {
         if config.run.execution != "block" {
             return Err("standalone runner needs run.execution block".to_string());
         }
-        if !matches!(
-            config.chip.as_deref(),
-            Some("stm32f103" | "stm32f103c8" | "gd32f103")
-        ) {
+        if !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, or gd32f103".to_string(),
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, or stm32f429"
+                    .to_string(),
             );
         }
         let started = Instant::now();
@@ -159,9 +161,11 @@ impl Campaign {
             unsafe { uc_open(unicorn_ffi::UC_ARCH_ARM, mode, &mut uc) },
             "uc_open",
         )?;
-        let model = unicorn_ffi::UC_CPU_ARM_CORTEX_M3;
+        let cpu_name = config.cpu.as_deref().unwrap_or("cortex-m3");
+        let cpu = unicorn_ffi::arm_cpu(cpu_name)
+            .ok_or_else(|| format!("cpu {cpu_name} is not a known cortex-m model"))?;
         check(
-            unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_set_cpu_model(), model) },
+            unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_set_cpu_model(), cpu.model) },
             "uc_ctl_set_cpu_model",
         )?;
         if let Err(err) = map_machine(uc, config) {
@@ -303,11 +307,13 @@ impl Campaign {
         };
         boot_cpu(uc, config)?;
         let vtor = config.boot.vector_base & 0xFFFF_FF80;
-        eng.load_nvic(&clean_nvic(vtor));
+        eng.load_nvic(&clean_nvic(vtor, cpu.cpuid));
+        eng.reset_fpu(cpu.fpu);
         let enabled = u32::from(config.run.irq_policy);
         eng.irq_load(&[], &[], &[], enabled, 8, 32);
         eng.set_halts(&config.run.halt_addresses, false);
 
+        let fpu_state = eng.store_fpu();
         let mut campaign = Campaign {
             uc,
             eng,
@@ -318,9 +324,10 @@ impl Campaign {
             sram_base: sram.base,
             snap: GuestSnap {
                 regs: Vec::new(),
-                nvic: clean_nvic(vtor),
+                nvic: clean_nvic(vtor, cpu.cpuid),
                 it_end: 0,
                 devices: Vec::new(),
+                fpu: fpu_state,
             },
             kinds,
             uart: uart_index,
@@ -347,6 +354,7 @@ impl Campaign {
             ),
             poll_enabled: u32::from(config.poll.enabled),
             poll_threshold: config.poll.threshold.max(2),
+            fpu: u32::from(cpu.fpu),
             hang_on_limit,
             crash_pcs,
             cmp_hook: 0,
@@ -534,6 +542,10 @@ impl Campaign {
         ))
     }
 
+    pub fn sysclk(&self) -> u32 {
+        self.eng.sysclk()
+    }
+
     pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
         let mut buf = [0u8; 4];
         read_mem(self.uc, self.sram_base + offset, &mut buf)?;
@@ -624,7 +636,7 @@ impl Campaign {
             block_rejoin: self.rejoin,
             virtual_us: self.virtual_us,
             hold: self.hold,
-            fpu: 0,
+            fpu: self.fpu,
             cpi: self.cpi,
             cpu_hz: self.cpu_hz,
             denom: self.denom,
@@ -711,6 +723,7 @@ impl Campaign {
         self.eng.store_cpu(&mut cpu);
         self.snap.it_end = cpu.it_end;
         self.snap.devices = snap_devices(&self.eng, &self.kinds);
+        self.snap.fpu = self.eng.store_fpu();
         Ok(())
     }
 
@@ -725,6 +738,7 @@ impl Campaign {
             self.eng.restore_dirty(self.sram_base);
         }
         self.eng.load_nvic(&self.snap.nvic);
+        self.eng.load_fpu(&self.snap.fpu);
         restore_devices(&mut self.eng, &self.snap.devices);
         Ok(())
     }
@@ -785,12 +799,13 @@ fn claim(
                 }
             }
             Some("stm32f1_gpio") if !config.watched_gpio.contains(&region.name) => {
+                let (level_set, level_bits) = gpio_levels(&region.config);
                 let index = eng.add_gpio(&JigGpioInfo {
                     base: region.base,
                     size: region.size,
                     kind: 0,
-                    level_set: 0,
-                    level_bits: 0,
+                    level_set,
+                    level_bits,
                 });
                 note(index, DevKind::Cells);
                 let cells = [
@@ -875,6 +890,51 @@ fn claim(
             }
             Some("stm32_exti") => {
                 if let Some(index) = eng.add_exti(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
+            Some("stm32_gpio")
+                if f4_chip(config) && !config.watched_gpio.contains(&region.name) =>
+            {
+                let (level_set, level_bits) = gpio_levels(&region.config);
+                let index = eng.add_gpio(&JigGpioInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 1,
+                    level_set,
+                    level_bits,
+                });
+                note(index, DevKind::Cells);
+            }
+            Some("stm32_rcc") if f4_chip(config) => {
+                let index = eng.add_rcc(&JigRccInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 1,
+                    hse: num(&region.config, "hse_hz").unwrap_or(8_000_000),
+                    hsi: num(&region.config, "hsi_hz").unwrap_or(16_000_000),
+                });
+                note(index, DevKind::Cells);
+                let cells = [
+                    JigCell { off: 0, val: 0x83 },
+                    JigCell {
+                        off: 4,
+                        val: 0x2400_3010,
+                    },
+                ];
+                eng.set_cells(index as u32, &cells);
+            }
+            Some(kind) if f4_chip(config) && f4_kind(kind).is_some() => {
+                let idcode = num(&region.config, "idcode").unwrap_or(0x1007_6413);
+                let Some(index) =
+                    eng.add_f4(f4_kind(kind).unwrap(), region.base, region.size, idcode)
+                else {
+                    return Err(format!("add_f4 rejected {}", region.name));
+                };
+                note(index, DevKind::Cells);
+            }
+            Some("stm32_mmio") if f4_chip(config) => {
+                if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
             }
@@ -989,24 +1049,7 @@ fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> 
     let mut pages = BTreeMap::<u32, ()>::new();
     pages.insert(SCS, ());
     for region in &config.memory {
-        let claimed = matches!(
-            region.peripheral.as_deref(),
-            Some(
-                "uart"
-                    | "stm32f1_rcc"
-                    | "stm32f1_adc"
-                    | "stm32f1_dma"
-                    | "stm32_tim"
-                    | "systick"
-                    | "dwt"
-                    | "stm32_exti"
-                    | "bitband"
-            )
-        ) || (region.peripheral.as_deref() == Some("stm32f1_gpio")
-            && !config.watched_gpio.contains(&region.name))
-            || (region.peripheral.as_deref() == Some("stm32_mmio")
-                && matches!(region.name.as_str(), "dac" | "flash_if" | "afio"));
-        if !claimed {
+        if !region_hooked(region, config) {
             continue;
         }
         let start = region.base & !0xFFF;
@@ -1329,14 +1372,68 @@ fn copy_queue(eng: &Engine, index: u32, tx: bool) -> Vec<u8> {
     buf
 }
 
-fn clean_nvic(vtor: u32) -> JigNvic {
+fn supported_chip(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("stm32f103" | "stm32f103c8" | "gd32f103" | "stm32f405" | "stm32f407" | "stm32f429")
+    )
+}
+
+fn f4_chip(config: &MachineConfig) -> bool {
+    matches!(
+        config.chip.as_deref(),
+        Some("stm32f405" | "stm32f407" | "stm32f429")
+    )
+}
+
+fn f4_kind(peripheral: &str) -> Option<u32> {
+    Some(match peripheral {
+        "stm32_pwr" => jig_core::F4_PWR,
+        "stm32_flash" => jig_core::F4_FLASH,
+        "stm32_syscfg" => jig_core::F4_SYSCFG,
+        "stm32_iwdg" => jig_core::F4_IWDG,
+        "stm32_wwdg" => jig_core::F4_WWDG,
+        "stm32_rtc" => jig_core::F4_RTC,
+        "stm32_crc" => jig_core::F4_CRC,
+        "stm32_dma" => jig_core::F4_DMA,
+        "stm32_otg" => jig_core::F4_OTG,
+        "stm32_dbgmcu" => jig_core::F4_DBGMCU,
+        _ => return None,
+    })
+}
+
+fn gpio_levels(config: &BTreeMap<String, Value>) -> (u32, u32) {
+    (
+        num(config, "level_set").unwrap_or(0),
+        num(config, "level_bits").unwrap_or(0),
+    )
+}
+
+fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
+    match region.peripheral.as_deref() {
+        Some(
+            "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
+            | "dwt" | "stm32_exti" | "bitband",
+        ) => true,
+        Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
+        Some("stm32_gpio" | "stm32_rcc") => {
+            f4_chip(config) && !config.watched_gpio.contains(&region.name)
+        }
+        Some(kind) if f4_chip(config) && f4_kind(kind).is_some() => true,
+        Some("stm32_mmio") if f4_chip(config) => true,
+        Some("stm32_mmio") => matches!(region.name.as_str(), "dac" | "flash_if" | "afio"),
+        _ => false,
+    }
+}
+
+fn clean_nvic(vtor: u32, cpuid: u32) -> JigNvic {
     JigNvic {
         prigroup: 0,
         vtor,
         ccr: 1 << 9,
         scr: 0,
         shcsr: 0,
-        cpuid: 0x410F_C231,
+        cpuid,
         nmi: 0,
         pendsv: 0,
         systick: 0,
