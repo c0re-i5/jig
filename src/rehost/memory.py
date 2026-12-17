@@ -17,6 +17,11 @@ PERM_EXEC = 4
 
 PAGE_SIZE = 0x1000
 
+# STM32 and GD32 boot-from-flash alias. Same bounds as ``jig_core::boot_flash_alias``.
+STM32_FLASH = 0x08000000
+STM32_SRAM = 0x20000000
+STM32_PERIPH = 0x40000000
+
 
 def parse_perms(text: str) -> int:
     """Turn ``rwx`` text into permission bits."""
@@ -35,6 +40,35 @@ def parse_perms(text: str) -> int:
     if value == 0:
         raise ConfigError("perms must include at least one of r, w, x")
     return value
+
+
+def boot_flash_alias(
+    flash_base: int, flash_size: int, occupied: list[tuple[int, int]] | None = None
+) -> tuple[int, int] | None:
+    """Read-only executable alias of STM32/GD32 main flash at ``0x00000000``.
+
+    The window exists only when flash sits at ``0x08000000``. Its size is the
+    flash size, shortened so it does not enter that flash bank, SRAM at
+    ``0x20000000``, peripherals at ``0x40000000``, or a region in
+    ``occupied``. A region that covers address 0 suppresses the alias.
+    """
+    if flash_base != STM32_FLASH or flash_size <= 0:
+        return None
+    limit = min(STM32_FLASH, STM32_SRAM, STM32_PERIPH)
+    size = min(int(flash_size), limit)
+    base = 0
+    for other, other_size in occupied or []:
+        if other_size <= 0:
+            continue
+        other_end = int(other) + int(other_size)
+        alias_end = base + size
+        if base < other_end and int(other) < alias_end:
+            if int(other) <= base:
+                return None
+            size = min(size, int(other) - base)
+    if size <= 0:
+        return None
+    return base, size
 
 
 def format_perms(value: int) -> str:

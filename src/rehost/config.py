@@ -79,7 +79,17 @@ _CLOCK_KEYS = {
     "hold_in_handler",
 }
 _POLL_KEYS = {"enabled", "threshold"}
-_CHIP_CONFIG_KEYS = {"hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode"}
+_CHIP_CONFIG_KEYS = {
+    "hse_hz",
+    "hsi_hz",
+    "svd",
+    "flash_kb",
+    "sram_kb",
+    "ccm_kb",
+    "uid",
+    "idcode",
+    "flash_alias",
+}
 _PIN_KEYS = {"name", "port", "pin", "level"}
 _I2C_EEPROM_KEYS = {
     "name",
@@ -825,6 +835,11 @@ def _parse_chip_config(value: Any) -> dict[str, Any]:
         options["svd"] = resolve_svd(raw["svd"])
     if "uid" in raw and raw["uid"] is not None:
         options["uid"] = _parse_uid(raw["uid"])
+    if "flash_alias" in raw and raw["flash_alias"] is not None:
+        flag = raw["flash_alias"]
+        if not isinstance(flag, bool):
+            raise ConfigError("chip_config.flash_alias must be true or false")
+        options["flash_alias"] = flag
     return options
 
 

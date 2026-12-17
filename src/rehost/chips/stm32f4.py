@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rehost.errors import ConfigError
+from rehost.memory import boot_flash_alias
 
 _FLASH = 0x08000000
 _CCM = 0x10000000
@@ -150,6 +151,8 @@ class Stm32F4:
             raise ConfigError("chip uid must be 12 bytes")
         flash_size = (flash_kb & 0xFFFF).to_bytes(2, "little")
         seeds = ((_SYSTEM + 0x7A10, uid), (_SYSTEM + 0x7A22, flash_size))
+        if options.get("flash_alias", True):
+            _attach_flash_alias(regions, flash_kb * 1024)
         return regions, seeds
 
     def _peripherals(self, *, hse_hz: int, hsi_hz: int, idcode: int) -> list[dict[str, Any]]:
@@ -384,6 +387,21 @@ STM32_CHIPS: dict[str, type[Stm32F4]] = {
     "stm32f407": Stm32F407,
     "stm32f429": Stm32F429,
 }
+
+
+def _attach_flash_alias(regions: list[dict[str, Any]], flash_size: int) -> None:
+    """Mirror main flash at ``0x00000000`` when the boot alias fits.
+
+    STM32 and GD32 parts that boot from ``0x08000000`` present that flash at
+    address 0. The region is read-only and executable. A map that already
+    owns address 0 keeps that mapping.
+    """
+    occupied = [(int(region["base"]), int(region["size"])) for region in regions]
+    span = boot_flash_alias(_FLASH, flash_size, occupied)
+    if span is None:
+        return
+    base, size = span
+    regions.insert(0, {"name": "flash_alias", "base": base, "size": size, "perms": "rx"})
 
 
 def _find(regions: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
