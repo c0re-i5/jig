@@ -31,6 +31,7 @@ def test_fx3u_harness_turns_irq_and_devstate_on():
     assert fuzz.exec.max_instructions == 100_000
     assert fuzz.exec.timeout_ms == 2000
     assert fuzz.hang_on_limit is False
+    assert fuzz.protocol == "fx3u"
     link = machine.peripheral("usart3").rs485
     assert link.de == ("a", 14) and link.re == "tied"
     assert link.bus.baud == 9600 and link.bus.bits_per_char == 11

@@ -66,3 +66,6 @@ fuzz:
   # A UART command loop does not halt. The instruction cap is a finished
   # case, and its edges still count. A wall-clock timeout is a hang.
   hang_on_limit: false
+  # FX serial frames. The Rust runner recomputes the STX/ETX checksum.
+  # ``none`` is the A/B switch against ``--protocol none``.
+  protocol: fx3u

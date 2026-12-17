@@ -462,6 +462,23 @@ fn decode_wide(hw1: u16, hw2: u16) -> Option<DecodedCmp> {
     Some(DecodedCmp::reg(kind, rn, rm, shift_type, shift_amount))
 }
 
+/// Concrete operands of a compare, including the equal case frontier reporting keeps.
+pub fn compare_operands(uc: *mut c_void, code: &[u8]) -> Option<(u32, u32)> {
+    let decoded = decode_compare(code)?;
+    if decoded.left_reg == 15 || decoded.right_reg == Some(15) {
+        return None;
+    }
+    let left = read_gpr(uc, decoded.left_reg)?;
+    let right = if let Some(immediate) = decoded.immediate {
+        immediate
+    } else {
+        let reg = decoded.right_reg?;
+        let raw = read_gpr(uc, reg)?;
+        apply_shift(raw, decoded.shift_type, decoded.shift_amount)?
+    };
+    Some((left, right))
+}
+
 fn materialize(
     decoded: &DecodedCmp,
     uc: *mut c_void,

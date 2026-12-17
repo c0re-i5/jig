@@ -491,23 +491,51 @@ impl Campaign {
         self.edges.as_mut_ptr()
     }
 
+    /// Edge map from the execution that just returned.
+    pub fn coverage(&self) -> &[u8] {
+        &self.edges[..]
+    }
+
+    /// One execution with a code hook installed for the call and removed before return.
+    pub fn exec_code_hook(
+        &mut self,
+        input: &[u8],
+        callback: *mut c_void,
+        user: *mut c_void,
+    ) -> Result<SeedReport, String> {
+        self.install_code_hook(callback, user)?;
+        let result = self.exec_one(input);
+        self.remove_cmp_hook();
+        result
+    }
+
     fn install_cmp_hook(&mut self, trace: *mut CmpTrace) -> Result<(), String> {
+        self.install_code_hook(
+            cmplog::on_cmp_code as *const () as *mut c_void,
+            trace.cast(),
+        )
+    }
+
+    fn install_code_hook(
+        &mut self,
+        callback: *mut c_void,
+        user: *mut c_void,
+    ) -> Result<(), String> {
         self.remove_cmp_hook();
         let mut handle = 0u64;
-        let callback = cmplog::on_cmp_code as *const () as *mut c_void;
         let status = unsafe {
             uc_hook_add(
                 self.uc,
                 &mut handle,
                 unicorn_ffi::UC_HOOK_CODE,
                 callback,
-                trace.cast(),
+                user,
                 1,
                 0,
             )
         };
         if status != unicorn_ffi::UC_ERR_OK || handle == 0 {
-            return Err(format!("uc_hook_add rejected the compare hook ({status})"));
+            return Err(format!("uc_hook_add rejected the code hook ({status})"));
         }
         self.cmp_hook = handle;
         self.flush_translations();

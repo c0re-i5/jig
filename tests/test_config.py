@@ -166,6 +166,7 @@ def test_uart_fuzz_mode_and_banner_checkpoint():
     assert config.fuzz is not None
     assert config.fuzz.mode == "uart"
     assert config.fuzz.hang_on_limit is False
+    assert config.fuzz.protocol is None
     assert config.fuzz.checkpoint.contains == "Grbl"
     assert config.fuzz.exec.max_instructions == 100
     buffer = parse_config(
@@ -276,3 +277,26 @@ def test_instructions_checkpoint_accepts_a_count_for_every_sink():
 def test_instructions_checkpoint_rejects_missing_and_foreign_keys(checkpoint, mode, match):
     with pytest.raises(ConfigError, match=match):
         _checkpoint_config(checkpoint, mode=mode)
+
+
+def test_fuzz_protocol_accepts_the_framing_modes():
+    config = parse_config(
+        _minimal(
+            fuzz={
+                "mode": "uart",
+                "uart": {"max_size": 8},
+                "protocol": "modbus-rtu",
+            }
+        )
+    )
+    assert config.fuzz is not None and config.fuzz.protocol == "modbus-rtu"
+    with pytest.raises(ConfigError, match="fuzz.protocol"):
+        parse_config(
+            _minimal(
+                fuzz={
+                    "mode": "uart",
+                    "uart": {"max_size": 8},
+                    "protocol": "ethernet",
+                }
+            )
+        )

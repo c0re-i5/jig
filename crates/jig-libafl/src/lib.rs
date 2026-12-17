@@ -11,10 +11,12 @@ mod bounces;
 pub mod campaign;
 pub mod cmplog;
 pub mod config;
+pub mod frontier;
 pub mod fuzz;
 mod guest;
 mod image;
 pub mod pathmap;
+pub mod protocol;
 pub mod smoke;
 mod unicorn_ffi;
 

@@ -9,6 +9,10 @@
 //! ([`crate::campaign::Campaign::exec_traced`]). That hook is removed before
 //! havoc and before input-to-state executions, so the fast path stays on the
 //! block hook.
+//!
+//! `--protocol fx3u` or `modbus-rtu` adds a framing stage and, on most havoc
+//! and input-to-state mutations, rewrites the frame trailer. `--protocol none`
+//! leaves those mutations raw.
 
 use std::collections::HashSet;
 use std::fs;
@@ -42,6 +46,9 @@ use libafl_bolts::AsSlice;
 use crate::campaign::Campaign;
 use crate::cmplog::{ThumbCmpMap, TraceExecutor};
 use crate::config::MachineConfig;
+use crate::protocol::{
+    protocol_from_config, resolve_protocol, ProtocolMode, ProtocolMutator, RepairingMutator,
+};
 use crate::MAP_SIZE;
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -73,6 +80,8 @@ pub struct FuzzSummary {
     pub cmplog: bool,
     /// Comparisons recorded across tracing passes. Zero when CmpLog is off.
     pub cmplog_entries: u64,
+    /// Resolved framing mode. Never [`ProtocolMode::Auto`].
+    pub protocol: ProtocolMode,
 }
 
 pub struct FuzzOptions {
@@ -82,6 +91,8 @@ pub struct FuzzOptions {
     pub stats_every: Duration,
     /// Trace Thumb compares and run input-to-state before havoc.
     pub cmplog: bool,
+    /// Requested framing mode. [`ProtocolMode::Auto`] inspects yaml and seeds.
+    pub protocol: ProtocolMode,
     /// Image used to boot workers other than the one already running.
     pub reboot: Option<(MachineConfig, Vec<u8>)>,
 }
@@ -94,6 +105,7 @@ impl FuzzOptions {
             cores: 1,
             stats_every: Duration::from_secs(2),
             cmplog: true,
+            protocol: ProtocolMode::Auto,
             reboot: None,
         }
     }
@@ -122,6 +134,7 @@ struct Shared {
     last_print: Mutex<Option<Instant>>,
     stats_every: Duration,
     cmplog: bool,
+    protocol: ProtocolMode,
 }
 
 fn map_counts() -> Result<*mut SharedMem, String> {
@@ -170,7 +183,6 @@ pub fn run(
     }
     arm_signals();
     STOP.store(false, Ordering::Relaxed);
-    println!("cmplog: {}", if opts.cmplog { "on" } else { "off" });
     let corpus_dir = out.join("corpus");
     let crashes_dir = out.join("crashes");
     let hangs_dir = out.join("hangs");
@@ -182,6 +194,14 @@ pub fn run(
     if inputs.is_empty() {
         return Err("fuzz needs at least one seed".to_string());
     }
+    let yaml = opts
+        .reboot
+        .as_ref()
+        .map(|(config, _)| protocol_from_config(config))
+        .unwrap_or(ProtocolMode::Auto);
+    let protocol = resolve_protocol(opts.protocol, yaml, &inputs);
+    println!("protocol: {}", protocol.as_str());
+    println!("cmplog: {}", if opts.cmplog { "on" } else { "off" });
     let started = Instant::now();
     let limit = opts
         .iters
@@ -197,6 +217,7 @@ pub fn run(
         last_print: Mutex::new(None),
         stats_every: opts.stats_every,
         cmplog: opts.cmplog,
+        protocol,
     };
     let mut pids = Vec::new();
     for id in 1..opts.cores {
@@ -256,6 +277,7 @@ pub fn run(
         seconds: elapsed,
         cmplog: opts.cmplog,
         cmplog_entries,
+        protocol,
     })
 }
 
@@ -358,10 +380,54 @@ fn worker(
             unsafe { StdCmpObserver::new("cmplog", OwnedRefMut::from_mut_ptr(cmp_ptr), true) };
         let mut trace_harness = |input: &BytesInput| ctx.run(input, true);
         let tracer = TraceExecutor::new(&mut trace_harness, tuple_list!(cmp_observer));
+        if shared.protocol.framing() {
+            let protocol = shared.protocol;
+            let mut stages = tuple_list!(
+                TracingStage::new(tracer),
+                StdMutationalStage::new(RepairingMutator::new(I2SRandReplace::new(), protocol)),
+                StdMutationalStage::new(RepairingMutator::new(
+                    HavocScheduledMutator::new(havoc_mutations()),
+                    protocol,
+                )),
+                StdMutationalStage::new(ProtocolMutator::new(protocol)),
+            );
+            Round {
+                id,
+                fuzzer: &mut fuzzer,
+                executor: &mut executor,
+                state: &mut state,
+                mgr: &mut mgr,
+                shared,
+                cumulative: &cumulative,
+                seen: &mut seen,
+            }
+            .run(&mut stages)?;
+        } else {
+            let mut stages = tuple_list!(
+                TracingStage::new(tracer),
+                StdMutationalStage::new(I2SRandReplace::new()),
+                StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()))
+            );
+            Round {
+                id,
+                fuzzer: &mut fuzzer,
+                executor: &mut executor,
+                state: &mut state,
+                mgr: &mut mgr,
+                shared,
+                cumulative: &cumulative,
+                seen: &mut seen,
+            }
+            .run(&mut stages)?;
+        }
+    } else if shared.protocol.framing() {
+        let protocol = shared.protocol;
         let mut stages = tuple_list!(
-            TracingStage::new(tracer),
-            StdMutationalStage::new(I2SRandReplace::new()),
-            StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()))
+            StdMutationalStage::new(RepairingMutator::new(
+                HavocScheduledMutator::new(havoc_mutations()),
+                protocol,
+            )),
+            StdMutationalStage::new(ProtocolMutator::new(protocol)),
         );
         Round {
             id,
