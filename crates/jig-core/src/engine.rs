@@ -50,7 +50,9 @@ pub struct Cbs {
     pub irq_gate: u64,
     pub irq_note: u64,
     pub poll: u64,
-    /// `fn(*mut uc)` that flushes the CPU TLB. Zero leaves reads as they are.
+    /// `fn(*mut uc)` that flushes the CPU TLB. Not called from an MMIO hook:
+    /// that flush drops the current translation, and the following conditional
+    /// branch may never finish regenerating. Zero leaves reads as they are.
     pub flush: u64,
     pub user: *mut c_void,
 }
@@ -1950,6 +1952,12 @@ impl Engine {
             self.disarm_step();
         }
         self.note_it(addr, size);
+        // Drop a span this block has already left. The lookback that catches a
+        // block starting mid-IT runs only when entry is about to happen, so a
+        // pending IRQ does not force every straight block onto the stepper.
+        if self.hostless {
+            self.expire_it(addr);
+        }
         if self.use_insn() && !self.block_rejoin {
             return false;
         }
@@ -2024,12 +2032,19 @@ impl Engine {
                 return true;
             }
             Ok(Some(exc)) => {
-                if self.try_enter(exc, addr) {
-                    self.sync_due_links();
-                    return false;
+                // The first instruction's clock can pend the IRQ after the
+                // block-start check. Unicorn's xPSR read does not carry
+                // condexec_bits, so entry on a predicated instruction would
+                // stack ITSTATE 0. The clock already counts; retire the block
+                // and take the IRQ on the first block at or past it_end.
+                if !self.defer_open_it(addr) {
+                    if self.try_enter(exc, addr) {
+                        self.sync_due_links();
+                        return false;
+                    }
+                    self.restore_clocks(snap);
+                    return true;
                 }
-                self.restore_clocks(snap);
-                return true;
             }
             Ok(None) => {}
         }
@@ -3069,6 +3084,31 @@ impl Engine {
         self.in_it = self.lookup_block(addr, size).map(|ent| ent.flags & FLAG_IT != 0).unwrap_or(false);
     }
 
+    fn expire_it(&mut self, addr: u32) {
+        let addr = addr & !1;
+        if self.it_end != 0 && addr >= self.it_end {
+            self.it_end = 0;
+        }
+    }
+
+    /// True when `addr` is a predicated instruction and entry must wait.
+    ///
+    /// Sets `it_end` from the `IT` that covers `addr` when the step path has
+    /// not seen that instruction yet (the translation block started mid-span).
+    fn defer_open_it(&mut self, addr: u32) -> bool {
+        if !self.hostless {
+            return false;
+        }
+        self.expire_it(addr);
+        let addr = addr & !1;
+        if self.it_end == 0 {
+            if let Some(end) = enclosing_it_end(addr, |pc| self.read_u16(pc)) {
+                self.it_end = end;
+            }
+        }
+        self.it_end != 0 && addr < self.it_end
+    }
+
     fn clear_step(&mut self) {
         if !self.use_insn() {
             return;
@@ -3662,25 +3702,6 @@ impl Engine {
         } else if self.ext_pending_count > 0 {
             self.ext_pending_count -= 1;
         }
-    }
-
-    fn usb_covers(&self, addr: u32) -> bool {
-        self.devs.iter().any(|dev| match dev {
-            Dev::Usb(usb) => {
-                let base = usb.base();
-                addr >= base && addr < base.wrapping_add(usb.size())
-            }
-            _ => false,
-        })
-    }
-
-    fn flush_tlb(&self) {
-        if self.cbs.flush == 0 || self.uc == 0 {
-            return;
-        }
-        let flush: unsafe extern "C" fn(*mut c_void) =
-            unsafe { std::mem::transmute(self.cbs.flush) };
-        unsafe { flush(self.uc as *mut c_void) };
     }
 
     fn dev_read(&mut self, addr: u32, size: u32) -> Option<u32> {
@@ -4470,6 +4491,14 @@ impl Engine {
     }
 
     fn trace_rw(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        // Unicorn's slow path on a load or store inside a Thumb-2 IT block
+        // leaves condexec_bits set, so the next block's first instructions
+        // are translated as predicated and a later PC write is dropped.
+        // RAM stores already clear that stale ITSTATE; device MMIO is the
+        // other hook that can stop inside the block.
+        if self.in_it {
+            self.clear_itstate();
+        }
         let value = value & mask(size);
         let kind = if write { "write" } else { "read" };
         self.push_trace(kind.as_bytes(), addr, size, value);
@@ -5024,6 +5053,50 @@ fn exc_return_error(value: u32, fpu: bool) -> Option<String> {
     }
     if value & 8 == 0 && value & 4 != 0 {
         return Some(format!("invalid EXC_RETURN {value:#x}"));
+    }
+    None
+}
+
+/// `Some(end)` when `addr` is a predicated instruction of an `IT` at `it_addr`.
+fn it_covers(it_addr: u32, addr: u32, mut read: impl FnMut(u32) -> Option<u16>) -> Option<u32> {
+    let first = read(it_addr)?;
+    let end = it_span(it_addr, first, &mut read)?;
+    if addr <= it_addr || addr >= end {
+        return None;
+    }
+    let mut cursor = it_addr.wrapping_add(2);
+    while cursor < end {
+        if cursor == addr {
+            return Some(end);
+        }
+        let half = read(cursor)?;
+        let step = if (half >> 11) >= 0x1D { 4 } else { 2 };
+        cursor = cursor.wrapping_add(step);
+    }
+    None
+}
+
+/// End of the IT span that already covers `addr`, if a preceding `IT` says so.
+///
+/// The lookback is the longest Thumb-2 IT tail: the `IT` plus four 32-bit
+/// predicated instructions. A wide prefix immediately before a candidate
+/// means that halfword is the second half of a 32-bit instruction, not `IT`.
+fn enclosing_it_end(addr: u32, mut read: impl FnMut(u32) -> Option<u16>) -> Option<u32> {
+    let addr = addr & !1;
+    let mut back = 2u32;
+    while back <= 18 && back <= addr {
+        let it_addr = addr - back;
+        back += 2;
+        let Some(half) = read(it_addr) else { continue };
+        if it_addr >= 2 && read(it_addr - 2).is_some_and(|prev| (prev >> 11) >= 0x1D) {
+            continue;
+        }
+        if half & 0xFF00 != 0xBF00 || half & 0xF == 0 {
+            continue;
+        }
+        if let Some(end) = it_covers(it_addr, addr, &mut read) {
+            return Some(end);
+        }
     }
     None
 }
@@ -6204,11 +6277,10 @@ extern "C" fn on_read(_uc: *mut c_void, _access: i32, address: u64, size: i32, _
         unsafe {
             (*eng).trace_rw(false, addr, size, value);
             (*eng).mem_store_value(addr, size, value);
-            // The load uses the bytes published above. A stale TLB entry
-            // would keep the previous value, so USB reads drop it.
-            if (*eng).usb_covers(addr) {
-                (*eng).flush_tlb();
-            }
+            // The load uses the bytes published above. A TLB flush from inside
+            // this hook drops the current translation; with a code hook also
+            // installed, regenerating the following conditional branch never
+            // finishes. The store updates the softmmu entry the helper reloads.
         }
         if let Some(index) = note {
             unsafe { (*eng).call_uart(index) };
@@ -7100,22 +7172,163 @@ mod tests {
         let index = eng.add_usb(0x5000_0000, 0x4_0000, 67, 5_000).unwrap();
         assert_eq!(eng.on_mmio_read(0x5000_0040, 4), Some(0x4F54_281A));
         assert_eq!(eng.on_mmio_read(0x5002_0000, 4), Some(0));
-        assert!(matches!(eng.on_mmio_write(0x5000_0018, 4, 1 << 14), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(0x5000_0018, 4, 1 << 12), Effect::Done));
         assert!(matches!(eng.on_mmio_write(0x5000_0008, 4, 1), Effect::Done));
         assert!(matches!(eng.on_mmio_write(0x5000_0804, 4, 0), Effect::Done));
-        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 12), 0);
         eng.clock_chunk(1, 4_999);
-        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        assert_eq!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 12), 0);
         eng.clock_chunk(1, 1);
-        assert_ne!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 14), 0);
+        assert_ne!(eng.on_mmio_read(0x5000_0014, 4).unwrap() & (1 << 12), 0);
         assert_eq!(eng.ext_pending[67], 1);
         assert!(!eng.usb_cdc_ready(0));
         let snap = eng.usb_snap(index as u32).unwrap();
         assert!(matches!(eng.on_mmio_write(0x5000_0018, 4, 0), Effect::Done));
         assert!(eng.usb_restore(index as u32, &snap));
-        assert_ne!(eng.on_mmio_read(0x5000_0018, 4).unwrap() & (1 << 14), 0);
+        assert_ne!(eng.on_mmio_read(0x5000_0018, 4).unwrap() & (1 << 12), 0);
         eng.add_f4(F4_OTG, 0x4004_0000, 0x4000, 0).unwrap();
         assert_ne!(eng.on_mmio_read(0x4004_0010, 4).unwrap() & (1 << 31), 0);
         assert_eq!(eng.on_mmio_read(0x4004_0040, 4), Some(0));
+    }
+
+    struct FakeCore {
+        mem: std::collections::BTreeMap<u32, u8>,
+        regs: [u64; 32],
+    }
+
+    fn put_half(fake: &mut FakeCore, addr: u32, half: u16) {
+        let bytes = half.to_le_bytes();
+        fake.mem.insert(addr, bytes[0]);
+        fake.mem.insert(addr + 1, bytes[1]);
+    }
+
+    unsafe extern "C" fn fake_read(uc: *mut c_void, addr: u64, buf: *mut c_void, size: usize) -> u32 {
+        let fake = &*(uc as *const FakeCore);
+        let out = std::slice::from_raw_parts_mut(buf as *mut u8, size);
+        for (index, byte) in out.iter_mut().enumerate() {
+            let at = (addr as u32).wrapping_add(index as u32);
+            *byte = fake.mem.get(&at).copied().unwrap_or(0);
+        }
+        0
+    }
+
+    unsafe extern "C" fn fake_write(uc: *mut c_void, addr: u64, buf: *const c_void, size: usize) -> u32 {
+        let fake = &mut *(uc as *mut FakeCore);
+        let bytes = std::slice::from_raw_parts(buf as *const u8, size);
+        for (index, byte) in bytes.iter().enumerate() {
+            fake.mem.insert((addr as u32).wrapping_add(index as u32), *byte);
+        }
+        0
+    }
+
+    unsafe extern "C" fn fake_reg_read(uc: *mut c_void, reg: i32, value: *mut u64) -> u32 {
+        let fake = &*(uc as *const FakeCore);
+        if reg <= 0 || reg as usize >= fake.regs.len() {
+            return 1;
+        }
+        *value = fake.regs[reg as usize];
+        0
+    }
+
+    unsafe extern "C" fn fake_reg_write(uc: *mut c_void, reg: i32, value: *const u64) -> u32 {
+        let fake = &mut *(uc as *mut FakeCore);
+        if reg <= 0 || reg as usize >= fake.regs.len() {
+            return 1;
+        }
+        fake.regs[reg as usize] = *value;
+        0
+    }
+
+    fn read_word(fake: &FakeCore, addr: u32) -> u32 {
+        let mut bytes = [0u8; 4];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = fake.mem.get(&(addr + index as u32)).copied().unwrap_or(0);
+        }
+        u32::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn hostless_irq_waits_until_the_it_block_ends() {
+        // ittt cs ; movs r0, #1 ; movs r1, #2 ; movs r2, #3 ; movs r3, #0x33
+        // The fast block starts on the second predicated mov. Entry there
+        // would stack ITSTATE 0. The return PC has to be the mov after the span.
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        put_half(&mut fake, 0x1000, 0xBF2E);
+        put_half(&mut fake, 0x1002, 0x2001);
+        put_half(&mut fake, 0x1004, 0x2102);
+        put_half(&mut fake, 0x1006, 0x2203);
+        put_half(&mut fake, 0x1008, 0x2333);
+        let vector = 0x201u32.to_le_bytes();
+        for (index, byte) in vector.iter().enumerate() {
+            fake.mem.insert(64 + index as u32, *byte);
+        }
+        let sp = 0x2000_1000u64;
+        fake.regs[1] = sp;
+        fake.regs[2] = sp;
+        fake.regs[3] = sp;
+        fake.regs[4] = 1 << 24;
+        fake.regs[9] = 0xFFFF_FFFF;
+        fake.regs[11] = 0x10;
+
+        let mut eng = Engine::new();
+        eng.bind(&JigBind {
+            uc: &mut fake as *mut FakeCore as u64,
+            mem_read: fake_read as *const () as usize as u64,
+            mem_write: fake_write as *const () as usize as u64,
+            reg_read: fake_reg_read as *const () as usize as u64,
+            reg_write: fake_reg_write as *const () as usize as u64,
+            hook_add: 0,
+            emu_stop: 0,
+            reg_sp: 1,
+            reg_msp: 2,
+            reg_psp: 3,
+            reg_xpsr: 4,
+            reg_primask: 5,
+            reg_basepri: 6,
+            reg_faultmask: 7,
+            reg_pc: 8,
+            gate: 0,
+            step_gate: 0,
+            reg_lr: 9,
+            reg_control: 10,
+            reg_r0: 11,
+        });
+        eng.hostless = true;
+        eng.armed = true;
+        eng.ext_enabled[0] = 1;
+        eng.pend_irq(0);
+        assert_eq!(
+            enclosing_it_end(0x1004, |pc| {
+                let lo = fake.mem.get(&pc).copied().unwrap_or(0);
+                let hi = fake.mem.get(&(pc + 1)).copied().unwrap_or(0);
+                Some(u16::from_le_bytes([lo, hi]))
+            }),
+            Some(0x1008)
+        );
+
+        let slow = eng.consider_block(0x1004, 2);
+        assert_eq!(eng.exc_entries, 0, "fast path must not enter mid-IT (slow={slow})");
+        assert_eq!(eng.active[16], 0);
+        assert_eq!(eng.it_end, 0x1008);
+
+        eng.stepping = true;
+        eng.on_native_insn(0x1004, 2);
+        eng.on_native_insn(0x1006, 2);
+        assert_eq!(eng.exc_entries, 0, "predicated instructions stay in thread");
+        assert_eq!(eng.active[16], 0);
+
+        eng.on_native_insn(0x1008, 2);
+        assert_eq!(eng.exc_entries, 1);
+        assert_eq!(eng.active[16], 1);
+        assert_eq!(eng.it_end, 0);
+        let frame = 0x2000_0FE0u32;
+        assert_eq!(
+            read_word(&fake, frame + 24),
+            0x1008,
+            "stacked PC is the instruction after the IT block"
+        );
     }
 }
