@@ -241,6 +241,10 @@ pub struct Device {
     pub re_tied: bool,
     pub re: Option<(String, u32)>,
     pub baud: u32,
+    pub miso: Option<u32>,
+    pub address: Option<u32>,
+    pub channel: Option<u32>,
+    pub value: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -350,6 +354,9 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
         Some(_) => return Err("uart_links must be a list".to_string()),
     };
     let devices = parse_devices(root.get("devices"))?;
+    if chip_name.is_some() {
+        apply_devices(&mut memory, &devices)?;
+    }
     let mut watched_gpio = BTreeSet::new();
     for device in &devices {
         if device.kind != "uart_rs485" {
@@ -1744,33 +1751,87 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 "channel",
                 "value",
             ],
-            _ => &[
+            // External parts are accepted so a board file loads. Their models stay out of this runner.
+            "spi_nor" => &[
                 "name",
                 "kind",
                 "peripheral",
-                "miso",
-                "address",
-                "channel",
-                "value",
+                "cs",
+                "jedec_id",
+                "device_id",
+                "size_kb",
+                "size_bytes",
+                "image",
+                "data",
+                "persist",
+                "address_bytes",
+                "busy_polls",
+                "busy_instructions",
+            ],
+            "spi_sd" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "cs",
+                "card_type",
+                "size_mb",
+                "size_bytes",
+                "image",
+                "data",
+                "persist",
+                "crc",
+                "read_only",
+                "acmd41_polls",
+                "response_delay",
+                "write_busy_bytes",
+            ],
+            "spi_lcd_st7567" => &[
+                "name",
+                "kind",
+                "peripheral",
                 "cs",
                 "dc",
                 "reset",
                 "sck",
                 "mosi",
-                "baud",
-                "format",
-                "de",
-                "re",
-                "tx",
-                "rx",
+                "width",
+                "height",
+                "variant",
+                "column_offset",
+                "com0",
+                "dump_dir",
+                "dump_max",
+                "live",
+                "live_log",
+            ],
+            "i2c_eeprom" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "address",
+                "size_bytes",
+                "size_kb",
+                "page_size",
+                "address_bytes",
                 "image",
                 "data",
-                "size_kb",
-                "size_bytes",
-                "size_mb",
-                "page_size",
                 "persist",
+                "write_cycle_polls",
+                "write_cycle_instructions",
             ],
+            "uart_tmc2209" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "address",
+                "single_wire",
+                "reply_delay",
+                "tx",
+                "rx",
+                "baud",
+                "cpu_hz",
+            ],
+            _ => &[],
         };
         if !matches!(
             kind.as_str(),
@@ -1807,7 +1868,38 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             re_tied: false,
             re: None,
             baud: 9600,
+            miso: None,
+            address: None,
+            channel: None,
+            value: None,
         };
+        if kind == "spi" {
+            if let Some(item) = raw.get("miso") {
+                if !item.is_null() {
+                    device.miso = Some(parse_u32(item, &format!("devices[{index}].miso"))?);
+                }
+            }
+        } else if kind == "i2c" {
+            let item = raw
+                .get("address")
+                .ok_or_else(|| format!("devices[{index}].address must be an integer"))?;
+            let address = parse_i64(item, &format!("devices[{index}].address"))?;
+            device.address = Some((address as u32) & 0x7F);
+        } else if kind == "adc" {
+            let item = raw
+                .get("channel")
+                .ok_or_else(|| format!("devices[{index}].channel must be an integer"))?;
+            let channel = parse_i64(item, &format!("devices[{index}].channel"))?;
+            if channel < 0 {
+                return Err(format!("devices[{index}].channel must be >= 0"));
+            }
+            let value = match raw.get("value") {
+                None | Some(Value::Null) => 2048u32,
+                Some(item) => parse_u32(item, &format!("devices[{index}].value"))?,
+            };
+            device.channel = Some(channel as u32);
+            device.value = Some(value);
+        }
         if kind == "uart_rs485" {
             if let Some(item) = raw.get("de") {
                 if !item.is_null() {
@@ -1847,6 +1939,62 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
         devices.push(device);
     }
     Ok(devices)
+}
+
+fn apply_devices(regions: &mut [Region], devices: &[Device]) -> Result<(), String> {
+    for device in devices {
+        match device.kind.as_str() {
+            "spi" => {
+                let region = device_region(regions, device)?;
+                if let Some(miso) = device.miso {
+                    region.config.insert("miso".into(), Value::from(miso));
+                }
+            }
+            "i2c" => {
+                let address = device
+                    .address
+                    .ok_or_else(|| format!("device {} is missing an address", device.name))?;
+                let region = device_region(regions, device)?;
+                let mut items = match region.config.get("ack_addresses") {
+                    Some(Value::Sequence(seq)) => seq.clone(),
+                    _ => Vec::new(),
+                };
+                items.push(Value::from(address));
+                region
+                    .config
+                    .insert("ack_addresses".into(), Value::Sequence(items));
+            }
+            "adc" => {
+                let channel = device
+                    .channel
+                    .ok_or_else(|| format!("device {} is missing a channel", device.name))?;
+                let value = device.value.unwrap_or(2048);
+                let region = device_region(regions, device)?;
+                let mut mapping = match region.config.get("channels") {
+                    Some(Value::Mapping(map)) => map.clone(),
+                    _ => serde_yaml::Mapping::new(),
+                };
+                mapping.insert(Value::String(channel.to_string()), Value::from(value));
+                region
+                    .config
+                    .insert("channels".into(), Value::Mapping(mapping));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn device_region<'a>(regions: &'a mut [Region], device: &Device) -> Result<&'a mut Region, String> {
+    regions
+        .iter_mut()
+        .find(|region| region.name == device.peripheral)
+        .ok_or_else(|| {
+            format!(
+                "device {} is attached to unknown peripheral {}",
+                device.name, device.peripheral
+            )
+        })
 }
 
 fn parse_pin(value: &Value, what: &str) -> Result<(String, u32), String> {
@@ -2383,5 +2531,155 @@ firmware: firmware.img
         let text = "name: t\narch: cortex-m\nmemory:\n  - {name: sram, base: 0x20000000, size: 0x1000, perms: rw}\nextra: 1\n";
         let err = parse_config(serde_yaml::from_str(text).unwrap()).unwrap_err();
         assert!(err.contains("unknown machine field"), "{err}");
+    }
+
+    #[test]
+    fn board_devices_wire_spi_i2c_and_adc_and_ignore_external_parts() {
+        let text = r#"
+name: bus
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: spi_idle, kind: spi, peripheral: spi1, miso: 0x5A}
+  - {name: probe, kind: i2c, peripheral: i2c1, address: 0x50}
+  - {name: other, kind: i2c, peripheral: i2c1, address: 0x51}
+  - {name: sense, kind: adc, peripheral: adc, channel: 12, value: 3000}
+  - {name: spare, kind: adc, peripheral: adc, channel: 3}
+  - {name: nor, kind: spi_nor, peripheral: spi1, cs: PA4, size_kb: 8192, jedec_id: 0xEF4017}
+  - {name: card, kind: spi_sd, peripheral: spi1, cs: PA5, size_mb: 32, card_type: sdhc}
+  - {name: panel, kind: spi_lcd_st7567, peripheral: spi1, cs: PB12, dc: PB14, sck: PB13, mosi: PB15}
+  - {name: rom, kind: i2c_eeprom, peripheral: i2c2, address: 0x50, size_kb: 32, page_size: 64}
+  - {name: step, kind: uart_tmc2209, peripheral: usart2, address: 1, single_wire: true}
+  - {name: link, kind: uart_rs485, peripheral: usart3, de: PC13, re: tied, baud: 9600, format: 8N1}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).unwrap();
+        assert_eq!(cfg.cpu.as_deref(), Some("cortex-m4f"));
+        assert_eq!(cfg.devices.len(), 11);
+        let spi = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "spi1")
+            .unwrap();
+        assert_eq!(spi.peripheral.as_deref(), Some("stm32_spi"));
+        assert_eq!(spi.base, 0x4001_3000);
+        assert_eq!(spi.config.get("miso").and_then(|v| v.as_u64()), Some(0x5A));
+        assert!(!spi.config.contains_key("spi_devices"));
+        let i2c = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "i2c1")
+            .unwrap();
+        assert_eq!(i2c.peripheral.as_deref(), Some("stm32_i2c"));
+        let addresses = i2c
+            .config
+            .get("ack_addresses")
+            .and_then(|v| v.as_sequence())
+            .unwrap();
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(addresses[0].as_u64(), Some(0x50));
+        assert_eq!(addresses[1].as_u64(), Some(0x51));
+        assert!(!i2c.config.contains_key("i2c_devices"));
+        let adc = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "adc")
+            .unwrap();
+        assert_eq!(adc.peripheral.as_deref(), Some("stm32_adc"));
+        assert_eq!(adc.base, 0x4001_2000);
+        assert_eq!(adc.size, 0x400);
+        let channels = adc.config.get("channels").unwrap();
+        let Value::Mapping(map) = channels else {
+            panic!("channels mapping")
+        };
+        assert_eq!(
+            map.get(Value::String("12".into())).and_then(|v| v.as_u64()),
+            Some(3000)
+        );
+        assert_eq!(
+            map.get(Value::String("3".into())).and_then(|v| v.as_u64()),
+            Some(2048)
+        );
+        assert!(cfg.memory.iter().any(|region| region.name == "otg_fs"));
+        assert!(cfg.memory.iter().any(|region| region.name == "eth"));
+        let flash = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "flash")
+            .unwrap();
+        assert_eq!(flash.size, 1024 * 1024);
+        let uid = cfg
+            .seeds
+            .iter()
+            .find(|(addr, _)| *addr == 0x1FFF_7A10)
+            .unwrap();
+        assert_eq!(uid.1.len(), 12);
+
+        let f1 = r#"
+name: f1bus
+arch: cortex-m
+chip: stm32f103
+devices:
+  - {name: spi_idle, kind: spi, peripheral: spi2, miso: 0x11}
+  - {name: probe, kind: i2c, peripheral: i2c2, address: 0x20}
+"#;
+        let f1 = parse_config(serde_yaml::from_str(f1).unwrap()).unwrap();
+        let spi2 = f1
+            .memory
+            .iter()
+            .find(|region| region.name == "spi2")
+            .unwrap();
+        assert_eq!(spi2.config.get("miso").and_then(|v| v.as_u64()), Some(0x11));
+        let i2c2 = f1
+            .memory
+            .iter()
+            .find(|region| region.name == "i2c2")
+            .unwrap();
+        assert_eq!(
+            i2c2.config
+                .get("ack_addresses")
+                .and_then(|v| v.as_sequence())
+                .unwrap()[0]
+                .as_u64(),
+            Some(0x20)
+        );
+
+        let f405 = parse_config(
+            serde_yaml::from_str("name: a\narch: cortex-m\nchip: stm32f405\n").unwrap(),
+        )
+        .unwrap();
+        assert!(f405.memory.iter().all(|region| region.name != "eth"));
+        assert!(f405.memory.iter().all(|region| region.name != "otg_hs"));
+        let f429 = parse_config(
+            serde_yaml::from_str("name: b\narch: cortex-m\nchip: stm32f429\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            f429.memory
+                .iter()
+                .find(|region| region.name == "flash")
+                .unwrap()
+                .size,
+            2048 * 1024
+        );
+        let missing = r#"
+name: missing
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: gone, kind: spi, peripheral: spi9, miso: 1}
+"#;
+        let err = parse_config(serde_yaml::from_str(missing).unwrap()).unwrap_err();
+        assert!(err.contains("unknown peripheral"), "{err}");
+
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stm32f407_generic.yaml");
+        let generic = load_config(&example).expect("generic f407 yaml");
+        assert_eq!(generic.chip.as_deref(), Some("stm32f407"));
+        let spi1 = generic
+            .memory
+            .iter()
+            .find(|region| region.name == "spi1")
+            .unwrap();
+        assert_eq!(spi1.config.get("miso").and_then(|v| v.as_u64()), Some(0xFF));
     }
 }

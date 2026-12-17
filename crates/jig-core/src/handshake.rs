@@ -1,0 +1,599 @@
+/* SPDX-License-Identifier: MIT */
+//! SPI, I2C, and STM32F4 ADC handshakes.
+//!
+//! The behavior matches ``Spi``, ``I2c``, and ``Adc`` in
+//! ``rehost.peripherals.stm32f4``. A board file supplies ``miso``,
+//! ``ack_addresses``, and ``channels``. Nothing here names a board or a part.
+
+use std::collections::BTreeMap;
+
+use super::{JigAdcF4State, JigCell, JigI2cState, JigSpiState};
+
+const SPI_RXNE: u32 = 1 << 0;
+const SPI_TXE: u32 = 1 << 1;
+const SPI_BSY: u32 = 1 << 7;
+
+const I2C_SB: u32 = 1 << 0;
+const I2C_ADDR: u32 = 1 << 1;
+const I2C_BTF: u32 = 1 << 2;
+const I2C_RXNE: u32 = 1 << 6;
+const I2C_TXE: u32 = 1 << 7;
+const I2C_AF: u32 = 1 << 10;
+const I2C_START: u32 = 1 << 8;
+const I2C_STOP: u32 = 1 << 9;
+const I2C_MSL: u32 = 1 << 0;
+const I2C_BUSY: u32 = 1 << 1;
+const I2C_TRA: u32 = 1 << 2;
+
+const ADC_EOC: u32 = 1 << 1;
+const ADC_SWSTART: u32 = 1 << 30;
+/// EOC and STRT are not stored in SR. EOC comes from the conversion flag.
+const ADC_SR_STATUS: u32 = (1 << 1) | (1 << 4);
+
+#[derive(Clone)]
+pub enum BusSnap {
+    Spi {
+        index: u32,
+        state: JigSpiState,
+        cells: Vec<JigCell>,
+    },
+    I2c {
+        index: u32,
+        state: JigI2cState,
+        cells: Vec<JigCell>,
+    },
+    Adc {
+        index: u32,
+        state: JigAdcF4State,
+        cells: Vec<JigCell>,
+    },
+}
+
+impl BusSnap {
+    pub fn index(&self) -> u32 {
+        match self {
+            BusSnap::Spi { index, .. }
+            | BusSnap::I2c { index, .. }
+            | BusSnap::Adc { index, .. } => *index,
+        }
+    }
+}
+
+struct SpiBody {
+    miso: u8,
+    rx_byte: u8,
+    rx_pending: bool,
+}
+
+struct I2cBody {
+    /// Bit `n` set means 7-bit address `n` is acknowledged.
+    ack: u128,
+    sr1: u32,
+    sr1_read: bool,
+    master: bool,
+    tra: bool,
+    expect_address: bool,
+    reading: bool,
+    rx_full: bool,
+    rx_byte: u8,
+}
+
+struct AdcBody {
+    default_sample: u32,
+    channels: BTreeMap<u32, u32>,
+    eoc: [bool; 3],
+    sample: [u32; 3],
+}
+
+enum Body {
+    Spi(SpiBody),
+    I2c(I2cBody),
+    Adc(AdcBody),
+}
+
+pub struct Handshake {
+    pub base: u32,
+    pub size: u32,
+    cells: BTreeMap<u32, u32>,
+    body: Body,
+}
+
+impl Handshake {
+    pub fn spi(base: u32, size: u32, miso: u32) -> Self {
+        let miso = (miso & 0xFF) as u8;
+        let mut cells = BTreeMap::new();
+        // SR reset is TXE. BSY and RXNE read clear until a data register write.
+        cells.insert(0x08, SPI_TXE);
+        Self {
+            base,
+            size,
+            cells,
+            body: Body::Spi(SpiBody {
+                miso,
+                rx_byte: miso,
+                rx_pending: false,
+            }),
+        }
+    }
+
+    pub fn i2c(base: u32, size: u32, addresses: &[u32]) -> Self {
+        let mut ack = 0u128;
+        for address in addresses {
+            ack |= 1u128 << (address & 0x7F);
+        }
+        Self {
+            base,
+            size,
+            cells: BTreeMap::new(),
+            body: Body::I2c(I2cBody {
+                ack,
+                sr1: 0,
+                sr1_read: false,
+                master: false,
+                tra: false,
+                expect_address: false,
+                reading: false,
+                rx_full: false,
+                rx_byte: 0xFF,
+            }),
+        }
+    }
+
+    pub fn adc(base: u32, size: u32, default_sample: u32, channels: &[(u32, u32)]) -> Self {
+        let default_sample = default_sample & 0xFFF;
+        let mut map = BTreeMap::new();
+        for &(channel, sample) in channels {
+            map.insert(channel, sample & 0xFFF);
+        }
+        Self {
+            base,
+            size,
+            cells: BTreeMap::new(),
+            body: Body::Adc(AdcBody {
+                default_sample,
+                channels: map,
+                eoc: [false; 3],
+                sample: [default_sample; 3],
+            }),
+        }
+    }
+
+    pub fn modeled(&self, word: u32) -> bool {
+        match &self.body {
+            Body::Spi(_) => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
+            Body::I2c(_) => matches!(word, 0x00 | 0x04 | 0x10 | 0x14 | 0x18),
+            Body::Adc(_) => word < 0x300 && matches!(word % 0x100, 0x00 | 0x08 | 0x4C),
+        }
+    }
+
+    pub fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = aligned(offset, size, self.size)?;
+        let stored = self.cell(word);
+        let shown = match &mut self.body {
+            Body::Spi(spi) => spi_read(&self.cells, spi, word, stored),
+            Body::I2c(i2c) => i2c_read(i2c, word, stored),
+            Body::Adc(adc) => adc_read(adc, word, stored),
+        };
+        Some(extract(shown, offset, size, word))
+    }
+
+    /// Stored word with no side effects. Unmodeled offsets use this so a poll
+    /// can still satisfy them. Modeled reads go through [`Self::read`].
+    pub fn peek(&self, offset: u32, size: u32) -> Option<u32> {
+        let word = aligned(offset, size, self.size)?;
+        Some(extract(self.cell(word), offset, size, word))
+    }
+
+    pub fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = aligned(offset, size, self.size) else {
+            return false;
+        };
+        let old = self.cell(word);
+        let new = insert(old, offset, size, word, value);
+        let stored = match &mut self.body {
+            Body::Spi(spi) => spi_write(spi, word, new),
+            Body::I2c(i2c) => i2c_write(i2c, word, old, new),
+            Body::Adc(adc) => adc_write(&self.cells, adc, word, old, new),
+        };
+        self.cells.insert(word, stored);
+        true
+    }
+
+    pub fn copy_cells(&self, dst: *mut JigCell, cap: u32) -> i32 {
+        if dst.is_null() {
+            return self.cells.len() as i32;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+        let mut n = 0usize;
+        for (off, val) in &self.cells {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = JigCell {
+                off: *off,
+                val: *val,
+            };
+            n += 1;
+        }
+        n as i32
+    }
+
+    pub fn replace_cells(&mut self, cells: &[JigCell]) {
+        self.cells.clear();
+        for cell in cells {
+            let word = cell.off & !3;
+            if word < self.size {
+                self.cells.insert(word, cell.val);
+            }
+        }
+    }
+
+    pub fn cells_vec(&self) -> Vec<JigCell> {
+        self.cells
+            .iter()
+            .map(|(off, val)| JigCell {
+                off: *off,
+                val: *val,
+            })
+            .collect()
+    }
+
+    pub fn snap(&self, index: u32) -> BusSnap {
+        let cells = self.cells_vec();
+        match &self.body {
+            Body::Spi(spi) => BusSnap::Spi {
+                index,
+                state: JigSpiState {
+                    rx_byte: u32::from(spi.rx_byte),
+                    rx_pending: u32::from(spi.rx_pending),
+                },
+                cells,
+            },
+            Body::I2c(i2c) => BusSnap::I2c {
+                index,
+                state: i2c_state(i2c),
+                cells,
+            },
+            Body::Adc(adc) => BusSnap::Adc {
+                index,
+                state: adc_state(adc),
+                cells,
+            },
+        }
+    }
+
+    pub fn restore(&mut self, snap: &BusSnap) -> bool {
+        match snap {
+            BusSnap::Spi { state, cells, .. } => {
+                if !matches!(self.body, Body::Spi(_)) {
+                    return false;
+                }
+                self.replace_cells(cells);
+                let Body::Spi(spi) = &mut self.body else {
+                    return false;
+                };
+                spi.rx_byte = (state.rx_byte & 0xFF) as u8;
+                spi.rx_pending = state.rx_pending != 0;
+                true
+            }
+            BusSnap::I2c { state, cells, .. } => {
+                if !matches!(self.body, Body::I2c(_)) {
+                    return false;
+                }
+                self.replace_cells(cells);
+                let Body::I2c(i2c) = &mut self.body else {
+                    return false;
+                };
+                load_i2c(i2c, state);
+                true
+            }
+            BusSnap::Adc { state, cells, .. } => {
+                if !matches!(self.body, Body::Adc(_)) {
+                    return false;
+                }
+                self.replace_cells(cells);
+                let Body::Adc(adc) = &mut self.body else {
+                    return false;
+                };
+                load_adc(adc, state);
+                true
+            }
+        }
+    }
+
+    pub fn store_spi(&self) -> Option<JigSpiState> {
+        let Body::Spi(spi) = &self.body else {
+            return None;
+        };
+        Some(JigSpiState {
+            rx_byte: u32::from(spi.rx_byte),
+            rx_pending: u32::from(spi.rx_pending),
+        })
+    }
+
+    pub fn load_spi(&mut self, state: &JigSpiState) -> bool {
+        let Body::Spi(spi) = &mut self.body else {
+            return false;
+        };
+        spi.rx_byte = (state.rx_byte & 0xFF) as u8;
+        spi.rx_pending = state.rx_pending != 0;
+        true
+    }
+
+    pub fn store_i2c(&self) -> Option<JigI2cState> {
+        let Body::I2c(i2c) = &self.body else {
+            return None;
+        };
+        Some(i2c_state(i2c))
+    }
+
+    pub fn load_i2c(&mut self, state: &JigI2cState) -> bool {
+        let Body::I2c(i2c) = &mut self.body else {
+            return false;
+        };
+        load_i2c(i2c, state);
+        true
+    }
+
+    pub fn store_adc(&self) -> Option<JigAdcF4State> {
+        let Body::Adc(adc) = &self.body else {
+            return None;
+        };
+        Some(adc_state(adc))
+    }
+
+    pub fn load_adc(&mut self, state: &JigAdcF4State) -> bool {
+        let Body::Adc(adc) = &mut self.body else {
+            return false;
+        };
+        load_adc(adc, state);
+        true
+    }
+
+    fn cell(&self, word: u32) -> u32 {
+        self.cells.get(&word).copied().unwrap_or(0)
+    }
+}
+
+fn spi_read(cells: &BTreeMap<u32, u32>, spi: &mut SpiBody, word: u32, stored: u32) -> u32 {
+    if word == 0x08 {
+        // TXE stays set. RXNE and BSY are forced, then RXNE is added after a DR write.
+        let status = SPI_RXNE | SPI_TXE | SPI_BSY;
+        let mut value = (stored & !status) | SPI_TXE;
+        if cells.contains_key(&0x0C) && spi.rx_pending {
+            value |= SPI_RXNE;
+        }
+        return value;
+    }
+    if word == 0x0C {
+        spi.rx_pending = false;
+        return u32::from(spi.rx_byte);
+    }
+    stored
+}
+
+fn spi_write(spi: &mut SpiBody, word: u32, new: u32) -> u32 {
+    if word == 0x0C {
+        spi.rx_byte = spi.miso;
+        spi.rx_pending = true;
+        return u32::from(spi.miso);
+    }
+    new
+}
+
+fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
+    if word == 0x14 {
+        i2c.sr1_read = true;
+        let mut value = i2c.sr1 | I2C_TXE;
+        if i2c.reading && i2c.rx_full {
+            value |= I2C_RXNE;
+        }
+        return value;
+    }
+    if word == 0x18 {
+        if i2c.sr1_read {
+            i2c.sr1 &= !I2C_ADDR;
+            i2c.sr1_read = false;
+        }
+        let mut value = 0;
+        if i2c.master {
+            value |= I2C_MSL | I2C_BUSY;
+            if i2c.tra {
+                value |= I2C_TRA;
+            }
+        }
+        return value;
+    }
+    if word == 0x10 {
+        if i2c.reading && i2c.rx_full {
+            let value = u32::from(i2c.rx_byte);
+            // No slave is attached, so the byte is consumed and nothing follows.
+            i2c.rx_full = false;
+            return value;
+        }
+        return 0xFF;
+    }
+    stored
+}
+
+fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
+    if word == 0x00 {
+        if new & I2C_START != 0 {
+            i2c.sr1 = (i2c.sr1 & !(I2C_ADDR | I2C_AF)) | I2C_SB;
+            i2c.expect_address = true;
+            i2c.master = true;
+        }
+        if new & I2C_STOP != 0 {
+            i2c.expect_address = false;
+            i2c.sr1 &= !(I2C_SB | I2C_ADDR | I2C_BTF);
+            i2c.master = false;
+            i2c.tra = false;
+        }
+        if new & 1 == 0 {
+            i2c.sr1 = 0;
+            i2c.master = false;
+            i2c.tra = false;
+        }
+        return new & !(I2C_START | I2C_STOP);
+    }
+    if word == 0x10 {
+        let byte = (new & 0xFF) as u8;
+        if i2c.expect_address || i2c.sr1 & I2C_SB != 0 {
+            i2c_address(i2c, byte);
+        }
+        return u32::from(byte);
+    }
+    if word == 0x14 {
+        if new & I2C_AF == 0 {
+            i2c.sr1 &= !I2C_AF;
+        }
+        return old;
+    }
+    new
+}
+
+fn i2c_address(i2c: &mut I2cBody, byte: u8) {
+    i2c.sr1 &= !I2C_SB;
+    i2c.expect_address = false;
+    let address = (byte >> 1) & 0x7F;
+    let read = byte & 1 != 0;
+    let acked = i2c.ack & (1u128 << address) != 0;
+    i2c.reading = read;
+    i2c.tra = !read;
+    i2c.rx_full = false;
+    if acked {
+        i2c.sr1 = (i2c.sr1 | I2C_ADDR) & !I2C_AF;
+    } else {
+        i2c.sr1 = (i2c.sr1 | I2C_AF) & !I2C_ADDR;
+    }
+}
+
+fn adc_bank(offset: u32) -> Option<(usize, u32)> {
+    if offset >= 0x300 {
+        return None;
+    }
+    Some(((offset / 0x100) as usize, offset % 0x100))
+}
+
+fn adc_read(adc: &mut AdcBody, word: u32, stored: u32) -> u32 {
+    let Some((bank, local)) = adc_bank(word) else {
+        return stored;
+    };
+    if local == 0x00 {
+        let mut value = stored & !ADC_SR_STATUS;
+        if adc.eoc[bank] {
+            value |= ADC_EOC;
+        }
+        return value;
+    }
+    if local == 0x4C {
+        adc.eoc[bank] = false;
+        return adc.sample[bank] & 0xFFF;
+    }
+    if local == 0x08 {
+        return stored & !ADC_SWSTART;
+    }
+    stored
+}
+
+fn adc_write(cells: &BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, old: u32, new: u32) -> u32 {
+    let Some((bank, local)) = adc_bank(word) else {
+        return new;
+    };
+    if local == 0x08 && new & ADC_SWSTART != 0 {
+        adc.eoc[bank] = true;
+        let channel = cells
+            .get(&(bank as u32 * 0x100 + 0x34))
+            .copied()
+            .unwrap_or(0)
+            & 0x1F;
+        adc.sample[bank] = adc
+            .channels
+            .get(&channel)
+            .copied()
+            .unwrap_or(adc.default_sample)
+            & 0xFFF;
+        return new & !ADC_SWSTART;
+    }
+    if local == 0x00 {
+        return old & new;
+    }
+    new
+}
+
+fn i2c_state(i2c: &I2cBody) -> JigI2cState {
+    JigI2cState {
+        sr1: i2c.sr1,
+        master: u32::from(i2c.master),
+        tra: u32::from(i2c.tra),
+        sr1_read: u32::from(i2c.sr1_read),
+        expect_address: u32::from(i2c.expect_address),
+        reading: u32::from(i2c.reading),
+        rx_full: u32::from(i2c.rx_full),
+        rx_byte: u32::from(i2c.rx_byte),
+    }
+}
+
+fn load_i2c(i2c: &mut I2cBody, state: &JigI2cState) {
+    i2c.sr1 = state.sr1;
+    i2c.master = state.master != 0;
+    i2c.tra = state.tra != 0;
+    i2c.sr1_read = state.sr1_read != 0;
+    i2c.expect_address = state.expect_address != 0;
+    i2c.reading = state.reading != 0;
+    i2c.rx_full = state.rx_full != 0;
+    i2c.rx_byte = (state.rx_byte & 0xFF) as u8;
+}
+
+fn adc_state(adc: &AdcBody) -> JigAdcF4State {
+    JigAdcF4State {
+        eoc0: u32::from(adc.eoc[0]),
+        eoc1: u32::from(adc.eoc[1]),
+        eoc2: u32::from(adc.eoc[2]),
+        sample0: adc.sample[0],
+        sample1: adc.sample[1],
+        sample2: adc.sample[2],
+    }
+}
+
+fn load_adc(adc: &mut AdcBody, state: &JigAdcF4State) {
+    adc.eoc = [state.eoc0 != 0, state.eoc1 != 0, state.eoc2 != 0];
+    adc.sample = [
+        state.sample0 & 0xFFF,
+        state.sample1 & 0xFFF,
+        state.sample2 & 0xFFF,
+    ];
+}
+
+fn aligned(offset: u32, size: u32, limit: u32) -> Option<u32> {
+    if size != 1 && size != 2 && size != 4 {
+        return None;
+    }
+    if offset.checked_add(size)? > limit {
+        return None;
+    }
+    let word = offset & !3;
+    if offset + size > word + 4 {
+        return None;
+    }
+    Some(word)
+}
+
+fn mask(size: u32) -> u32 {
+    if size >= 4 {
+        0xFFFF_FFFF
+    } else {
+        (1u32 << (8 * size)) - 1
+    }
+}
+
+fn extract(word: u32, offset: u32, size: u32, word_off: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    (word >> shift) & mask(size)
+}
+
+fn insert(word: u32, offset: u32, size: u32, word_off: u32, value: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    let field = mask(size) << shift;
+    (word & !field) | ((value & mask(size)) << shift)
+}

@@ -11,14 +11,15 @@
 mod boot;
 mod engine;
 mod flashalias;
+mod handshake;
 mod irqpolicy;
 mod mmio_trace;
 mod poll;
 
 pub use boot::StepGate;
 pub use engine::{
-    Cbs, Engine, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA, F4_FLASH, F4_IWDG, F4_OTG, F4_PWR,
-    F4_RTC, F4_SYSCFG, F4_WWDG,
+    BusSnap, Cbs, Engine, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA, F4_FLASH, F4_IWDG, F4_OTG,
+    F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
 };
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
 use std::os::raw::{c_char, c_void};
@@ -245,6 +246,45 @@ pub struct JigAdcState {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JigSpiState {
+    pub rx_byte: u32,
+    pub rx_pending: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JigI2cState {
+    pub sr1: u32,
+    pub master: u32,
+    pub tra: u32,
+    pub sr1_read: u32,
+    pub expect_address: u32,
+    pub reading: u32,
+    pub rx_full: u32,
+    pub rx_byte: u32,
+}
+
+/// One sample override for the F4 ADC block. `channel` is the SQR3 field.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct JigAdcChan {
+    pub channel: u32,
+    pub sample: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JigAdcF4State {
+    pub eoc0: u32,
+    pub eoc1: u32,
+    pub eoc2: u32,
+    pub sample0: u32,
+    pub sample1: u32,
+    pub sample2: u32,
+}
+
+#[repr(C)]
 pub struct JigSystickState {
     pub ctrl: u32,
     pub load: u32,
@@ -374,6 +414,154 @@ pub extern "C" fn jig_core_add_rcc(eng: *mut Engine, info: *const JigRccInfo) ->
     let Some(eng) = engine(eng) else { return -1 };
     let Some(info) = (unsafe { info.as_ref() }) else { return -1 };
     eng.add_rcc(info) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_spi(eng: *mut Engine, base: u32, size: u32, miso: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    match eng.add_spi(base, size, miso) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_i2c(
+    eng: *mut Engine,
+    base: u32,
+    size: u32,
+    addrs: *const u32,
+    n: u32,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let addresses = if n == 0 || addrs.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(addrs, n as usize) }
+    };
+    match eng.add_i2c(base, size, addresses) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_add_adc_f4(
+    eng: *mut Engine,
+    base: u32,
+    size: u32,
+    default_sample: u32,
+    chans: *const JigAdcChan,
+    n: u32,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let channels = if n == 0 || chans.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(chans, n as usize) }
+    };
+    let pairs: Vec<(u32, u32)> = channels
+        .iter()
+        .map(|item| (item.channel, item.sample))
+        .collect();
+    match eng.add_adc_f4(base, size, default_sample, &pairs) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_spi(
+    eng: *mut Engine,
+    index: u32,
+    state: *const JigSpiState,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else {
+        return -1;
+    };
+    if eng.load_spi(index, state) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_spi(eng: *mut Engine, index: u32, state: *mut JigSpiState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else {
+        return -1;
+    };
+    if eng.store_spi(index, state) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_i2c(
+    eng: *mut Engine,
+    index: u32,
+    state: *const JigI2cState,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else {
+        return -1;
+    };
+    if eng.load_i2c(index, state) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_i2c(eng: *mut Engine, index: u32, state: *mut JigI2cState) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else {
+        return -1;
+    };
+    if eng.store_i2c(index, state) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_load_adc_f4(
+    eng: *mut Engine,
+    index: u32,
+    state: *const JigAdcF4State,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_ref() }) else {
+        return -1;
+    };
+    if eng.load_adc_f4(index, state) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_store_adc_f4(
+    eng: *mut Engine,
+    index: u32,
+    state: *mut JigAdcF4State,
+) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    let Some(state) = (unsafe { state.as_mut() }) else {
+        return -1;
+    };
+    if eng.store_adc_f4(index, state) {
+        0
+    } else {
+        -1
+    }
 }
 
 #[no_mangle]

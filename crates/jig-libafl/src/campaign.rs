@@ -13,9 +13,9 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use jig_core::{
-    Engine, FpuState, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo,
-    JigDwtState, JigGpioInfo, JigNvic, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo,
-    JigUsartInfo, JigUsartState, StepGate,
+    Engine, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu,
+    JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo, JigSpiState,
+    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate,
 };
 use serde_yaml::Value;
 
@@ -72,6 +72,9 @@ enum DevKind {
     Dwt,
     Adc,
     Tim,
+    Spi,
+    I2c,
+    AdcF4,
 }
 
 enum DevSnap {
@@ -91,6 +94,18 @@ enum DevSnap {
     },
     Tim {
         acc: u64,
+        cells: Vec<JigCell>,
+    },
+    Spi {
+        state: JigSpiState,
+        cells: Vec<JigCell>,
+    },
+    I2c {
+        state: JigI2cState,
+        cells: Vec<JigCell>,
+    },
+    AdcF4 {
+        state: JigAdcF4State,
         cells: Vec<JigCell>,
     },
 }
@@ -924,6 +939,35 @@ fn claim(
                 ];
                 eng.set_cells(index as u32, &cells);
             }
+            Some("stm32_spi") => {
+                let index = eng
+                    .add_spi(
+                        region.base,
+                        region.size,
+                        num(&region.config, "miso").unwrap_or(0xFF),
+                    )
+                    .ok_or_else(|| format!("add_spi rejected {}", region.name))?;
+                note(index, DevKind::Spi);
+            }
+            Some("stm32_i2c") => {
+                let addresses = ack_list(region);
+                let index = eng
+                    .add_i2c(region.base, region.size, &addresses)
+                    .ok_or_else(|| format!("add_i2c rejected {}", region.name))?;
+                note(index, DevKind::I2c);
+            }
+            Some("stm32_adc") => {
+                let channels = adc_pairs(region);
+                let index = eng
+                    .add_adc_f4(
+                        region.base,
+                        region.size,
+                        num(&region.config, "default_sample").unwrap_or(2048),
+                        &channels,
+                    )
+                    .ok_or_else(|| format!("add_adc_f4 rejected {}", region.name))?;
+                note(index, DevKind::AdcF4);
+            }
             Some(kind) if f4_chip(config) && f4_kind(kind).is_some() => {
                 let idcode = num(&region.config, "idcode").unwrap_or(0x1007_6413);
                 let Some(index) =
@@ -1313,6 +1357,33 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                     acc: eng.store_tim_acc(index).unwrap_or(0),
                     cells: read_cells(eng, index),
                 },
+                DevKind::Spi => {
+                    let mut state = JigSpiState {
+                        rx_byte: 0,
+                        rx_pending: 0,
+                    };
+                    eng.store_spi(index, &mut state);
+                    DevSnap::Spi {
+                        state,
+                        cells: read_cells(eng, index),
+                    }
+                }
+                DevKind::I2c => {
+                    let mut state = zero_i2c();
+                    eng.store_i2c(index, &mut state);
+                    DevSnap::I2c {
+                        state,
+                        cells: read_cells(eng, index),
+                    }
+                }
+                DevKind::AdcF4 => {
+                    let mut state = zero_adc_f4();
+                    eng.store_adc_f4(index, &mut state);
+                    DevSnap::AdcF4 {
+                        state,
+                        cells: read_cells(eng, index),
+                    }
+                }
             }
         })
         .collect()
@@ -1346,6 +1417,18 @@ fn restore_devices(eng: &mut Engine, devices: &[DevSnap]) {
             DevSnap::Tim { acc, cells } => {
                 eng.set_cells(index, cells);
                 eng.load_tim_acc(index, *acc);
+            }
+            DevSnap::Spi { state, cells } => {
+                eng.set_cells(index, cells);
+                eng.load_spi(index, state);
+            }
+            DevSnap::I2c { state, cells } => {
+                eng.set_cells(index, cells);
+                eng.load_i2c(index, state);
+            }
+            DevSnap::AdcF4 { state, cells } => {
+                eng.set_cells(index, cells);
+                eng.load_adc_f4(index, state);
             }
         }
     }
@@ -1413,7 +1496,7 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
     match region.peripheral.as_deref() {
         Some(
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
-            | "dwt" | "stm32_exti" | "bitband",
+            | "dwt" | "stm32_exti" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32_gpio" | "stm32_rcc") => {
@@ -1482,6 +1565,54 @@ fn usart_zero() -> JigUsartState {
         quiet: 1,
         nctrl: 0,
     }
+}
+
+fn zero_i2c() -> JigI2cState {
+    JigI2cState {
+        sr1: 0,
+        master: 0,
+        tra: 0,
+        sr1_read: 0,
+        expect_address: 0,
+        reading: 0,
+        rx_full: 0,
+        rx_byte: 0xFF,
+    }
+}
+
+fn zero_adc_f4() -> JigAdcF4State {
+    JigAdcF4State {
+        eoc0: 0,
+        eoc1: 0,
+        eoc2: 0,
+        sample0: 2048,
+        sample1: 2048,
+        sample2: 2048,
+    }
+}
+
+fn ack_list(region: &Region) -> Vec<u32> {
+    match region.config.get("ack_addresses") {
+        Some(Value::Sequence(items)) => items.iter().filter_map(yaml_u32).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn adc_pairs(region: &Region) -> Vec<(u32, u32)> {
+    let Some(Value::Mapping(map)) = region.config.get("channels") else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for (key, value) in map {
+        let Some(channel) = yaml_u32(key) else {
+            continue;
+        };
+        let Some(sample) = yaml_u32(value) else {
+            continue;
+        };
+        pairs.push((channel, sample));
+    }
+    pairs
 }
 
 fn zero_adc() -> JigAdcState {
@@ -1681,4 +1812,99 @@ extern "C" fn on_mem_fault(
         unsafe { uc_mem_write(uc, page, fill.as_ptr() as *const c_void, fill.len()) };
     }
     true
+}
+
+#[cfg(test)]
+mod bus_claim {
+    use super::*;
+    use crate::config::parse_config;
+
+    #[test]
+    fn claim_restores_spi_i2c_and_f4_adc_from_the_board_file() {
+        let text = r#"
+name: bus
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: spi_idle, kind: spi, peripheral: spi1, miso: 0x5A}
+  - {name: probe, kind: i2c, peripheral: i2c1, address: 0x50}
+  - {name: sense, kind: adc, peripheral: adc, channel: 12, value: 3000}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).expect("yaml");
+        let mut uc = std::ptr::null_mut();
+        crate::unicorn_ffi::check(
+            unsafe {
+                crate::unicorn_ffi::uc_open(
+                    crate::unicorn_ffi::UC_ARCH_ARM,
+                    crate::unicorn_ffi::UC_MODE_THUMB
+                        | crate::unicorn_ffi::UC_MODE_MCLASS
+                        | crate::unicorn_ffi::UC_MODE_LITTLE_ENDIAN,
+                    &mut uc,
+                )
+            },
+            "uc_open",
+        )
+        .expect("uc_open");
+        struct CloseUc(*mut std::os::raw::c_void);
+        impl Drop for CloseUc {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { crate::unicorn_ffi::uc_close(self.0) };
+                }
+            }
+        }
+        let _close = CloseUc(uc);
+        let mut eng = Engine::new();
+        eng.bind(&JigBind {
+            uc: uc as u64,
+            mem_read: fn_addr(crate::unicorn_ffi::uc_mem_read as *const ()),
+            mem_write: fn_addr(crate::unicorn_ffi::uc_mem_write as *const ()),
+            reg_read: fn_addr(crate::unicorn_ffi::uc_reg_read as *const ()),
+            reg_write: fn_addr(crate::unicorn_ffi::uc_reg_write as *const ()),
+            hook_add: fn_addr(crate::unicorn_ffi::uc_hook_add as *const ()),
+            emu_stop: fn_addr(crate::unicorn_ffi::uc_emu_stop as *const ()),
+            reg_sp: 0,
+            reg_msp: 0,
+            reg_psp: 0,
+            reg_xpsr: 0,
+            reg_primask: 0,
+            reg_basepri: 0,
+            reg_faultmask: 0,
+            reg_pc: 0,
+            gate: 0,
+            step_gate: 0,
+            reg_lr: 0,
+            reg_control: 0,
+            reg_r0: 0,
+        });
+        let mut baseline = Vec::new();
+        let (_uart, kinds) = claim(&mut eng, &cfg, &mut baseline).expect("claim");
+        assert!(kinds.iter().any(|kind| matches!(kind, DevKind::Spi)));
+        assert!(kinds.iter().any(|kind| matches!(kind, DevKind::I2c)));
+        assert!(kinds.iter().any(|kind| matches!(kind, DevKind::AdcF4)));
+        let spi = 0x4001_3000u32;
+        let i2c = 0x4000_5400u32;
+        let adc = 0x4001_2000u32;
+        assert_eq!(eng.on_mmio_read(spi + 8, 4).unwrap() & 2, 2);
+        assert!(eng.guest_write(spi + 0x0C, 4, 0x01));
+        assert_ne!(eng.on_mmio_read(spi + 8, 4).unwrap() & 1, 0);
+        assert!(eng.guest_write(i2c, 4, 1 | (1 << 8)));
+        assert_ne!(eng.on_mmio_read(i2c + 0x14, 4).unwrap() & 1, 0);
+        assert!(eng.guest_write(i2c + 0x10, 4, 0xA0));
+        assert_ne!(eng.on_mmio_read(i2c + 0x14, 4).unwrap() & 2, 0);
+        assert!(eng.guest_write(adc + 0x34, 4, 12));
+        assert!(eng.guest_write(adc + 8, 4, 1 << 30));
+        assert_ne!(eng.on_mmio_read(adc, 4).unwrap() & 2, 0);
+        let snap = snap_devices(&eng, &kinds);
+        assert_eq!(eng.on_mmio_read(spi + 0x0C, 4), Some(0x5A));
+        assert!(eng.guest_write(i2c, 4, 1 | (1 << 9)));
+        assert_eq!(eng.on_mmio_read(adc + 0x4C, 4), Some(3000));
+        restore_devices(&mut eng, &snap);
+        assert_ne!(eng.on_mmio_read(spi + 8, 4).unwrap() & 1, 0);
+        assert_ne!(eng.on_mmio_read(i2c + 0x14, 4).unwrap() & 2, 0);
+        assert_ne!(eng.on_mmio_read(i2c + 0x18, 4).unwrap() & 4, 0);
+        assert_ne!(eng.on_mmio_read(adc, 4).unwrap() & 2, 0);
+        assert_eq!(eng.on_mmio_read(adc + 0x4C, 4), Some(3000));
+        assert_eq!(eng.on_mmio_read(spi + 0x0C, 4), Some(0x5A));
+    }
 }

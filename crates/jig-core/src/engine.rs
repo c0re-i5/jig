@@ -7,12 +7,14 @@
 //! byte, so a GPIO ``ODR`` alias never enters Python. ``collect_dirty`` lists
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
+use super::handshake::Handshake;
 use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::poll::{self, Hit as PollHit};
 use super::{
-    JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo,
-    JigNvic, JigPollRun, JigRccInfo, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState,
+    JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu, JigDmaInfo, JigDwtState,
+    JigGpioInfo, JigI2cState, JigNvic, JigPollRun, JigRccInfo, JigSpiState, JigSystickState, JigTickInfo,
+    JigTimInfo, JigUsartInfo, JigUsartState,
 };
 use std::os::raw::c_void;
 
@@ -271,6 +273,7 @@ enum Dev {
     Sticky(Sticky),
     Exti(Exti),
     F4(F4Block),
+    Bus(Handshake),
 }
 
 impl Dev {
@@ -287,6 +290,7 @@ impl Dev {
             Dev::Sticky(d) => (d.base, d.size),
             Dev::Exti(d) => (d.base, d.size),
             Dev::F4(d) => (d.base, d.size),
+            Dev::Bus(d) => (d.base, d.size),
         }
     }
 }
@@ -313,6 +317,8 @@ pub struct FpuState {
     pub fpdscr: u32,
     pub cpacr: u32,
 }
+
+pub use super::handshake::BusSnap;
 
 struct ClockSnap {
     acc: u64,
@@ -937,6 +943,86 @@ impl Engine {
         index
     }
 
+    pub fn add_spi(&mut self, base: u32, size: u32, miso: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Bus(Handshake::spi(base, size, miso)));
+        Some(index)
+    }
+
+    pub fn add_i2c(&mut self, base: u32, size: u32, addresses: &[u32]) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Bus(Handshake::i2c(base, size, addresses)));
+        Some(index)
+    }
+
+    pub fn add_adc_f4(&mut self, base: u32, size: u32, default_sample: u32, channels: &[(u32, u32)]) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Bus(Handshake::adc(base, size, default_sample, channels)));
+        Some(index)
+    }
+
+    pub fn load_spi(&mut self, index: u32, state: &JigSpiState) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) else { return false };
+        bus.load_spi(state)
+    }
+
+    pub fn store_spi(&self, index: u32, state: &mut JigSpiState) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get(index as usize) else { return false };
+        let Some(stored) = bus.store_spi() else { return false };
+        *state = stored;
+        true
+    }
+
+    pub fn load_i2c(&mut self, index: u32, state: &JigI2cState) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) else { return false };
+        bus.load_i2c(state)
+    }
+
+    pub fn store_i2c(&self, index: u32, state: &mut JigI2cState) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get(index as usize) else { return false };
+        let Some(stored) = bus.store_i2c() else { return false };
+        *state = stored;
+        true
+    }
+
+    pub fn load_adc_f4(&mut self, index: u32, state: &JigAdcF4State) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) else { return false };
+        bus.load_adc(state)
+    }
+
+    pub fn store_adc_f4(&self, index: u32, state: &mut JigAdcF4State) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get(index as usize) else { return false };
+        let Some(stored) = bus.store_adc() else { return false };
+        *state = stored;
+        true
+    }
+
+    pub fn capture_buses(&self) -> Vec<BusSnap> {
+        self.devs.iter().enumerate().filter_map(|(index, dev)| match dev {
+            Dev::Bus(bus) => Some(bus.snap(index as u32)),
+            _ => None,
+        }).collect()
+    }
+
+    pub fn restore_buses(&mut self, snaps: &[BusSnap]) -> bool {
+        for snap in snaps {
+            let Some(Dev::Bus(bus)) = self.devs.get_mut(snap.index() as usize) else { return false };
+            if !bus.restore(snap) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn add_sticky(&mut self, base: u32, size: u32) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -1380,6 +1466,7 @@ impl Engine {
                     Dev::Dwt(_) => true,
                     Dev::Sticky(d) => word < d.size,
                     Dev::Exti(d) => word < d.size,
+                    Dev::Bus(d) => word < d.size,
                     _ => false,
                 }
             })
@@ -1433,6 +1520,7 @@ impl Engine {
                     }
                 }
             }
+            Dev::Bus(d) => d.replace_cells(&filtered),
             _ => return false,
         }
         true
@@ -1468,6 +1556,9 @@ impl Engine {
         }
         if let Dev::Tim(dev) = dev {
             return copy_wide(&dev.cells, &dev.extra, dst, cap);
+        }
+        if let Dev::Bus(dev) = dev {
+            return dev.copy_cells(dst, cap);
         }
         let cells = match dev {
             Dev::Gpio(d) => &d.cells,
@@ -2793,6 +2884,11 @@ impl Engine {
         self.dev_read(addr, size)
     }
 
+    /// Guest store. False when the access is outside a claimed window.
+    pub fn guest_write(&mut self, addr: u32, size: u32, value: u32) -> bool {
+        !matches!(self.on_mmio_write(addr, size, value), Effect::Fallback)
+    }
+
     fn on_mmio_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
         if self.delegate {
             return Effect::Fallback;
@@ -3637,6 +3733,7 @@ impl Engine {
             Dev::Sticky(dev) => dev.read(offset, size).map(|(value, _modeled)| value),
             Dev::Exti(exti) => exti.read(offset, size),
             Dev::F4(dev) => dev.read(offset, size),
+            Dev::Bus(bus) => bus.read(offset, size),
         };
         if let Some((data_off, before)) = usart_before {
             let shrunk = match &self.devs[index] {
@@ -3663,6 +3760,7 @@ impl Engine {
             Dev::Sticky(_) => 8,
             Dev::Exti(_) => 9,
             Dev::F4(_) => 10,
+            Dev::Bus(_) => 11,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -3686,6 +3784,8 @@ impl Engine {
             6 => self.write_systick(index, offset, size, value),
             8 => self.write_sticky_raw(index, offset, size, value),
             9 => self.write_simple(index, offset, size, value),
+            10 => self.write_simple(index, offset, size, value),
+            11 => self.write_bus(index, offset, size, value),
             _ => self.write_simple(index, offset, size, value),
         }
     }
@@ -3727,6 +3827,10 @@ impl Engine {
                     Some(index)
                 }
             }
+            Dev::Bus(dev) => {
+                let word = word_of(offset, size, dev.size)?;
+                if dev.modeled(word) { None } else { Some(index) }
+            }
             _ => None,
         }
     }
@@ -3739,6 +3843,7 @@ impl Engine {
             Dev::Exti(dev) => dev.read(offset, size)?,
             Dev::Tim(dev) => dev.read(offset, size)?,
             Dev::F4(dev) => dev.read(offset, size)?,
+            Dev::Bus(dev) => dev.peek(offset, size)?,
             _ => return None,
         };
         let updated = self.satisfy_sticky_read(addr, size, value, false);
@@ -3756,6 +3861,9 @@ impl Engine {
                 Dev::F4(dev) => {
                     dev.write(offset, size, updated);
                 }
+                Dev::Bus(dev) => {
+                    dev.write(offset, size, updated);
+                }
                 _ => {}
             }
         }
@@ -3770,6 +3878,7 @@ impl Engine {
             Dev::Exti(dev) => dev.write(offset, size, value),
             Dev::Tim(dev) => dev.write(offset, size, value),
             Dev::F4(dev) => dev.write(offset, size, value),
+            Dev::Bus(dev) => dev.write(offset, size, value),
             _ => false,
         };
         if !ok {
@@ -3957,6 +4066,11 @@ impl Engine {
             _ => false,
         };
         if ok { Effect::Done } else { Effect::Fallback }
+    }
+
+    fn write_bus(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        let Dev::Bus(bus) = &mut self.devs[index] else { return Effect::Fallback };
+        if bus.write(offset, size, value) { Effect::Done } else { Effect::Fallback }
     }
 
     fn write_usart(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
@@ -6564,5 +6678,261 @@ mod tests {
         assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(1));
         assert!(matches!(eng.on_mmio_write(0x4000_0C14, 4, 0), Effect::Done));
         assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(0));
+    }
+
+    const SPI_TXE: u32 = 1 << 1;
+    const SPI_RXNE: u32 = 1;
+    const SPI_BSY: u32 = 1 << 7;
+    const I2C_PE: u32 = 1;
+    const I2C_SB: u32 = 1;
+    const I2C_ADDR: u32 = 1 << 1;
+    const I2C_TXE: u32 = 1 << 7;
+    const I2C_AF: u32 = 1 << 10;
+    const I2C_START: u32 = 1 << 8;
+    const I2C_STOP: u32 = 1 << 9;
+    const I2C_MSL: u32 = 1;
+    const I2C_BUSY: u32 = 1 << 1;
+    const I2C_TRA: u32 = 1 << 2;
+    const ADC_EOC: u32 = 1 << 1;
+    const ADC_SWSTART: u32 = 1 << 30;
+
+    fn bus_engine() -> Engine {
+        let mut eng = Engine::new();
+        eng.add_spi(0x1000, 0x400, 0x5A).unwrap();
+        eng.add_i2c(0x2000, 0x400, &[0x50]).unwrap();
+        eng.add_adc_f4(0x3000, 0x400, 2048, &[(12, 3000), (1, 100)])
+            .unwrap();
+        eng
+    }
+
+    #[test]
+    fn spi_status_and_data_follow_the_configured_miso_byte() {
+        let mut eng = bus_engine();
+        let base = 0x1000u32;
+        let sr = eng.on_mmio_read(base + 0x08, 4).unwrap();
+        assert_eq!(sr & SPI_TXE, SPI_TXE);
+        assert_eq!(sr & SPI_BSY, 0);
+        assert_eq!(sr & SPI_RXNE, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x0C, 4, 0x11),
+            Effect::Done
+        ));
+        let sr = eng.on_mmio_read(base + 0x08, 4).unwrap();
+        assert_eq!(sr & (SPI_TXE | SPI_RXNE | SPI_BSY), SPI_TXE | SPI_RXNE);
+        assert_eq!(eng.on_mmio_read(base + 0x0C, 4), Some(0x5A));
+        assert_eq!(eng.on_mmio_read(base + 0x08, 4).unwrap() & SPI_RXNE, 0);
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x1234), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0x1234));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x20, 4, 0xAABB),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x20, 4), Some(0xAABB));
+        let mut plain = Engine::new();
+        plain.add_spi(0x4000, 0x400, 0x1_00FF).unwrap();
+        assert!(matches!(plain.on_mmio_write(0x400C, 1, 0x01), Effect::Done));
+        assert_eq!(plain.on_mmio_read(0x400C, 4), Some(0xFF));
+    }
+
+    #[test]
+    fn i2c_start_ack_nack_and_stop_follow_the_address_list() {
+        let mut eng = bus_engine();
+        let base = 0x2000u32;
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert_eq!(
+            eng.on_mmio_read(base, 4).unwrap() & (I2C_START | I2C_PE),
+            I2C_PE
+        );
+        let sr1 = eng.on_mmio_read(base + 0x14, 4).unwrap();
+        assert_eq!(sr1 & (I2C_SB | I2C_TXE), I2C_SB | I2C_TXE);
+        assert_eq!(
+            eng.on_mmio_read(base + 0x18, 4).unwrap() & (I2C_MSL | I2C_BUSY),
+            I2C_MSL | I2C_BUSY
+        );
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0xA2),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_AF, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        assert!(matches!(eng.on_mmio_write(base + 0x14, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_AF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0xA0),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        let sr2 = eng.on_mmio_read(base + 0x18, 4).unwrap();
+        assert_eq!(
+            sr2 & (I2C_MSL | I2C_BUSY | I2C_TRA),
+            I2C_MSL | I2C_BUSY | I2C_TRA
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0xA1),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        // SR2 before SR1 leaves ADDR set. The clear is the SR1-then-SR2 sequence.
+        let mut held = Engine::new();
+        held.add_i2c(0x2000, 0x400, &[0x50]).unwrap();
+        assert!(matches!(
+            held.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            held.on_mmio_write(base + 0x10, 4, 0xA1),
+            Effect::Done
+        ));
+        assert_eq!(held.on_mmio_read(base + 0x18, 4).unwrap() & I2C_TRA, 0);
+        assert_ne!(held.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        assert_eq!(held.on_mmio_read(base + 0x18, 4).unwrap() & I2C_TRA, 0);
+        assert_eq!(held.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x1C, 4, 0x55),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 4), Some(0x55));
+    }
+
+    #[test]
+    fn f4_adc_banks_return_configured_channels_or_midscale() {
+        let mut eng = bus_engine();
+        let base = 0x3000u32;
+        for (bank, sqr, channel, expect) in [
+            (0u32, 12u32, 12u32, 3000u32),
+            (1, 1, 1, 100),
+            (2, 0, 0, 2048),
+        ] {
+            let off = bank * 0x100;
+            assert!(
+                matches!(eng.on_mmio_write(base + off + 0x34, 4, sqr), Effect::Done),
+                "{channel}"
+            );
+            assert!(matches!(
+                eng.on_mmio_write(base + off + 0x08, 4, ADC_SWSTART | 1),
+                Effect::Done
+            ));
+            assert_eq!(
+                eng.on_mmio_read(base + off + 0x08, 4).unwrap() & ADC_SWSTART,
+                0
+            );
+            assert_eq!(eng.on_mmio_read(base + off + 0x08, 4).unwrap() & 1, 1);
+            assert_ne!(
+                eng.on_mmio_read(base + off, 4).unwrap() & ADC_EOC,
+                0,
+                "bank {bank}"
+            );
+            assert_eq!(
+                eng.on_mmio_read(base + off + 0x4C, 4),
+                Some(expect),
+                "bank {bank}"
+            );
+            assert_eq!(
+                eng.on_mmio_read(base + off, 4).unwrap() & ADC_EOC,
+                0,
+                "bank {bank}"
+            );
+        }
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x304, 4, 0x1111),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x304, 4), Some(0x1111));
+        // Bank 0's EOC is independent of bank 2.
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x34, 4, 12),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x08, 4, ADC_SWSTART),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x234, 4, 12),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x208, 4, ADC_SWSTART),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x4C, 4), Some(3000));
+        assert_ne!(eng.on_mmio_read(base + 0x200, 4).unwrap() & ADC_EOC, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x24C, 4), Some(3000));
+    }
+
+    #[test]
+    fn spi_i2c_and_adc_snapshots_restore_the_checkpoint() {
+        let mut eng = bus_engine();
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x01), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(0x2000, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(eng.on_mmio_write(0x2010, 4, 0xA0), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(0x3034, 4, 12), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(0x3008, 4, ADC_SWSTART),
+            Effect::Done
+        ));
+        assert!(matches!(eng.on_mmio_write(0x3134, 4, 7), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(0x3108, 4, ADC_SWSTART),
+            Effect::Done
+        ));
+        let snap = eng.capture_buses();
+        assert_eq!(snap.len(), 3);
+        assert!(matches!(eng.on_mmio_read(0x100C, 4), Some(0x5A)));
+        assert!(matches!(
+            eng.on_mmio_write(0x2000, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x304C, 4), Some(3000));
+        assert_eq!(eng.on_mmio_read(0x314C, 4), Some(2048));
+        assert!(eng.restore_buses(&snap));
+        assert_ne!(eng.on_mmio_read(0x1008, 4).unwrap() & SPI_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x5A));
+        assert_ne!(eng.on_mmio_read(0x2014, 4).unwrap() & I2C_ADDR, 0);
+        assert_ne!(eng.on_mmio_read(0x2018, 4).unwrap() & I2C_TRA, 0);
+        assert_ne!(eng.on_mmio_read(0x3000, 4).unwrap() & ADC_EOC, 0);
+        assert_ne!(eng.on_mmio_read(0x3100, 4).unwrap() & ADC_EOC, 0);
+        assert_eq!(eng.on_mmio_read(0x304C, 4), Some(3000));
+        assert_eq!(eng.on_mmio_read(0x314C, 4), Some(2048));
+
+        let again = eng.capture_buses();
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x02), Effect::Done));
+        let mut spi = JigSpiState {
+            rx_byte: 0,
+            rx_pending: 0,
+        };
+        assert!(eng.store_spi(0, &mut spi));
+        assert_eq!(spi.rx_pending, 1);
+        assert!(eng.load_spi(0, &again_spi(&again)));
+        assert_eq!(eng.on_mmio_read(0x1008, 4).unwrap() & SPI_RXNE, 0);
+    }
+
+    fn again_spi(snaps: &[BusSnap]) -> JigSpiState {
+        match &snaps[0] {
+            BusSnap::Spi { state, .. } => *state,
+            _ => panic!("spi snap"),
+        }
     }
 }
