@@ -11,6 +11,7 @@ mod bounces;
 pub mod campaign;
 pub mod cmplog;
 pub mod config;
+pub mod fault;
 pub mod frontier;
 pub mod fuzz;
 mod guest;
@@ -18,6 +19,7 @@ mod image;
 pub mod pathmap;
 pub mod protocol;
 pub mod smoke;
+pub mod triage;
 mod unicorn_ffi;
 
 pub use campaign::{BootReport, Campaign, SeedReport};

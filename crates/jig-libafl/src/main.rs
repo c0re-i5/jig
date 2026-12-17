@@ -2,6 +2,7 @@
 //! `jig-libafl replay` boots a YAML campaign and runs seeds.
 //! `jig-libafl fuzz` mutates those seeds from the checkpoint.
 //! `jig-libafl frontier` replays a corpus and lists one-sided branches.
+//! `jig-libafl triage` replays crash files and groups them by fault signature.
 //! `jig-libafl [N]` is the original USART echo smoke.
 
 use std::fs;
@@ -16,9 +17,7 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let which = args
             .iter()
-            .find(|arg| {
-                arg.as_str() == "replay" || arg.as_str() == "fuzz" || arg.as_str() == "frontier"
-            })
+            .find(|arg| matches!(arg.as_str(), "replay" | "fuzz" | "frontier" | "triage"))
             .map(|arg| arg.as_str());
         print!("{}", usage(which));
         return ExitCode::SUCCESS;
@@ -68,6 +67,9 @@ fn drive(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("frontier") {
         return frontier_cli(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("triage") {
+        return triage_cli(&args[1..]);
+    }
     let mut mode = String::new();
     let mut config: Option<PathBuf> = None;
     let mut firmware: Option<PathBuf> = None;
@@ -78,6 +80,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut cores: usize = 1;
     let mut stats_secs: u64 = 2;
     let mut cmplog = true;
+    let mut keep_duplicates = false;
     let mut protocol = jig_libafl::protocol::ProtocolMode::Auto;
     let mut verify = false;
     let mut index = 0;
@@ -157,6 +160,10 @@ fn drive(args: &[String]) -> Result<(), String> {
                 cmplog = false;
                 index += 1;
             }
+            "--keep-duplicates" => {
+                keep_duplicates = true;
+                index += 1;
+            }
             "--protocol" => {
                 protocol = jig_libafl::protocol::parse_protocol(&next()?)?;
                 index += 2;
@@ -211,6 +218,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     options.cores = cores;
     options.stats_every = std::time::Duration::from_secs(stats_secs);
     options.cmplog = cmplog;
+    options.keep_duplicates = keep_duplicates;
     options.protocol = protocol;
     options.reboot = Some((cfg, image));
     let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
@@ -218,11 +226,75 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("exec_per_sec: {:.1}", summary.exec_per_sec);
     println!("corpus: {}", summary.corpus);
     println!("coverage: {}", summary.coverage);
-    println!("crashes: {}", summary.crashes);
+    println!("unique_crashes: {}", summary.crashes);
+    if keep_duplicates {
+        println!("raw_crashes: {}", summary.raw_crashes);
+    }
     println!("hangs: {}", summary.hangs);
     println!("protocol: {}", summary.protocol.as_str());
     println!("cmplog: {}", if summary.cmplog { "on" } else { "off" });
     println!("cmplog_entries: {}", summary.cmplog_entries);
+    Ok(())
+}
+
+fn triage_cli(args: &[String]) -> Result<(), String> {
+    let mut config: Option<PathBuf> = None;
+    let mut firmware: Option<PathBuf> = None;
+    let mut crashes: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--config" => {
+                config = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--crashes" | "--crash" => {
+                if crashes.is_some() {
+                    return Err("pass only one of --crashes and --crash".into());
+                }
+                crashes = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let config_path = config.ok_or("pass --config <yaml>")?;
+    let cfg = load_config(&config_path)?;
+    let firmware_path = cfg.resolve_firmware(&config_path, firmware.as_deref())?;
+    let image = fs::read(&firmware_path)
+        .map_err(|err| format!("cannot read {}: {err}", firmware_path.display()))?;
+    let crashes = crashes.ok_or("pass --crashes <dir> or --crash <file>")?;
+    let inputs = jig_libafl::triage::read_crash_inputs(&crashes)?;
+    let mut campaign = Campaign::boot(&cfg, &image)?;
+    if !json {
+        let boot = &campaign.boot;
+        println!("checkpoint_pc: {:#010x}", boot.checkpoint_pc);
+        println!("boot_instructions: {}", boot.boot_instructions);
+        println!("boot_fallbacks: {}", format_list(&boot.boot_fallbacks));
+        println!("boot_slow: {}", boot.boot_slow);
+        println!("boot_ms: {:.3}", boot.boot_ms);
+    }
+    let report = jig_libafl::triage::replay(&mut campaign, &inputs)?;
+    if json {
+        print!("{}", jig_libafl::triage::format_json(&report));
+    } else {
+        print!("{}", jig_libafl::triage::format_text(&report));
+    }
     Ok(())
 }
 
@@ -358,6 +430,11 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
   --cmplog            trace Thumb compares on the scheduled input, then
                       input-to-state before havoc (default)
   --no-cmplog         havoc only, for an A/B run at full execution speed
+  --keep-duplicates   write every distinct crashing input under crashes/.
+                      The default keeps one file per fault signature
+                      (kind, crash PC, and LR) so a resumed run does not
+                      fill crashes/ with the same bucket again.
+                      unique_crashes in the stats line counts signatures
 ";
     let frontier = "\
 jig-libafl frontier --config <yaml> [--firmware <image>] --corpus <dir> [--top N]
@@ -366,6 +443,15 @@ jig-libafl frontier --config <yaml> [--firmware <image>] --corpus <dir> [--top N
   only ever fall through or only ever are taken.
   --seeds <dir>   alias of --corpus
   --top <N>       one-sided branches to print (default 30)
+";
+    let triage = "\
+jig-libafl triage --config <yaml> [--firmware <image>] (--crashes <dir> | --crash <file>) [--json]
+
+  Boot to the checkpoint once, replay every crash input, and group the ones
+  that fault by kind, crash PC, and LR. Each bucket lists its member count,
+  fault kind, PC, LR, SP, xPSR, r0-r12, MMIO fallback count, the smallest
+  reproducer, and the member filenames.
+  --json          print one JSON object instead of the text report
 ";
     let smoke = "\
 jig-libafl [N]
@@ -376,7 +462,8 @@ jig-libafl [N]
         Some("replay") => format!("Usage:\n{replay}"),
         Some("fuzz") => format!("Usage:\n{fuzz}"),
         Some("frontier") => format!("Usage:\n{frontier}"),
-        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}\n{frontier}"),
+        Some("triage") => format!("Usage:\n{triage}"),
+        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}\n{frontier}\n{triage}"),
     }
 }
 

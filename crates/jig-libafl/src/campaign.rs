@@ -19,6 +19,7 @@ use serde_yaml::Value;
 
 use crate::cmplog::{self, CmpTrace, LoggedCmp};
 use crate::config::{perm_uc, MachineConfig, Region};
+use crate::fault::FaultRecord;
 use crate::unicorn_ffi::{
     self, check, uc_close, uc_emu_start, uc_hook_add, uc_hook_del, uc_mem_map, uc_mem_protect,
     uc_mem_read, uc_mem_write, uc_open, uc_query, uc_reg_read, uc_reg_write,
@@ -49,6 +50,8 @@ pub struct SeedReport {
     pub slow: u64,
     pub pc: u32,
     pub tx: Vec<u8>,
+    /// Set only when `status` is `fault`. The fast path does not read it.
+    pub fault: Option<FaultRecord>,
 }
 
 struct Host {
@@ -179,6 +182,7 @@ impl Campaign {
             ));
         }
         write_mem(uc, config.load_base, firmware)?;
+        mirror_flash_alias(uc, config, firmware)?;
         for (addr, blob) in &config.seeds {
             write_mem(uc, *addr, blob)?;
         }
@@ -249,13 +253,23 @@ impl Campaign {
         }
         if !eng.install_hook_user(
             unicorn_ffi::UC_HOOK_MEM_UNMAPPED,
-            on_unmapped as *mut c_void,
+            on_mem_fault as *mut c_void,
             host_ptr as *mut c_void,
             1,
             0,
         ) {
             unsafe { uc_close(uc) };
             return Err("uc_hook_add rejected the unmapped hook".to_string());
+        }
+        if !eng.install_hook_user(
+            unicorn_ffi::UC_HOOK_MEM_PROT,
+            on_mem_fault as *mut c_void,
+            host_ptr as *mut c_void,
+            1,
+            0,
+        ) {
+            unsafe { uc_close(uc) };
+            return Err("uc_hook_add rejected the protection hook".to_string());
         }
         let fuzz = config.fuzz.as_ref();
         let (exec_max, exec_timeout_ms, exec_idle, hang_on_limit, uart_max, crash_pcs) = match fuzz
@@ -468,17 +482,56 @@ impl Campaign {
             } else {
                 stop.status.clone()
             };
+        let fallbacks = self.host.fallbacks.len() as u64;
+        // Registers are read only after a guest fault. A normal exec returns
+        // with the PC already sampled in `execute`.
+        let fault = if status == "fault" {
+            Some(self.fault_record(stop.pc, &stop.detail, fallbacks)?)
+        } else {
+            None
+        };
         Ok(SeedReport {
             status,
             detail: stop.detail,
             instructions: stop.instructions,
             edges: edge_count(&self.edges[..]),
             wall_ms: started.elapsed().as_secs_f64() * 1000.0,
-            fallbacks: self.host.fallbacks.len() as u64,
+            fallbacks,
             slow: self.host.slow,
             pc: stop.pc,
             tx,
+            fault,
         })
+    }
+
+    pub fn read_bytes(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; len];
+        read_mem(self.uc, addr, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn fault_record(&self, pc: u32, detail: &str, fallbacks: u64) -> Result<FaultRecord, String> {
+        let stored = read_regs(self.uc)?;
+        let mut regs = [0u32; 13];
+        let mut lr = 0u32;
+        let mut sp = 0u32;
+        let mut xpsr = 0u32;
+        for (index, value) in stored.iter().take(13).enumerate() {
+            regs[index] = value.1 as u32;
+        }
+        for (id, value) in &stored {
+            let value = *value as u32;
+            if *id == unicorn_ffi::UC_ARM_REG_LR {
+                lr = value;
+            } else if *id == unicorn_ffi::UC_ARM_REG_SP {
+                sp = value;
+            } else if *id == unicorn_ffi::UC_ARM_REG_XPSR {
+                xpsr = value;
+            }
+        }
+        Ok(FaultRecord::capture(
+            pc, lr, sp, xpsr, regs, detail, fallbacks,
+        ))
     }
 
     pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
@@ -1010,6 +1063,45 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
     Ok(())
 }
 
+fn mirror_flash_alias(
+    uc: *mut c_void,
+    config: &MachineConfig,
+    firmware: &[u8],
+) -> Result<(), String> {
+    let Some(alias) = config
+        .memory
+        .iter()
+        .find(|region| region.name == "flash_alias")
+    else {
+        return Ok(());
+    };
+    let Some(flash) = config
+        .memory
+        .iter()
+        .find(|region| region.name == "flash" && region.base == jig_core::STM32_FLASH)
+    else {
+        return Ok(());
+    };
+    let image_start = u64::from(config.load_base);
+    let image_end = image_start + firmware.len() as u64;
+    let flash_start = u64::from(flash.base);
+    let flash_end = flash_start + u64::from(flash.size);
+    let start = image_start.max(flash_start);
+    let end = image_end.min(flash_end);
+    if start >= end {
+        return Ok(());
+    }
+    let offset = (start - image_start) as usize;
+    let mut length = (end - start) as usize;
+    let dest = u64::from(alias.base) + (start - flash_start);
+    let room = u64::from(alias.base) + u64::from(alias.size) - dest;
+    length = length.min(room as usize);
+    if length == 0 {
+        return Ok(());
+    }
+    write_mem(uc, dest as u32, &firmware[offset..offset + length])
+}
+
 fn map_machine(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
     let mut pages: BTreeMap<u32, u32> = BTreeMap::new();
     for region in &config.memory {
@@ -1441,7 +1533,7 @@ extern "C" fn on_intr(_uc: *mut c_void, intno: u32, user: *mut c_void) {
     unsafe { (*(user as *mut Engine)).on_unicorn_intr(intno) };
 }
 
-extern "C" fn on_unmapped(
+extern "C" fn on_mem_fault(
     uc: *mut c_void,
     kind: i32,
     address: u64,
@@ -1453,10 +1545,19 @@ extern "C" fn on_unmapped(
         return false;
     }
     let host = unsafe { &mut *(user as *mut Host) };
-    if kind == unicorn_ffi::UC_MEM_FETCH_UNMAPPED || !host.action_log {
+    let (label, prot) = match kind {
+        unicorn_ffi::UC_MEM_FETCH_UNMAPPED => ("unmapped fetch", false),
+        unicorn_ffi::UC_MEM_READ_UNMAPPED => ("unmapped read", false),
+        unicorn_ffi::UC_MEM_WRITE_UNMAPPED => ("unmapped write", false),
+        unicorn_ffi::UC_MEM_FETCH_PROT => ("prot fetch", true),
+        unicorn_ffi::UC_MEM_READ_PROT => ("prot read", true),
+        unicorn_ffi::UC_MEM_WRITE_PROT => ("prot write", true),
+        _ => ("unmapped access", false),
+    };
+    if prot || kind == unicorn_ffi::UC_MEM_FETCH_UNMAPPED || !host.action_log {
         if !host.eng.is_null() {
             unsafe {
-                (*host.eng).stop_detail = format!("unmapped access at {address:#x}");
+                (*host.eng).stop_detail = format!("{label} at {address:#x}");
                 (*host.eng).fault_text = (*host.eng).stop_detail.clone();
             }
         }

@@ -349,6 +349,7 @@ class Machine:
             for segment in segments:
                 try:
                     self.backend.write_memory(segment.address, segment.data)
+                    self._mirror_flash_alias(segment.address, segment.data)
                 except BackendError as exc:
                     if kind == "raw":
                         raise MachineError(
@@ -367,6 +368,35 @@ class Machine:
             logger.debug("loaded %s: %s", kind, placed)
         self._image_loaded = True
         self._booted = False
+
+    def _mirror_flash_alias(self, address: int, data: bytes) -> None:
+        """Copy bytes written into main flash onto the ``0x00000000`` alias.
+
+        The alias is a second Unicorn mapping of the same RX bytes. Writes
+        happen while the load window is still writable. A map with no
+        ``flash_alias`` region, including fixtures whose flash is already at
+        address 0, is left alone.
+        """
+        alias = None
+        flash = None
+        for region in self.memory.regions:
+            if region.name == "flash_alias":
+                alias = region
+            elif region.name == "flash" and region.base == 0x08000000:
+                flash = region
+        if alias is None or flash is None or not data:
+            return
+        start = max(address, flash.base)
+        end = min(address + len(data), flash.base + flash.size)
+        if start >= end:
+            return
+        offset = start - address
+        chunk = data[offset : offset + (end - start)]
+        dest = alias.base + (start - flash.base)
+        room = alias.base + alias.size - dest
+        if room <= 0:
+            return
+        self.backend.write_memory(dest, chunk[:room])
 
     def _require_segment(self, segment: LoadSegment, *, wrap: bool) -> None:
         """Reject a span the memory map does not cover.

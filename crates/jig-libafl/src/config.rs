@@ -80,7 +80,15 @@ const CLOCK_KEYS: &[&str] = &[
 ];
 const POLL_KEYS: &[&str] = &["enabled", "threshold"];
 const CHIP_KEYS: &[&str] = &[
-    "hse_hz", "hsi_hz", "svd", "flash_kb", "sram_kb", "ccm_kb", "uid", "idcode",
+    "hse_hz",
+    "hsi_hz",
+    "svd",
+    "flash_kb",
+    "sram_kb",
+    "ccm_kb",
+    "uid",
+    "idcode",
+    "flash_alias",
 ];
 const FUZZ_KEYS: &[&str] = &[
     "mode",
@@ -477,6 +485,17 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
         "systick",
         BTreeMap::new(),
     ));
+    if options.flash_alias {
+        let occupied: Vec<(u32, u32)> = regions
+            .iter()
+            .map(|region| (region.base, region.size))
+            .collect();
+        if let Some((base, size)) =
+            jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
+        {
+            regions.insert(0, plain("flash_alias", base, size, "rx"));
+        }
+    }
     let uid = options.uid.unwrap_or_else(|| {
         vec![
             0x4a, 0x49, 0x47, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
@@ -504,6 +523,8 @@ struct ChipOptions {
     hse_hz: Option<u32>,
     hsi_hz: Option<u32>,
     uid: Option<Vec<u8>>,
+    /// ``chip_config.flash_alias``. Default on: mirror ``0x08000000`` at 0.
+    flash_alias: bool,
 }
 
 fn parse_chip_config(value: Option<&Value>) -> Result<ChipOptions, String> {
@@ -514,6 +535,7 @@ fn parse_chip_config(value: Option<&Value>) -> Result<ChipOptions, String> {
         hse_hz: None,
         hsi_hz: None,
         uid: None,
+        flash_alias: true,
     };
     let Some(value) = value else {
         return Ok(options);
@@ -558,6 +580,7 @@ fn parse_chip_config(value: Option<&Value>) -> Result<ChipOptions, String> {
             options.uid = Some(parse_uid(item)?);
         }
     }
+    options.flash_alias = bool_key(&raw, "flash_alias", true, "chip_config.flash_alias")?;
     Ok(options)
 }
 
@@ -1812,6 +1835,11 @@ firmware: firmware.img
         assert!(cfg.run.irq_policy);
         let flash = cfg.memory.iter().find(|r| r.name == "flash").unwrap();
         assert_eq!(flash.size, 512 * 1024);
+        let alias = cfg.memory.iter().find(|r| r.name == "flash_alias").unwrap();
+        assert_eq!(alias.base, 0);
+        assert_eq!(alias.size, 512 * 1024);
+        assert_eq!(alias.perms, "rx");
+        assert!(alias.base as u64 + alias.size as u64 <= 0x2000_0000);
         let sram = cfg.memory.iter().find(|r| r.name == "sram").unwrap();
         assert_eq!(sram.size, 64 * 1024);
         let dbg = cfg.memory.iter().find(|r| r.name == "dbgmcu").unwrap();
@@ -1833,6 +1861,20 @@ firmware: firmware.img
             .unwrap()
             .1;
         assert_eq!(uid.len(), 12);
+    }
+
+    #[test]
+    fn flash_alias_can_be_turned_off() {
+        let text =
+            "name: t\narch: cortex-m\nchip: stm32f103c8\nchip_config:\n  flash_alias: false\n";
+        let cfg = parse_config(serde_yaml::from_str(text).unwrap()).unwrap();
+        assert!(cfg.memory.iter().all(|region| region.name != "flash_alias"));
+        let flash = cfg
+            .memory
+            .iter()
+            .find(|region| region.name == "flash")
+            .unwrap();
+        assert_eq!(flash.base, 0x0800_0000);
     }
 
     #[test]

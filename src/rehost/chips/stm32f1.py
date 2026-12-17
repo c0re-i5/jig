@@ -39,6 +39,7 @@ from rehost.chips.stm32f4 import (
     _PERIPH,
     _SRAM,
     Stm32F4,
+    _attach_flash_alias,
     _slot,
 )
 from rehost.chips.stm32f4 import _usart as _f4_usart
@@ -118,6 +119,8 @@ class Stm32F1(Stm32F4):
         flash_size = (flash_kb & 0xFFFF).to_bytes(2, "little")
         # F1 keeps the flash size at 0x1FFFF7E0 and the 96-bit UID at 0x1FFFF7E8.
         seeds = ((_SYSTEM_F1 + 0x7E8, uid), (_SYSTEM_F1 + 0x7E0, flash_size))
+        if options.get("flash_alias", True):
+            _attach_flash_alias(regions, flash_kb * 1024)
         return regions, seeds
 
     def _peripherals(self, *, hse_hz: int, hsi_hz: int, idcode: int) -> list[dict[str, Any]]:

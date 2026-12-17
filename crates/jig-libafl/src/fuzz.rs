@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use libafl::corpus::{Corpus, InMemoryOnDiskCorpus, Testcase};
+use libafl::corpus::{Corpus, InMemoryCorpus, InMemoryOnDiskCorpus, Testcase};
 use libafl::events::SimpleEventManager;
 use libafl::executors::inprocess::InProcessExecutor;
 use libafl::feedbacks::{CrashFeedback, MaxMapFeedback};
@@ -46,6 +46,7 @@ use libafl_bolts::AsSlice;
 use crate::campaign::Campaign;
 use crate::cmplog::{ThumbCmpMap, TraceExecutor};
 use crate::config::MachineConfig;
+use crate::fault::{claim_crash, count_prefixed};
 use crate::protocol::{
     protocol_from_config, resolve_protocol, ProtocolMode, ProtocolMutator, RepairingMutator,
 };
@@ -74,7 +75,10 @@ pub struct FuzzSummary {
     pub exec_per_sec: f64,
     pub corpus: usize,
     pub coverage: usize,
+    /// Distinct fault signatures (`kind|pc|lr`), including buckets already on disk.
     pub crashes: u64,
+    /// Crash inputs saved this campaign. Equals `crashes` unless `--keep-duplicates`.
+    pub raw_crashes: u64,
     pub hangs: u64,
     pub seconds: f64,
     pub cmplog: bool,
@@ -95,6 +99,8 @@ pub struct FuzzOptions {
     pub protocol: ProtocolMode,
     /// Image used to boot workers other than the one already running.
     pub reboot: Option<(MachineConfig, Vec<u8>)>,
+    /// Write every distinct crashing input, not one file per fault signature.
+    pub keep_duplicates: bool,
 }
 
 impl FuzzOptions {
@@ -107,6 +113,7 @@ impl FuzzOptions {
             cmplog: true,
             protocol: ProtocolMode::Auto,
             reboot: None,
+            keep_duplicates: false,
         }
     }
 }
@@ -117,6 +124,7 @@ impl FuzzOptions {
 struct SharedMem {
     execs: AtomicU64,
     crashes: AtomicU64,
+    raw_crashes: AtomicU64,
     hangs: AtomicU64,
     halt: AtomicU64,
     lock: AtomicU64,
@@ -130,7 +138,9 @@ struct Shared {
     started: Instant,
     counts: *mut SharedMem,
     corpus_dir: PathBuf,
+    crashes_dir: PathBuf,
     hangs_dir: PathBuf,
+    keep_duplicates: bool,
     last_print: Mutex<Option<Instant>>,
     stats_every: Duration,
     cmplog: bool,
@@ -158,6 +168,7 @@ fn map_counts() -> Result<*mut SharedMem, String> {
             SharedMem {
                 execs: AtomicU64::new(0),
                 crashes: AtomicU64::new(0),
+                raw_crashes: AtomicU64::new(0),
                 hangs: AtomicU64::new(0),
                 halt: AtomicU64::new(0),
                 lock: AtomicU64::new(0),
@@ -207,13 +218,21 @@ pub fn run(
         .iters
         .unwrap_or(if opts.seconds.is_some() { u64::MAX } else { 8 });
     let counts = map_counts()?;
+    let unique = count_prefixed(&crashes_dir, "sig-");
+    let raw = unique + count_prefixed(&crashes_dir, "raw-");
+    unsafe {
+        (*counts).crashes.store(unique, Ordering::Relaxed);
+        (*counts).raw_crashes.store(raw, Ordering::Relaxed);
+    }
     let shared = Shared {
         limit,
         deadline: opts.seconds.map(|secs| started + Duration::from_secs(secs)),
         started,
         counts,
         corpus_dir,
+        crashes_dir,
         hangs_dir,
+        keep_duplicates: opts.keep_duplicates,
         last_print: Mutex::new(None),
         stats_every: opts.stats_every,
         cmplog: opts.cmplog,
@@ -251,11 +270,12 @@ pub fn run(
     unsafe { (*counts).halt.store(1, Ordering::Relaxed) };
     let child_errors = reap(&pids);
     let elapsed = started.elapsed().as_secs_f64().max(0.000_001);
-    let (execs, crashes, hangs, coverage, cmplog_entries) = unsafe {
+    let (execs, crashes, raw_crashes, hangs, coverage, cmplog_entries) = unsafe {
         let mem = &*counts;
         (
             mem.execs.load(Ordering::Relaxed),
             mem.crashes.load(Ordering::Relaxed),
+            mem.raw_crashes.load(Ordering::Relaxed),
             mem.hangs.load(Ordering::Relaxed),
             edge_count(&mem.map),
             mem.cmplog_entries.load(Ordering::Relaxed),
@@ -273,6 +293,7 @@ pub fn run(
         corpus: count_inputs(&shared.corpus_dir),
         coverage,
         crashes,
+        raw_crashes,
         hangs,
         seconds: elapsed,
         cmplog: opts.cmplog,
@@ -324,15 +345,12 @@ fn worker(
     let observer = unsafe { StdMapObserver::from_mut_ptr("edges", edges, MAP_SIZE) };
     let mut feedback = MaxMapFeedback::new(&observer);
     let mut objective = CrashFeedback::new();
-    let crashes_dir = shared
-        .corpus_dir
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("crashes");
+    // Solutions stay in memory. `crashes/` is written by signature so a
+    // resumed run can see which buckets already have a file.
     let mut state = StdState::new(
         StdRand::with_seed(1 + id),
         disk_corpus(&shared.corpus_dir)?,
-        disk_corpus(&crashes_dir)?,
+        InMemoryCorpus::new(),
         &mut feedback,
         &mut objective,
     )
@@ -351,7 +369,8 @@ fn worker(
         cumulative: cumulative_ptr,
         counts: shared.counts,
         hangs: shared.hangs_dir.clone(),
-        crashes: Mutex::new(HashSet::new()),
+        crashes: shared.crashes_dir.clone(),
+        keep_duplicates: shared.keep_duplicates,
         hangs_seen: Mutex::new(HashSet::new()),
         cmp_map: &mut cmp_map,
     };
@@ -466,7 +485,8 @@ struct ExecCtx {
     cumulative: *mut u8,
     counts: *mut SharedMem,
     hangs: PathBuf,
-    crashes: Mutex<HashSet<u64>>,
+    crashes: PathBuf,
+    keep_duplicates: bool,
     hangs_seen: Mutex<HashSet<u64>>,
     cmp_map: *mut ThumbCmpMap,
 }
@@ -500,17 +520,29 @@ impl ExecCtx {
             }
         }
         let kind = fnv64(slice);
-        match report.status.as_str() {
+        let status = report.status.clone();
+        let fault = report.fault.clone();
+        match status.as_str() {
             "fault" => {
-                if self
-                    .crashes
-                    .lock()
-                    .map(|mut set| set.insert(kind))
-                    .unwrap_or(false)
-                {
-                    unsafe { (*self.counts).crashes.fetch_add(1, Ordering::Relaxed) };
+                let fault = fault.expect("a fault records its registers");
+                let claim = claim_crash(&self.crashes, &fault, slice, self.keep_duplicates)
+                    .expect("crash file");
+                if claim.new_signature {
+                    unsafe {
+                        (*self.counts).crashes.fetch_add(1, Ordering::Relaxed);
+                        (*self.counts).raw_crashes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    libafl::executors::ExitKind::Crash
+                } else {
+                    if claim.wrote_raw {
+                        unsafe {
+                            (*self.counts).raw_crashes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    // Same bucket as a file already in crashes/. Coverage can
+                    // still keep the input; it is not another crash.
+                    libafl::executors::ExitKind::Ok
                 }
-                libafl::executors::ExitKind::Crash
             }
             "timeout" => {
                 if self
@@ -775,10 +807,15 @@ fn print_status(shared: &Shared, edges: usize) {
     let rate = execs as f64 / elapsed.max(0.000_001);
     let cmplog = if shared.cmplog { "on" } else { "off" };
     let cmplog_entries = mem.cmplog_entries.load(Ordering::Relaxed);
+    let unique = mem.crashes.load(Ordering::Relaxed);
+    let raw = if shared.keep_duplicates {
+        format!("  raw_crashes {}", mem.raw_crashes.load(Ordering::Relaxed))
+    } else {
+        String::new()
+    };
     println!(
-        "[{elapsed:7.1}s] execs {execs}  exec/s {rate:.1}  corpus {}  edges {edges}  crashes {}  hangs {}  cmplog {cmplog}  cmplog_entries {cmplog_entries}",
+        "[{elapsed:7.1}s] execs {execs}  exec/s {rate:.1}  corpus {}  edges {edges}  unique_crashes {unique}{raw}  hangs {}  cmplog {cmplog}  cmplog_entries {cmplog_entries}",
         count_inputs(&shared.corpus_dir),
-        mem.crashes.load(Ordering::Relaxed),
         mem.hangs.load(Ordering::Relaxed),
     );
     let _ = std::io::stdout().flush();

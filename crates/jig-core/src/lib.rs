@@ -10,11 +10,13 @@
 
 mod boot;
 mod engine;
+mod flashalias;
 mod irqpolicy;
 mod mmio_trace;
 mod poll;
 
 pub use boot::StepGate;
+pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
 pub use engine::{Cbs, Engine, TraceItem};
 use std::os::raw::{c_char, c_void};
 

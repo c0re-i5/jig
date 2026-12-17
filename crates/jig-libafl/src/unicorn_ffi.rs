@@ -25,7 +25,14 @@ pub const UC_ERR_OK: u32 = 0;
 pub const UC_QUERY_TIMEOUT: u32 = 4;
 pub const UC_HOOK_INTR: i32 = 1;
 pub const UC_HOOK_MEM_UNMAPPED: i32 = 112;
+/// `UC_HOOK_MEM_READ_PROT | UC_HOOK_MEM_WRITE_PROT | UC_HOOK_MEM_FETCH_PROT`.
+pub const UC_HOOK_MEM_PROT: i32 = 896;
+pub const UC_MEM_READ_UNMAPPED: i32 = 19;
+pub const UC_MEM_WRITE_UNMAPPED: i32 = 20;
 pub const UC_MEM_FETCH_UNMAPPED: i32 = 21;
+pub const UC_MEM_WRITE_PROT: i32 = 22;
+pub const UC_MEM_READ_PROT: i32 = 23;
+pub const UC_MEM_FETCH_PROT: i32 = 24;
 
 pub const UC_CPU_ARM_CORTEX_M3: i32 = 8;
 pub const UC_CTL_CPU_MODEL: u32 = 7;
