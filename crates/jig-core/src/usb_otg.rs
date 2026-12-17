@@ -677,6 +677,14 @@ impl UsbOtg {
                 if ep < EP_COUNT {
                     self.doepint[ep] |= STUP;
                     self.doepctl[ep] &= !EPENA;
+                    // The guest can set STALL from the previous transfer's
+                    // status interrupt after this SETUP was already queued.
+                    // Completing the SETUP clears both EP0 STALL bits before
+                    // that guest read-modifies DIEPCTL0 or DOEPCTL0.
+                    if ep == 0 {
+                        self.diepctl[0] &= !STALL;
+                        self.doepctl[0] &= !STALL;
+                    }
                     self.open_data_stage();
                 }
             }
@@ -926,6 +934,16 @@ impl UsbOtg {
         if !self.ep0_stalled() {
             return false;
         }
+        // A status-stage STALL only re-arms EP0 for the next SETUP. It is
+        // not a protocol stall of a request that is idle, waiting to be
+        // sent, or already on the wire — including an optional string
+        // descriptor. USB 2.0 §8.5.3.4: the SETUP token itself clears it.
+        if matches!(
+            self.ctrl,
+            Ctrl::Idle | Ctrl::NeedSetup(_) | Ctrl::SetupSent(_)
+        ) {
+            return false;
+        }
         if !matches!(self.current, Some(Step::StrDesc(_))) {
             return false;
         }
@@ -972,15 +990,16 @@ impl UsbOtg {
         // The count stays 1..=3 while NAK is set and EPENA is clear. Each
         // delivered SETUP consumes one count so the host waits until the
         // guest programs the field again.
-        if self.ep0_stalled()
-            || self.stupcnt0() == 0
-            || !self.rx_q.is_empty()
-            || self.active.is_some()
-        {
+        //
+        // STALL does not block the token. Delivering SETUP clears both
+        // DIEPCTL0.STALL and DOEPCTL0.STALL (USB 2.0 §8.5.3.4, DWC2 EP0).
+        if self.stupcnt0() == 0 || !self.rx_q.is_empty() || self.active.is_some() {
             return false;
         }
         let raw = pkt.bytes();
         self.ctrl = Ctrl::SetupSent(pkt);
+        self.diepctl[0] &= !STALL;
+        self.doepctl[0] &= !STALL;
         self.enqueue(0, PKT_SETUP, &raw);
         self.enqueue(0, PKT_SETUP_COMP, &[]);
         self.set_stupcnt0(self.stupcnt0() - 1);
@@ -1449,6 +1468,46 @@ mod tests {
     }
 
     #[test]
+    fn status_stage_stall_with_stupcnt_rearm_still_enumerates() {
+        let mut usb = dev(0);
+        let mut fw = Firmware::new();
+        fw.stall_on_status = true;
+        connect(&mut usb);
+        assert!(
+            fw.service_until(&mut usb, 512),
+            "status-stage EP0 STALL must not block CDC enumeration"
+        );
+        assert!(usb.ready());
+        let map = usb.cdc_map().expect("cdc map");
+        assert_eq!(map.bulk_in, 2);
+        assert_eq!(map.bulk_out, 3);
+        assert_eq!(map.ep0_mps, 64);
+        assert_eq!(map.i_product, 2);
+        assert!(fw.saw_string, "the string SETUP must be delivered");
+        assert!(
+            fw.string_setup_clear,
+            "SETUP completion clears STALL before the string data stage"
+        );
+        assert!(
+            fw.string_finished,
+            "a leftover status STALL must not skip the string descriptor"
+        );
+        assert!(!fw.stalled_string);
+        assert!(
+            fw.out_status_stalls > 0,
+            "StatusOut sets DOEPCTL0.STALL and rearms STUPCNT"
+        );
+        assert!(
+            fw.in_status_stalls > 0,
+            "StatusIn sets DIEPCTL0.STALL and rearms STUPCNT"
+        );
+        assert_eq!(fw.address, 7);
+        assert_eq!(fw.configured, 3);
+        assert_eq!(fw.line_coding, line_coding());
+        assert_eq!(fw.control_line, 0x0003);
+    }
+
+    #[test]
     fn bulk_out_waits_for_epena_and_bulk_in_drains() {
         let mut idle = dev(0);
         assert!(
@@ -1574,6 +1633,11 @@ mod tests {
         need_status_in: bool,
         after_zlp_arm: bool,
         stalled: bool,
+        stall_on_status: bool,
+        out_status_stalls: usize,
+        in_status_stalls: usize,
+        string_finished: bool,
+        string_setup_clear: bool,
         saw_string: bool,
         stalled_string: bool,
         address: u16,
@@ -1598,6 +1662,11 @@ mod tests {
                 need_status_in: false,
                 after_zlp_arm: false,
                 stalled: false,
+                stall_on_status: false,
+                out_status_stalls: 0,
+                in_status_stalls: 0,
+                string_finished: false,
+                string_setup_clear: false,
                 saw_string: false,
                 stalled_string: false,
                 address: 0,
@@ -1636,8 +1705,23 @@ mod tests {
                 wr(usb, GINTSTS, ENUMDNE);
                 return;
             }
+            // A status-stage STALL is written from the endpoint interrupt,
+            // which runs before a SETUP already queued by that completion
+            // is popped.
+            if self.stall_on_status && pending & (OEPINT | IEPINT) != 0 {
+                if pending & OEPINT != 0 {
+                    self.on_out(usb);
+                } else {
+                    self.on_in(usb);
+                }
+                return;
+            }
             if pending & RXFLVL != 0 {
-                self.pull(usb);
+                if self.stall_on_status {
+                    self.pull_one(usb);
+                } else {
+                    self.pull(usb);
+                }
                 return;
             }
             if pending & OEPINT != 0 {
@@ -1651,25 +1735,35 @@ mod tests {
 
         fn pull(&mut self, usb: &mut UsbOtg) {
             while rd(usb, GINTSTS) & RXFLVL != 0 {
-                let status = rd(usb, GRXSTSP);
-                let ep = (status & 0xF) as usize;
-                let bcnt = ((status >> 4) & 0x7FF) as usize;
-                let kind = ((status >> 17) & 0xF) as u8;
-                if kind == PKT_SETUP || kind == PKT_OUT {
-                    let mut data = Vec::new();
-                    let mut left = bcnt;
-                    while left > 0 {
-                        let word = rd(usb, 0x1000 + (ep as u32) * 0x1000);
-                        let n = left.min(4);
-                        data.extend_from_slice(&word.to_le_bytes()[..n]);
-                        left -= n;
-                    }
-                    if kind == PKT_SETUP {
-                        self.setup = data;
-                        self.saw_setup = true;
-                    } else {
-                        self.out_buf.extend(data);
-                    }
+                self.take_rx(usb);
+            }
+        }
+
+        fn pull_one(&mut self, usb: &mut UsbOtg) {
+            if rd(usb, GINTSTS) & RXFLVL != 0 {
+                self.take_rx(usb);
+            }
+        }
+
+        fn take_rx(&mut self, usb: &mut UsbOtg) {
+            let status = rd(usb, GRXSTSP);
+            let ep = (status & 0xF) as usize;
+            let bcnt = ((status >> 4) & 0x7FF) as usize;
+            let kind = ((status >> 17) & 0xF) as u8;
+            if kind == PKT_SETUP || kind == PKT_OUT {
+                let mut data = Vec::new();
+                let mut left = bcnt;
+                while left > 0 {
+                    let word = rd(usb, 0x1000 + (ep as u32) * 0x1000);
+                    let n = left.min(4);
+                    data.extend_from_slice(&word.to_le_bytes()[..n]);
+                    left -= n;
+                }
+                if kind == PKT_SETUP {
+                    self.setup = data;
+                    self.saw_setup = true;
+                } else {
+                    self.out_buf.extend(data);
                 }
             }
         }
@@ -1678,6 +1772,21 @@ mod tests {
             let pending = rd(usb, 0xB08);
             if pending & STUP != 0 {
                 wr(usb, 0xB08, STUP);
+                if self.stall_on_status {
+                    assert_eq!(
+                        rd(usb, 0x900) & STALL,
+                        0,
+                        "SETUP completion clears DIEPCTL0.STALL"
+                    );
+                    assert_eq!(
+                        rd(usb, 0xB00) & STALL,
+                        0,
+                        "SETUP completion clears DOEPCTL0.STALL"
+                    );
+                    if self.setup_is_string() {
+                        self.string_setup_clear = true;
+                    }
+                }
                 if self.saw_setup {
                     self.saw_setup = false;
                     self.dispatch(usb);
@@ -1692,8 +1801,15 @@ mod tests {
                     self.send_in(usb, 0, &[]);
                     self.after_zlp_arm = true;
                 } else {
+                    if self.setup_is_string() {
+                        self.string_finished = true;
+                    }
                     self.out_buf.clear();
-                    self.arm_setup(usb);
+                    if self.stall_on_status {
+                        self.stall_after_status_out(usb);
+                    } else {
+                        self.arm_setup(usb);
+                    }
                 }
             }
         }
@@ -1717,7 +1833,11 @@ mod tests {
                 }
                 if ep == 0 && self.after_zlp_arm {
                     self.after_zlp_arm = false;
-                    self.arm_setup(usb);
+                    if self.stall_on_status {
+                        self.stall_after_status_in(usb);
+                    } else {
+                        self.arm_setup(usb);
+                    }
                     return;
                 }
             }
@@ -1734,10 +1854,15 @@ mod tests {
             let length = u16::from_le_bytes([self.setup[6], self.setup[7]]);
             if bm == 0x80 && req == GET_DESCRIPTOR && value >> 8 == 3 {
                 self.saw_string = true;
-                self.stalled_string = true;
-                self.stalled = true;
-                wr(usb, 0x900, STALL | USBAEP);
-                wr(usb, 0xB00, STALL | USBAEP);
+                if self.stall_on_status {
+                    self.need_status_out = true;
+                    self.send_in(usb, 0, &string_descriptor());
+                } else {
+                    self.stalled_string = true;
+                    self.stalled = true;
+                    wr(usb, 0x900, STALL | USBAEP);
+                    wr(usb, 0xB00, STALL | USBAEP);
+                }
                 return;
             }
             if bm & 0x80 != 0 && length > 0 {
@@ -1791,11 +1916,15 @@ mod tests {
                 0x900 + (ep as u32) * 0x20 + 0x10,
                 (n as u32) | (pktcnt << 19),
             );
-            wr(
-                usb,
-                0x900 + (ep as u32) * 0x20,
-                EPENA | CNAK | USBAEP | (mps as u32),
-            );
+            let ctl = 0x900 + (ep as u32) * 0x20;
+            let arm = EPENA | CNAK | USBAEP | (mps as u32);
+            if self.stall_on_status && ep == 0 {
+                // Read-modify-write keeps STALL when the SETUP did not clear it.
+                let old = rd(usb, ctl);
+                wr(usb, ctl, old | arm);
+            } else {
+                wr(usb, ctl, arm);
+            }
             if n == 0 {
                 self.in_left.clear();
                 self.in_ep = ep;
@@ -1819,8 +1948,34 @@ mod tests {
 
         fn arm_out(&mut self, usb: &mut UsbOtg, ep: u32, len: u32) {
             wr(usb, 0xB00 + ep * 0x20 + 0x10, len | (1 << 19));
-            wr(usb, 0xB00 + ep * 0x20, EPENA | CNAK | USBAEP);
+            let ctl = 0xB00 + ep * 0x20;
+            if self.stall_on_status && ep == 0 {
+                let old = rd(usb, ctl);
+                wr(usb, ctl, old | EPENA | CNAK | USBAEP);
+            } else {
+                wr(usb, ctl, EPENA | CNAK | USBAEP);
+            }
         }
+
+        fn stall_after_status_out(&mut self, usb: &mut UsbOtg) {
+            self.out_status_stalls += 1;
+            wr(usb, 0xB10, 8 | (1 << 19) | (3 << 29));
+            wr(usb, 0xB00, STALL | USBAEP);
+        }
+
+        fn stall_after_status_in(&mut self, usb: &mut UsbOtg) {
+            self.in_status_stalls += 1;
+            wr(usb, 0xB10, 8 | (1 << 19) | (3 << 29));
+            wr(usb, 0x900, STALL | USBAEP);
+        }
+
+        fn setup_is_string(&self) -> bool {
+            self.setup.len() >= 4 && self.setup[1] == GET_DESCRIPTOR && self.setup[3] == 3
+        }
+    }
+
+    fn string_descriptor() -> Vec<u8> {
+        vec![6, 3, b'A', 0, b'B', 0]
     }
 
     fn value_is_config(setup: &[u8]) -> bool {
@@ -1904,5 +2059,106 @@ mod tests {
         assert!(usb.kick_setup(), "programming STUPCNT arms SETUP again");
         assert_eq!(usb.stupcnt0(), 0);
         assert_eq!(usb.rx_q.len(), 2);
+    }
+
+    #[test]
+    fn protocol_stall_skips_string_but_status_stall_does_not() {
+        let mut usb = dev(0);
+        usb.link = Link::Run;
+        usb.diepctl[0] = USBAEP | NAKSTS | STALL;
+        usb.doepctl[0] = USBAEP | NAKSTS | STALL;
+        usb.set_stupcnt0(3);
+        let string = setup(0x80, GET_DESCRIPTOR, STR_DESC | 2, 0x0409, 64);
+        usb.current = Some(Step::StrDesc(2));
+        usb.ctrl = Ctrl::NeedSetup(string);
+        assert!(usb.ep0_stalled());
+        assert!(
+            !usb.observe_stall(),
+            "STALL while the SETUP is not yet sent is not a protocol stall"
+        );
+        assert!(usb.kick_setup(), "EP0 STALL does not block SETUP");
+        assert_eq!(usb.diepctl[0] & STALL, 0);
+        assert_eq!(usb.doepctl[0] & STALL, 0);
+        assert!(matches!(usb.ctrl, Ctrl::SetupSent(_)));
+        assert_eq!(usb.current, Some(Step::StrDesc(2)));
+
+        // Status ISR sets STALL again after the SETUP was queued.
+        usb.diepctl[0] |= STALL;
+        usb.doepctl[0] |= STALL;
+        assert!(!usb.observe_stall());
+        assert_eq!(usb.current, Some(Step::StrDesc(2)));
+        usb.ctrl = Ctrl::Idle;
+        assert!(!usb.observe_stall());
+        usb.ctrl = Ctrl::SetupSent(string);
+
+        let setup_word = usb.pop_rx();
+        assert_eq!((setup_word >> 17) & 0xF, u32::from(PKT_SETUP));
+        assert_ne!(usb.diepctl[0] & STALL, 0);
+        assert_ne!(usb.doepctl[0] & STALL, 0);
+        let comp = usb.pop_rx();
+        assert_eq!((comp >> 17) & 0xF, u32::from(PKT_SETUP_COMP));
+        assert_eq!(
+            usb.diepctl[0] & STALL,
+            0,
+            "SETUP completion clears DIEPCTL0.STALL"
+        );
+        assert_eq!(
+            usb.doepctl[0] & STALL,
+            0,
+            "SETUP completion clears DOEPCTL0.STALL"
+        );
+        assert!(matches!(usb.ctrl, Ctrl::DataIn { .. }));
+        assert_eq!(usb.current, Some(Step::StrDesc(2)));
+
+        usb.current = Some(Step::DevDesc(18));
+        usb.diepctl[0] |= STALL;
+        assert!(
+            !usb.observe_stall(),
+            "a data-phase STALL of any other request is not a skipped string"
+        );
+        usb.diepctl[0] &= !STALL;
+
+        usb.current = Some(Step::StrDesc(2));
+        usb.ctrl = Ctrl::DataIn {
+            length: 64,
+            got: Vec::new(),
+        };
+        usb.diepctl[0] |= STALL;
+        usb.steps.push_back(Step::SetCfg);
+        usb.set_stupcnt0(1);
+        assert!(usb.progress(), "data-phase protocol STALL skips the string");
+        assert_eq!(usb.current, None);
+        assert_eq!(usb.ctrl, Ctrl::Idle);
+        assert!(
+            usb.progress(),
+            "enumeration continues with the next request"
+        );
+        assert_eq!(usb.current, Some(Step::SetCfg));
+        assert!(matches!(usb.ctrl, Ctrl::SetupSent(_)));
+        assert_eq!(usb.diepctl[0] & STALL, 0);
+
+        usb.current = Some(Step::StrDesc(2));
+        usb.ctrl = Ctrl::StatusOut { inflight: true };
+        usb.doepctl[0] |= STALL;
+        assert!(
+            usb.observe_stall(),
+            "status-phase protocol STALL skips the string"
+        );
+        assert_eq!(usb.ctrl, Ctrl::Idle);
+
+        usb.current = Some(Step::StrDesc(2));
+        usb.ctrl = Ctrl::StatusIn;
+        usb.diepctl[0] |= STALL;
+        assert!(usb.observe_stall());
+
+        usb.current = Some(Step::StrDesc(2));
+        usb.ctrl = Ctrl::DataOut {
+            payload: vec![1, 2, 3, 4, 5, 6, 7],
+            sent: 0,
+            inflight: false,
+        };
+        usb.doepctl[0] |= STALL;
+        assert!(usb.observe_stall());
+        assert_eq!(usb.current, None);
     }
 }
