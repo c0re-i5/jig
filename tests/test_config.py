@@ -300,3 +300,64 @@ def test_fuzz_protocol_accepts_the_framing_modes():
                 }
             )
         )
+
+
+def test_usb_cdc_fuzz_mode_names_a_device():
+    config = parse_config(
+        {
+            "name": "cdc",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "fuzz": {
+                "mode": "usb_cdc",
+                "peripheral": "otg_hs",
+                "usb_cdc": {"max_size": 32, "newline": True},
+            },
+            "devices": [
+                {"name": "console", "kind": "usb_cdc", "peripheral": "otg_fs"},
+                {"name": "late", "kind": "usb_cdc", "peripheral": "otg_hs", "connect_after_us": 0},
+            ],
+        }
+    )
+    assert config.fuzz is not None
+    assert config.fuzz.mode == "usb_cdc"
+    assert config.fuzz.peripheral == "otg_hs"
+    assert config.fuzz.usb_max == 32
+    assert config.fuzz.usb_newline is True
+    assert config.fuzz.hang_on_limit is False
+    first = parse_config(
+        {
+            "name": "cdc",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "fuzz": {"mode": "usb_cdc"},
+            "devices": [
+                {"name": "console", "kind": "usb_cdc", "peripheral": "otg_fs"},
+            ],
+        }
+    )
+    assert first.fuzz is not None
+    assert first.fuzz.peripheral is None
+    assert first.fuzz.usb_max == 4096
+    assert first.fuzz.usb_newline is False
+    with pytest.raises(ConfigError, match="kind usb_cdc"):
+        parse_config(
+            {
+                "name": "bare",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "fuzz": {"mode": "usb_cdc"},
+            }
+        )
+    with pytest.raises(ConfigError, match="does not match a usb_cdc device"):
+        parse_config(
+            {
+                "name": "cdc",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "fuzz": {"mode": "usb_cdc", "peripheral": "nope"},
+                "devices": [
+                    {"name": "console", "kind": "usb_cdc", "peripheral": "otg_fs"},
+                ],
+            }
+        )

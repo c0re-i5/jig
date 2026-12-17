@@ -176,6 +176,7 @@ impl Guest {
             irq_gate: 0,
             irq_note: 0,
             poll: 0,
+            flush: 0,
             user,
         };
         let bind = JigBind {

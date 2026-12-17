@@ -50,6 +50,8 @@ pub struct Cbs {
     pub irq_gate: u64,
     pub irq_note: u64,
     pub poll: u64,
+    /// `fn(*mut uc)` that flushes the CPU TLB. Zero leaves reads as they are.
+    pub flush: u64,
     pub user: *mut c_void,
 }
 
@@ -503,6 +505,7 @@ impl Engine {
                 irq_gate: 0,
                 irq_note: 0,
                 poll: 0,
+                flush: 0,
                 user: std::ptr::null_mut(),
             },
             uc: 0,
@@ -3661,6 +3664,25 @@ impl Engine {
         }
     }
 
+    fn usb_covers(&self, addr: u32) -> bool {
+        self.devs.iter().any(|dev| match dev {
+            Dev::Usb(usb) => {
+                let base = usb.base();
+                addr >= base && addr < base.wrapping_add(usb.size())
+            }
+            _ => false,
+        })
+    }
+
+    fn flush_tlb(&self) {
+        if self.cbs.flush == 0 || self.uc == 0 {
+            return;
+        }
+        let flush: unsafe extern "C" fn(*mut c_void) =
+            unsafe { std::mem::transmute(self.cbs.flush) };
+        unsafe { flush(self.uc as *mut c_void) };
+    }
+
     fn dev_read(&mut self, addr: u32, size: u32) -> Option<u32> {
         if self.in_bitband(addr) {
             let (byte, bit) = self.bitband_locate(addr, size)?;
@@ -6182,6 +6204,11 @@ extern "C" fn on_read(_uc: *mut c_void, _access: i32, address: u64, size: i32, _
         unsafe {
             (*eng).trace_rw(false, addr, size, value);
             (*eng).mem_store_value(addr, size, value);
+            // The load uses the bytes published above. A stale TLB entry
+            // would keep the previous value, so USB reads drop it.
+            if (*eng).usb_covers(addr) {
+                (*eng).flush_tlb();
+            }
         }
         if let Some(index) = note {
             unsafe { (*eng).call_uart(index) };

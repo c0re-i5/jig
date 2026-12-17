@@ -242,6 +242,11 @@ class FuzzHarness:
                 self.machine.write_mmio(address, value, size)
         elif self.config.mode == "uart":
             self._apply_uart(blob)
+        elif self.config.mode == "usb_cdc":
+            raise ConfigError(
+                "fuzz.mode usb_cdc delivers bulk OUT from the Rust runner; "
+                "this harness has no USB CDC transport"
+            )
         else:
             raise ConfigError(f"unknown fuzz mode {self.config.mode!r}")
         # The same testcase feeds data-class MMIO reads. Each data register

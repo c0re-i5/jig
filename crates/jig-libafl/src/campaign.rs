@@ -121,6 +121,13 @@ struct GuestSnap {
     fpu: FpuState,
 }
 
+/// One writable RAM window captured at the checkpoint. Dirty granules are
+/// copied back from `bytes` on each restore; a miss rewrites the whole window.
+struct SavedRam {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
 pub struct Campaign {
     uc: *mut c_void,
     eng: Box<Engine>,
@@ -128,12 +135,17 @@ pub struct Campaign {
     gate: StepGate,
     host: Box<Host>,
     edges: Box<[u8; MAP_SIZE]>,
-    baseline: Vec<u8>,
+    rams: Vec<SavedRam>,
     sram_base: u32,
     snap: GuestSnap,
     kinds: Vec<DevKind>,
     uart: Option<u32>,
     uart_max: usize,
+    /// Ordinal passed to `usb_cdc_ready` / `usb_cdc_push_out` / `usb_cdc_drain_in`.
+    usb: Option<u32>,
+    usb_name: String,
+    usb_max: usize,
+    usb_newline: bool,
     exec_max: u64,
     exec_timeout_ms: u64,
     exec_idle: Option<u64>,
@@ -224,6 +236,7 @@ impl Campaign {
         let host_ptr = host.as_mut() as *mut Host;
         eng.cbs.slow = fn_addr(on_slow as *const ());
         eng.cbs.mmio = fn_addr(on_mmio as *const ());
+        eng.cbs.flush = fn_addr(flush_tlb as *const ());
         eng.cbs.user = host_ptr as *mut c_void;
         eng.hostless = true;
         eng.halt_bkpt = config.run.halt_on_bkpt;
@@ -255,8 +268,16 @@ impl Campaign {
             .iter()
             .find(|r| r.name == "sram")
             .ok_or("chip map has no sram")?;
-        let mut baseline = vec![0u8; sram.size as usize];
-        let (uart, kinds) = claim(&mut eng, config, &mut baseline)?;
+        let Claimed { uart, kinds, usbs } = claim(&mut eng, config)?;
+        let rams = config
+            .memory
+            .iter()
+            .filter(|region| region.save)
+            .map(|region| SavedRam {
+                base: region.base,
+                bytes: vec![0u8; region.size as usize],
+            })
+            .collect();
         if !eng.install_block(unicorn_ffi::UC_HOOK_BLOCK) {
             unsafe { uc_close(uc) };
             return Err("uc_hook_add rejected the block hook".to_string());
@@ -315,13 +336,40 @@ impl Campaign {
                 Vec::new(),
             ),
         };
-        let uart_index = match (fuzz.map(|f| f.mode.as_str()), uart) {
-            (Some("uart"), Some(index)) => Some(index),
-            (Some("uart"), None) => {
-                unsafe { uc_close(uc) };
-                return Err("fuzz.uart does not name a USART on this chip".to_string());
+        let mode_name = fuzz.map(|item| item.mode.as_str());
+        let (uart_index, usb_index, usb_name, usb_max, usb_newline) = match mode_name {
+            Some("uart") => {
+                let Some(index) = uart else {
+                    unsafe { uc_close(uc) };
+                    return Err("fuzz.uart does not name a USART on this chip".to_string());
+                };
+                (Some(index), None, String::new(), 0, false)
             }
-            _ => uart,
+            Some("usb_cdc") => {
+                let fuzz = fuzz.expect("usb_cdc mode has a fuzz section");
+                let dev = match crate::config::usb_cdc_device(fuzz, &config.devices) {
+                    Ok(dev) => dev,
+                    Err(err) => {
+                        unsafe { uc_close(uc) };
+                        return Err(err);
+                    }
+                };
+                let Some(ordinal) = usbs.iter().position(|name| name == &dev.peripheral) else {
+                    unsafe { uc_close(uc) };
+                    return Err(format!(
+                        "fuzz.mode usb_cdc device {} is not attached to a USB OTG peripheral",
+                        dev.name
+                    ));
+                };
+                (
+                    None,
+                    Some(ordinal as u32),
+                    dev.peripheral.clone(),
+                    fuzz.usb_max.unwrap_or(4096),
+                    fuzz.usb_newline,
+                )
+            }
+            _ => (uart, None, String::new(), 0, false),
         };
         boot_cpu(uc, config)?;
         let vtor = config.boot.vector_base & 0xFFFF_FF80;
@@ -338,7 +386,7 @@ impl Campaign {
             gate,
             host,
             edges: Box::new([0; MAP_SIZE]),
-            baseline,
+            rams,
             sram_base: sram.base,
             snap: GuestSnap {
                 regs: Vec::new(),
@@ -350,6 +398,10 @@ impl Campaign {
             kinds,
             uart: uart_index,
             uart_max,
+            usb: usb_index,
+            usb_name,
+            usb_max,
+            usb_newline,
             exec_max,
             exec_timeout_ms,
             exec_idle,
@@ -411,6 +463,11 @@ impl Campaign {
                 }
                 stop
             }
+            _ if campaign.usb.is_some() => {
+                let cap = config.run.max_instructions.max(0) as u64;
+                let timeout = config.run.timeout_ms.max(0) as u64;
+                campaign.boot_until_usb(cap, timeout)?
+            }
             _ => RunStop {
                 status: "boot".into(),
                 detail: String::new(),
@@ -429,6 +486,19 @@ impl Campaign {
                 stop.detail,
                 fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
             ));
+        }
+        if let Some(index) = campaign.usb {
+            if !campaign.eng.usb_cdc_ready(index as usize) {
+                return Err(format!(
+                    "usb cdc on {} was not ready at the checkpoint after {} instructions ({status}: {detail})",
+                    campaign.usb_name,
+                    stop.instructions,
+                    status = stop.status,
+                    detail = stop.detail
+                ));
+            }
+            // Enumeration replies are not part of the next testcase.
+            let _ = campaign.eng.usb_cdc_drain_in(index as usize);
         }
         campaign.capture()?;
         campaign.eng.irq_finish(stop.status == "fault");
@@ -491,13 +561,25 @@ impl Campaign {
                 return Err("load_usart rejected the seed".to_string());
             }
         }
+        if let Some(index) = self.usb {
+            let framed = frame_usb(input, self.usb_max, self.usb_newline);
+            if !self.eng.usb_cdc_push_out(index as usize, &framed) {
+                return Err(format!(
+                    "usb cdc on {} rejected the input; the host is not ready",
+                    self.usb_name
+                ));
+            }
+        }
         let idle = self.exec_idle;
         let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle)?;
         self.eng.irq_finish(stop.status == "fault");
-        let tx = self
-            .uart
-            .map(|index| copy_queue(&self.eng, index, true))
-            .unwrap_or_default();
+        let tx = if let Some(index) = self.usb {
+            self.eng.usb_cdc_drain_in(index as usize)
+        } else {
+            self.uart
+                .map(|index| copy_queue(&self.eng, index, true))
+                .unwrap_or_default()
+        };
         let status =
             if stop.status == "fault" || self.crash_pcs.iter().any(|pc| pc & !1 == stop.pc & !1) {
                 "fault".to_string()
@@ -562,6 +644,12 @@ impl Campaign {
 
     pub fn sysclk(&self) -> u32 {
         self.eng.sysclk()
+    }
+
+    /// True after the CDC host has finished enumeration on the fuzz target.
+    pub fn usb_cdc_ready(&self) -> bool {
+        self.usb
+            .is_some_and(|index| self.eng.usb_cdc_ready(index as usize))
     }
 
     pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
@@ -731,11 +819,94 @@ impl Campaign {
         })
     }
 
+    /// Run until `usb_cdc_ready` or the boot instruction / timeout limit.
+    fn boot_until_usb(&mut self, cap: u64, timeout_ms: u64) -> Result<RunStop, String> {
+        let index = self.usb.ok_or("usb cdc boot needs a target")? as usize;
+        let mut total = 0u64;
+        let mut fallbacks = Vec::new();
+        let mut slow = 0u64;
+        let started = Instant::now();
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let chunk = 4096u64;
+        loop {
+            if self.eng.usb_cdc_ready(index) {
+                self.host.fallbacks = fallbacks;
+                self.host.slow = slow;
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                return Ok(RunStop {
+                    status: "boot".into(),
+                    detail: String::new(),
+                    instructions: total,
+                    pc,
+                });
+            }
+            if cap != 0 && total >= cap {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0);
+                return Err(format!(
+                    "usb cdc on {} was not ready before the boot limit of {cap} instructions (pc {pc:#x})",
+                    self.usb_name
+                ));
+            }
+            if timeout_ms != 0 && started.elapsed() >= timeout {
+                return Err(format!(
+                    "usb cdc on {} was not ready before the boot timeout of {timeout_ms} ms ({total} instructions)",
+                    self.usb_name
+                ));
+            }
+            let step = if cap == 0 {
+                chunk
+            } else {
+                chunk.min(cap - total).max(1)
+            };
+            let remain_ms = if timeout_ms == 0 {
+                0
+            } else {
+                timeout.saturating_sub(started.elapsed()).as_millis().max(1) as u64
+            };
+            let stop = self.execute(step, remain_ms, None)?;
+            total = total.saturating_add(stop.instructions);
+            fallbacks.extend(self.host.fallbacks.iter().copied());
+            slow = slow.saturating_add(self.host.slow);
+            if self.eng.usb_cdc_ready(index) {
+                continue;
+            }
+            if stop.status == "fault" {
+                return Err(format!(
+                    "usb cdc on {} faulted before the host was ready after {total} instructions: {}",
+                    self.usb_name, stop.detail
+                ));
+            }
+            if stop.status == "timeout" {
+                return Err(format!(
+                    "usb cdc on {} was not ready before the boot timeout of {timeout_ms} ms ({total} instructions)",
+                    self.usb_name
+                ));
+            }
+            if stop.status == "halted" {
+                return Err(format!(
+                    "usb cdc on {} halted before the host was ready after {total} instructions: {}",
+                    self.usb_name, stop.detail
+                ));
+            }
+            if stop.instructions == 0 {
+                return Err(format!(
+                    "usb cdc on {} made no progress and the host is not ready",
+                    self.usb_name
+                ));
+            }
+        }
+    }
+
     fn capture(&mut self) -> Result<(), String> {
-        read_mem(self.uc, self.sram_base, &mut self.baseline)?;
-        let baseline = self.baseline.as_ptr() as u64;
-        self.eng.set_baseline(self.sram_base, baseline);
+        for ram in &mut self.rams {
+            read_mem(self.uc, ram.base, &mut ram.bytes)?;
+            let baseline = ram.bytes.as_ptr() as u64;
+            self.eng.set_baseline(ram.base, baseline);
+        }
         self.snap.regs = read_regs(self.uc)?;
+        if self.fpu != 0 {
+            self.snap.regs.extend(read_fpu_regs(self.uc)?);
+        }
         self.eng.store_nvic(&mut self.snap.nvic);
         let mut cpu = zero_cpu();
         self.eng.store_cpu(&mut cpu);
@@ -749,11 +920,12 @@ impl Campaign {
         for &(reg, value) in &self.snap.regs {
             write_reg(self.uc, reg, value)?;
         }
-        if !self.eng.restore_dirty(self.sram_base) {
-            write_mem(self.uc, self.sram_base, &self.baseline)?;
-            self.eng
-                .mark_dirty(self.sram_base, self.baseline.len() as u32);
-            self.eng.restore_dirty(self.sram_base);
+        for ram in &self.rams {
+            if !self.eng.restore_dirty(ram.base) {
+                write_mem(self.uc, ram.base, &ram.bytes)?;
+                self.eng.mark_dirty(ram.base, ram.bytes.len() as u32);
+                let _ = self.eng.restore_dirty(ram.base);
+            }
         }
         self.eng.load_nvic(&self.snap.nvic);
         self.eng.load_fpu(&self.snap.fpu);
@@ -779,14 +951,17 @@ struct RunStop {
     pc: u32,
 }
 
-fn claim(
-    eng: &mut Engine,
-    config: &MachineConfig,
-    baseline: &mut [u8],
-) -> Result<(Option<u32>, Vec<DevKind>), String> {
+struct Claimed {
+    uart: Option<u32>,
+    kinds: Vec<DevKind>,
+    usbs: Vec<String>,
+}
+
+fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
     let mut uart_index = None;
     let want = config.fuzz.as_ref().and_then(|f| f.uart_name.clone());
     let mut uarts = Vec::new();
+    let mut usbs = Vec::new();
     let mut kinds = Vec::new();
     let mut note = |index: usize, kind: DevKind| {
         assert_eq!(index, kinds.len(), "device index drifted");
@@ -970,6 +1145,7 @@ fn claim(
                     .add_usb(region.base, region.size, irq, connect)
                     .ok_or_else(|| format!("add_usb rejected {}", region.name))?;
                 note(index, DevKind::Usb);
+                usbs.push(region.name.clone());
             }
             Some("stm32_adc") => {
                 let channels = adc_pairs(region);
@@ -1011,10 +1187,6 @@ fn claim(
             if !eng.install_dirty(region.base, region.size, unicorn_ffi::UC_HOOK_MEM_WRITE) {
                 return Err(format!("dirty hook rejected {}", region.name));
             }
-            if region.name == "sram" && baseline.len() == region.size as usize {
-                let ptr = baseline.as_ptr() as u64;
-                eng.set_baseline(region.base, ptr);
-            }
         }
         if region.peripheral.is_none() && region.perms.contains('x') && !region.perms.contains('w')
         {
@@ -1029,7 +1201,28 @@ fn claim(
             uart_index = uarts.iter().find(|(n, _)| n == &name).map(|(_, i)| *i);
         }
     }
-    Ok((uart_index, kinds))
+    Ok(Claimed {
+        uart: uart_index,
+        kinds,
+        usbs,
+    })
+}
+
+/// Clip a USB CDC testcase. Newline framing appends `\n` unless the bytes
+/// already end in `\n` or `\r`, matching a line-oriented serial feed. Raw
+/// bytes are the default.
+fn frame_usb(input: &[u8], max: usize, newline: bool) -> Vec<u8> {
+    let mut out = input.to_vec();
+    if newline {
+        match out.last() {
+            Some(byte) if *byte == b'\n' || *byte == b'\r' => {}
+            _ => out.push(b'\n'),
+        }
+    }
+    if max > 0 && out.len() > max {
+        out.truncate(max);
+    }
+    out
 }
 
 /// Sticky USART words. Python `_parse_control_offsets` keeps `control_offsets`
@@ -1671,6 +1864,19 @@ fn flag(map: &BTreeMap<String, Value>, key: &str) -> bool {
     matches!(map.get(key), Some(Value::Bool(true)))
 }
 
+fn read_fpu_regs(uc: *mut c_void) -> Result<Vec<(u32, u64)>, String> {
+    let mut regs = Vec::with_capacity(33);
+    regs.push((
+        unicorn_ffi::UC_ARM_REG_FPSCR,
+        read_reg(uc, unicorn_ffi::UC_ARM_REG_FPSCR)?,
+    ));
+    for index in 0..32 {
+        let id = unicorn_ffi::UC_ARM_REG_S0 + index;
+        regs.push((id, read_reg(uc, id)?));
+    }
+    Ok(regs)
+}
+
 fn read_regs(uc: *mut c_void) -> Result<Vec<(u32, u64)>, String> {
     let mut regs = Vec::new();
     for index in 0..13 {
@@ -1750,6 +1956,10 @@ fn edge_count(map: &[u8]) -> usize {
         .enumerate()
         .filter(|(index, slot)| **slot != 0 && !(*index == 0 && **slot == 1))
         .count()
+}
+
+extern "C" fn flush_tlb(uc: *mut c_void) {
+    unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_flush_tlb()) };
 }
 
 extern "C" fn on_slow(addr: u64, size: u32, user: *mut c_void) {
@@ -1896,8 +2106,7 @@ devices:
             reg_control: 0,
             reg_r0: 0,
         });
-        let mut baseline = Vec::new();
-        let (_uart, kinds) = claim(&mut eng, &cfg, &mut baseline).expect("claim");
+        let Claimed { kinds, .. } = claim(&mut eng, &cfg).expect("claim");
         assert!(kinds.iter().any(|kind| matches!(kind, DevKind::Spi)));
         assert!(kinds.iter().any(|kind| matches!(kind, DevKind::I2c)));
         assert!(kinds.iter().any(|kind| matches!(kind, DevKind::AdcF4)));
@@ -1983,9 +2192,9 @@ devices:
             reg_control: 0,
             reg_r0: 0,
         });
-        let mut baseline = Vec::new();
-        let (_uart, kinds) = claim(&mut eng, &cfg, &mut baseline).expect("claim");
+        let Claimed { kinds, usbs, .. } = claim(&mut eng, &cfg).expect("claim");
         assert!(kinds.iter().any(|kind| matches!(kind, DevKind::Usb)));
+        assert_eq!(usbs, vec!["otg_fs".to_string()]);
         assert_eq!(eng.on_mmio_read(0x5000_0040, 4), Some(0x4F54_281A));
         assert_eq!(eng.on_mmio_read(0x5002_0000, 4), Some(0));
         assert_ne!(eng.on_mmio_read(0x4004_0010, 4).unwrap() & (1 << 31), 0);
@@ -1996,5 +2205,16 @@ devices:
         restore_devices(&mut eng, &snap);
         assert_eq!(eng.on_mmio_read(0x5000_0008, 4), Some(0));
         assert!(!eng.usb_cdc_ready(0));
+    }
+
+    #[test]
+    fn usb_input_stays_raw_unless_a_newline_is_requested() {
+        assert_eq!(frame_usb(b"abc", 8, false), b"abc");
+        assert_eq!(frame_usb(b"abc", 2, false), b"ab");
+        assert_eq!(frame_usb(b"abc", 8, true), b"abc\n");
+        assert_eq!(frame_usb(b"abc\n", 8, true), b"abc\n");
+        assert_eq!(frame_usb(b"abc\r", 8, true), b"abc\r");
+        assert_eq!(frame_usb(b"", 8, true), b"\n");
+        assert_eq!(frame_usb(b"abcdef", 4, true), b"abcd");
     }
 }

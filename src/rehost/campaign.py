@@ -124,6 +124,8 @@ class Campaign:
             self.max_len = fuzz.buffer.max_size
         elif fuzz is not None and fuzz.mode == "uart" and fuzz.uart is not None:
             self.max_len = fuzz.uart.max_size
+        elif fuzz is not None and fuzz.mode == "usb_cdc":
+            self.max_len = fuzz.usb_max
         else:
             self.max_len = 4096
         self.machine = machine
@@ -207,6 +209,10 @@ class Campaign:
         if fuzz is not None and fuzz.mode == "uart":
             # A NUL is a poor serial seed. One newline is an empty line.
             return [b"\n"]
+        if fuzz is not None and fuzz.mode == "usb_cdc":
+            if fuzz.usb_newline:
+                return [b"\n"]
+            return [bytes(min(4, fuzz.usb_max))]
         width = 4
         if fuzz is not None and fuzz.buffer is not None:
             width = min(4, fuzz.buffer.max_size)
