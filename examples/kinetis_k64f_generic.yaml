@@ -1,0 +1,38 @@
+# Generic Kinetis K64 (MK64F12) board.
+#
+# The chip profile supplies 1 MiB of flash at 0x00000000, 256 KiB of SRAM at
+# 0x1FFF0000, both bit-band aliases, SIM, MCG, OSC, WDOG, PORTA–PORTE,
+# GPIOA–GPIOE, UART0–UART5, SysTick, and DWT. This file only names the part
+# and the pins the board wires.
+
+name: generic-k64f
+description: >
+  Kinetis K64 with the built-in chip model. Pins are the only board-specific
+  lines. mk64f12 is the same profile.
+arch: cortex-m
+chip: kinetis_k64f
+cpu: cortex-m4f
+
+load:
+  base: 0x00000000
+
+boot:
+  mode: vector
+  vector_base: 0x00000000
+
+clock:
+  virtual_us: false
+
+pins:
+  - {name: led, port: B, pin: 22, level: 1}
+
+run:
+  execution: block
+  timeout_ms: 2000
+  max_instructions: 2000000
+  halt_on_bkpt: true
+  trace_limit: 64
+
+poll:
+  enabled: true
+  threshold: 8

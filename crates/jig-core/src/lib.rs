@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-//! Native Cortex-M block hook and STM32F1/F4 MMIO for Jig.
+//! Native Cortex-M block hook and STM32F1/F4 plus Kinetis K64 MMIO for Jig.
 //!
 //! Unicorn calls the hooks below directly. Straight-line blocks update
 //! coverage, clocks, and the instruction count here. Hot peripheral
@@ -11,6 +11,7 @@
 mod boot;
 mod engine;
 mod flashalias;
+mod kinetis;
 mod handshake;
 mod irqpolicy;
 mod mmio_trace;
@@ -18,6 +19,10 @@ mod poll;
 mod usb_otg;
 
 pub use boot::StepGate;
+pub use kinetis::{
+    pfsize as k64_pfsize, ramsize as k64_ramsize, K64Info, K64_GPIO, K64_MCG, K64_OSC, K64_PORT,
+    K64_SIM, K64_WDOG,
+};
 pub use engine::{
     BusSnap, Cbs, Engine, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA, F4_FLASH, F4_IWDG, F4_OTG,
     F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,

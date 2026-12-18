@@ -8,6 +8,7 @@
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
 use super::handshake::Handshake;
+use super::kinetis::{K64Block, K64Info};
 use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
@@ -147,6 +148,12 @@ struct Usart {
     due_steps: u32,
     due_cycles: u32,
     rx_polls: u32,
+    /// Control-word bits that mean the receiver is on. STM32 is `UE|RE`.
+    rx_on: u32,
+    /// Control-word bits that enable the RX interrupt. STM32 is `RXNEIE`.
+    rx_ie: u32,
+    /// When set, RX IRQ edges wait for `rx_ie` in the control word.
+    gate_rx: bool,
 }
 
 struct Gpio {
@@ -284,6 +291,7 @@ enum Dev {
     F4(F4Block),
     Bus(Handshake),
     Usb(UsbOtg),
+    K64(K64Block),
 }
 
 impl Dev {
@@ -302,6 +310,7 @@ impl Dev {
             Dev::F4(d) => (d.base, d.size),
             Dev::Bus(d) => (d.base, d.size),
             Dev::Usb(d) => (d.base(), d.size()),
+            Dev::K64(d) => d.base_size(),
         }
     }
 }
@@ -496,6 +505,8 @@ pub struct Engine {
     pub hostless: bool,
     /// BKPT (Unicorn vector 7) stops the run. `run.halt_on_bkpt`.
     pub halt_bkpt: bool,
+    /// SVC immediates retired as NOP. Bit `n` of word `n/64`.
+    svc_nop: [u64; 4],
     /// Why an interrupt hook or a halt address stopped the run. Empty otherwise.
     pub stop_detail: String,
     pub exc_entries: u64,
@@ -645,6 +656,7 @@ impl Engine {
             step_sample: false,
             hostless: false,
             halt_bkpt: true,
+            svc_nop: [0; 4],
             stop_detail: String::new(),
             exc_entries: 0,
             exc_returns: 0,
@@ -781,9 +793,35 @@ impl Engine {
             due_steps: 0,
             due_cycles: 0,
             rx_polls: 0,
+            rx_on: 0x2004,
+            rx_ie: 0x20,
+            gate_rx: false,
         }));
         self.uart_index.push(index);
         index
+    }
+
+    /// Receiver-enable and RX-interrupt masks for a UART whose control word
+    /// is not an STM32 `CR1`. `gate` holds RX edges until `rx_ie` is set.
+    pub fn tune_usart_rx(&mut self, index: usize, rx_on: u32, rx_ie: u32, gate: bool) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get_mut(index) else {
+            return false;
+        };
+        if rx_on != 0 {
+            uart.rx_on = rx_on;
+        }
+        if rx_ie != 0 {
+            uart.rx_ie = rx_ie;
+        }
+        uart.gate_rx = gate;
+        true
+    }
+
+    pub fn add_k64(&mut self, info: &K64Info) -> Option<usize> {
+        let block = K64Block::new(info)?;
+        let index = self.devs.len();
+        self.devs.push(Dev::K64(block));
+        Some(index)
     }
 
     pub fn add_gpio(&mut self, info: &JigGpioInfo) -> usize {
@@ -984,17 +1022,34 @@ impl Engine {
         matches!(self.devs.get(index as usize), Some(Dev::F4(dev)) if dev.kind == F4_RTC)
     }
 
-    /// Returns (ue_and_re, rxneie, rx_status_polls) for a USART device.
+    /// Returns `(receiver_on, rx_irq_enabled, rx_status_polls)` for a UART.
+    ///
+    /// The masks are the STM32 `UE|RE` and `RXNEIE` bits unless
+    /// [`Engine::tune_usart_rx`] replaced them.
     pub fn usart_rx_active(&self, index: u32) -> (bool, bool, u32) {
         match self.devs.get(index as usize) {
             Some(Dev::Usart(uart)) => {
                 let cr1 = uart.cr1();
-                let ue_re = (cr1 & 0x2004) == 0x2004;
-                let rxneie = (cr1 & 0x20) != 0;
-                (ue_re, rxneie, uart.rx_polls)
+                let receiver = uart.rx_on != 0 && cr1 & uart.rx_on == uart.rx_on;
+                let rx_irq = uart.rx_ie != 0 && cr1 & uart.rx_ie != 0;
+                (receiver, rx_irq, uart.rx_polls)
             }
             _ => (false, false, 0),
         }
+    }
+
+    /// Record SVC immediates the hostless path retires without entering the handler.
+    pub fn set_svc_nop(&mut self, imms: &[u32]) {
+        self.svc_nop = [0; 4];
+        for imm in imms {
+            if *imm < 256 {
+                self.svc_nop[(*imm / 64) as usize] |= 1u64 << (*imm % 64);
+            }
+        }
+    }
+
+    fn svc_nopped(&self, imm: u32) -> bool {
+        imm < 256 && self.svc_nop[(imm / 64) as usize] & (1u64 << (imm % 64)) != 0
     }
 
 
@@ -1604,7 +1659,14 @@ impl Engine {
         }
         if vector == 2 {
             let pc = self.r32(self.reg_pc).unwrap_or(0) & !1;
-            if self.read_u16(pc.wrapping_sub(2)) == Some(0xDF3F) {
+            let half = self.read_u16(pc.wrapping_sub(2));
+            if let Some(half) = half {
+                if half & 0xFF00 == 0xDF00 && self.svc_nopped(u32::from(half & 0xFF)) {
+                    self.disarm_step();
+                    return;
+                }
+            }
+            if half == Some(0xDF3F) {
                 if let Some(handler) = self.read_u32(self.vtor.wrapping_add(11 * 4)) {
                     if self.read_u16(handler & !1) == Some(0xE7FE) {
                         let _ = self.w_gpr(0, 0);
@@ -1775,6 +1837,10 @@ impl Engine {
         if matches!(self.devs.get(index as usize), Some(Dev::F4(_))) {
             return self.set_f4_cells(index, cells);
         }
+        if let Some(Dev::K64(dev)) = self.devs.get_mut(index as usize) {
+            dev.load_cells(cells);
+            return true;
+        }
         let Some(dev) = self.devs.get(index as usize) else {
             return false;
         };
@@ -1858,6 +1924,9 @@ impl Engine {
         };
         if let Dev::F4(dev) = dev {
             return copy_f4_cells(dev, dst, cap);
+        }
+        if let Dev::K64(dev) = dev {
+            return dev.copy_cells(dst, cap);
         }
         if let Dev::Sticky(dev) = dev {
             if dst.is_null() {
@@ -4164,6 +4233,7 @@ impl Engine {
             Dev::F4(dev) => dev.read(offset, size),
             Dev::Bus(bus) => bus.read(offset, size),
             Dev::Usb(usb) => usb.read(offset, size),
+            Dev::K64(dev) => dev.read(offset, size),
         };
         if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
             self.sync_usb_irq(index);
@@ -4195,6 +4265,7 @@ impl Engine {
             Dev::F4(_) => 10,
             Dev::Bus(_) => 11,
             Dev::Usb(_) => 12,
+            Dev::K64(_) => 13,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -4248,6 +4319,13 @@ impl Engine {
                     _ => false,
                 };
                 self.sync_usb_irq(index);
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            13 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::K64(dev) => dev.write(offset, size, value),
+                    _ => false,
+                };
                 if ok { Effect::Done } else { Effect::Fallback }
             }
             _ => self.write_simple(index, offset, size, value),
@@ -5492,7 +5570,7 @@ impl Usart {
             return Some(byte & mask(size));
         }
         if offset == self.status_off {
-            if (self.cr1() & 0x2004) == 0x2004 {
+            if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
                 self.rx_polls = self.rx_polls.saturating_add(1);
             }
             return Some(self.status_flags() & mask(size));
@@ -5597,6 +5675,10 @@ impl Usart {
     fn take_rx(&mut self) -> Option<u32> {
         if self.rx_irq < 0 { return None; }
         if self.rx.is_empty() {
+            self.armed = false;
+            return None;
+        }
+        if self.gate_rx && self.rx_ie != 0 && self.cr1() & self.rx_ie == 0 {
             self.armed = false;
             return None;
         }
@@ -6727,6 +6809,95 @@ mod tests {
         }
         eng.set_idle(index as i32, 4, tx.len() as u32, 0);
         eng
+    }
+
+    #[test]
+    fn kinetis_uart_idle_waits_out_a_quiet_transmitter() {
+        let mut eng = Engine::new();
+        let index = eng.add_usart(&JigUsartInfo {
+            base: 0x4006_A000,
+            size: 0x1000,
+            data_off: 7,
+            status_off: 4,
+            tx_empty: 0x80,
+            tx_complete: 0x40,
+            rx_ready: 0x20,
+            rx_irq: 31,
+            rx_level: 1,
+            cr1_off: 0,
+            txeie: 0x8000_0000,
+            tcie: 0x4000_0000,
+            tx_irq: 31,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        });
+        assert!(eng.tune_usart_rx(index, 0x0400_0000, 0x2000_0000, true));
+        assert!(eng.load_usart(
+            index as u32,
+            &JigUsartState {
+                tx_dropped: 0,
+                armed: 0,
+                phase: 0,
+                txe: 1,
+                tc: 1,
+                txe_line: 0,
+                tc_line: 0,
+                quiet: 1,
+                nctrl: 1,
+            },
+            &[JigCell { off: 0, val: 0 }],
+            &[],
+            &[],
+        ));
+        assert!(eng.guest_write(0x4006_A003, 1, 0x2C));
+        assert_eq!(eng.usart_rx_active(index as u32), (true, true, 0));
+        assert_eq!(eng.on_mmio_read(0x4006_A004, 1), Some(0xC0));
+        assert!(eng.usart_rx_active(index as u32).2 >= 1);
+        assert!(matches!(
+            eng.on_mmio_write(0x4006_A007, 1, 0x4B),
+            Effect::Done | Effect::Uart(_)
+        ));
+        let mut tx = [0u8; 1];
+        assert_eq!(eng.copy_bytes(index as u32, true, tx.as_mut_ptr(), 1), 1);
+        assert_eq!(tx[0], 0x4B);
+        eng.set_idle(index as i32, 4, 0, 0);
+        assert_eq!(eng.idle_take(1), 1);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.idle_take(4), 4);
+        assert!(eng.idle_halted);
+        eng.set_idle(index as i32, 4, 1, 0);
+        assert!(eng.load_usart(
+            index as u32,
+            &JigUsartState {
+                tx_dropped: 0,
+                armed: 0,
+                phase: 0,
+                txe: 1,
+                tc: 1,
+                txe_line: 0,
+                tc_line: 0,
+                quiet: 1,
+                nctrl: 1,
+            },
+            &[JigCell { off: 0, val: 0x2C00_0000 }],
+            &[0x4B],
+            &[0x41],
+        ));
+        assert_eq!(eng.on_mmio_read(0x4006_A004, 1).unwrap() & 0x20, 0x20);
+        assert_eq!(eng.idle_take(8), 8);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.on_mmio_read(0x4006_A007, 1), Some(0x41));
+    }
+
+    #[test]
+    fn svc_nop_records_only_the_listed_immediates() {
+        let mut eng = Engine::new();
+        eng.set_svc_nop(&[63, 1]);
+        assert!(eng.svc_nopped(63));
+        assert!(eng.svc_nopped(1));
+        assert!(!eng.svc_nopped(2));
+        assert!(!eng.svc_nopped(0));
     }
 
     #[test]

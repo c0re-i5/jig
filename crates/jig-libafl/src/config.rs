@@ -463,12 +463,15 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     if let Some(part) = f4_part(&chip_name) {
         return expand_f4(&chip_name, part, &options, root);
     }
+    if k64_name(&chip_name) {
+        return expand_k64(&chip_name, &options, root);
+    }
     let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
         "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
         "stm32f103c8" => (64, 20, 0x2003_6410, false),
         other => {
             return Err(format!(
-                "chip {other} is not an F1, GD32F103, or STM32F4 profile"
+                "chip {other} is not an F1, GD32F103, STM32F4, or Kinetis K64 profile"
             ))
         }
     };
@@ -752,6 +755,171 @@ fn default_uid() -> Vec<u8> {
     ]
 }
 
+fn region_is_k64_gpio(regions: &[Region], port: &str) -> bool {
+    regions.iter().any(|region| {
+        region.name == format!("gpio{port}") && region.peripheral.as_deref() == Some("kinetis_gpio")
+    })
+}
+
+fn k64_name(name: &str) -> bool {
+    matches!(name, "kinetis_k64f" | "mk64f12")
+}
+
+fn expand_k64(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(1024);
+    let sram_kb = options.sram_kb.unwrap_or(256);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let sdid = options.idcode.unwrap_or(0x1648_0104);
+    let uid = options.uid.clone().unwrap_or_else(default_uid);
+    let pfsize = jig_core::k64_pfsize(flash_kb);
+    let fcfg1 = (pfsize << 24) | (0xF << 16) | (0xF << 8);
+    let blocks = (flash_kb / 8).saturating_sub(1).min(0x7F);
+    let fcfg2 = (blocks << 24) | (1 << 23);
+    let sopt1 = jig_core::k64_ramsize(sram_kb) << 12;
+    let mut regions = vec![
+        plain("flash", 0x0000_0000, flash_kb * 1024, "rx"),
+        plain("sram", 0x1FFF_0000, sram_kb * 1024, "rw"),
+        periph(
+            "sram_bitband",
+            BITBAND_SRAM,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(0x2000_0000u32))]),
+        ),
+    ];
+    regions.extend(k64_peripherals(sdid, fcfg1, fcfg2, sopt1, &uid));
+    regions.push(periph(
+        "peripheral_bitband",
+        BITBAND_PERIPH,
+        0x0200_0000,
+        "rw",
+        "bitband",
+        BTreeMap::from([("target".into(), Value::from(0x4000_0000u32))]),
+    ));
+    regions.push(periph("dwt", 0xE000_1000, 0x1000, "rw", "dwt", BTreeMap::new()));
+    regions.push(periph(
+        "systick",
+        0xE000_E010,
+        0x10,
+        "rw",
+        "systick",
+        BTreeMap::new(),
+    ));
+    apply_pins(&mut regions, root, chip_name)?;
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m4f".to_string(),
+        flash_base: 0,
+        regions,
+        seeds: Vec::new(),
+    }))
+}
+
+fn k64_peripherals(sdid: u32, fcfg1: u32, fcfg2: u32, sopt1: u32, uid: &[u8]) -> Vec<Region> {
+    let mut regions = Vec::new();
+    let mut sim = BTreeMap::new();
+    sim.insert("idcode".into(), Value::from(sdid));
+    sim.insert("fcfg1".into(), Value::from(fcfg1));
+    sim.insert("fcfg2".into(), Value::from(fcfg2));
+    sim.insert("sopt1".into(), Value::from(sopt1));
+    for (index, word) in uid_words(uid).into_iter().enumerate() {
+        sim.insert(format!("uid{index}"), Value::from(word));
+    }
+    regions.push(periph("sim", 0x4004_7000, 0x2000, "rw", "kinetis_sim", sim));
+    for (index, port) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        regions.push(periph(
+            &format!("port{port}"),
+            0x4004_9000 + index as u32 * 0x1000,
+            0x1000,
+            "rw",
+            "kinetis_port",
+            BTreeMap::new(),
+        ));
+    }
+    regions.push(slot_sized("wdog", 0x4005_2000, 0x1000, "kinetis_wdog"));
+    regions.push(slot_sized("mcg", 0x4006_4000, 0x1000, "kinetis_mcg"));
+    regions.push(slot_sized("osc", 0x4006_5000, 0x1000, "kinetis_osc"));
+    let uarts = [
+        ("uart0", 0x4006_A000u32, 31i64),
+        ("uart1", 0x4006_B000, 33),
+        ("uart2", 0x4006_C000, 35),
+        ("uart3", 0x4006_D000, 37),
+        ("uart4", 0x400E_A000, 66),
+        ("uart5", 0x400E_B000, 68),
+    ];
+    for (name, base, irq) in uarts {
+        regions.push(k64_uart(name, base, irq));
+    }
+    for (index, port) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        regions.push(periph(
+            &format!("gpio{port}"),
+            0x400F_F000 + index as u32 * 0x40,
+            0x40,
+            "rw",
+            "kinetis_gpio",
+            BTreeMap::new(),
+        ));
+    }
+    regions
+}
+
+fn uid_words(uid: &[u8]) -> [u32; 4] {
+    let mut words = [0u32; 4];
+    for (index, word) in words.iter_mut().enumerate() {
+        let start = index * 4;
+        let mut bytes = [0u8; 4];
+        for (slot, dest) in bytes.iter_mut().enumerate() {
+            if let Some(byte) = uid.get(start + slot) {
+                *dest = *byte;
+            }
+        }
+        *word = u32::from_le_bytes(bytes);
+    }
+    words
+}
+
+fn k64_uart(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("data_offset".into(), Value::from(0x07));
+    config.insert("status_offset".into(), Value::from(0x04));
+    config.insert("tx_empty_mask".into(), Value::from(0x80));
+    config.insert("tx_complete_mask".into(), Value::from(0x40));
+    config.insert("rx_ready_mask".into(), Value::from(0x20));
+    config.insert("rx_irq".into(), Value::from(irq));
+    // BDH, BDL, C1, C2 share the word at 0. C2 is the top byte, so the
+    // enable masks sit in bits 31:24.
+    config.insert("cr1_offset".into(), Value::from(0));
+    config.insert("txeie_mask".into(), Value::from(0x8000_0000u32));
+    config.insert("tcie_mask".into(), Value::from(0x4000_0000u32));
+    config.insert("rx_on_mask".into(), Value::from(0x0400_0000u32));
+    config.insert("rx_ie_mask".into(), Value::from(0x2000_0000u32));
+    config.insert("rx_gate".into(), Value::from(true));
+    config.insert("rx_level".into(), Value::from(true));
+    config.insert(
+        "control_offsets".into(),
+        Value::Sequence(vec![
+            Value::from(0x00),
+            Value::from(0x04),
+            Value::from(0x08),
+            Value::from(0x0C),
+            Value::from(0x10),
+            Value::from(0x14),
+        ]),
+    );
+    periph(name, base, 0x1000, "rw", "uart", config)
+}
+
+fn slot_sized(name: &str, base: u32, size: u32, peripheral: &str) -> Region {
+    periph(name, base, size, "rw", peripheral, BTreeMap::new())
+}
+
 fn f4_peripherals(hse: u32, hsi: u32, idcode: u32, has_eth: bool, has_otg_hs: bool) -> Vec<Region> {
     let mut regions = Vec::new();
     let tims = [
@@ -910,8 +1078,9 @@ fn apply_pins(
                 .ok_or_else(|| format!("pins[{index}].pin must be an integer"))?,
             &format!("pins[{index}].pin"),
         )?;
-        if !(0..=15).contains(&pin) {
-            return Err(format!("pins[{index}].pin must be 0..15"));
+        let max_pin = if region_is_k64_gpio(regions, &port) { 31 } else { 15 };
+        if !(0..=max_pin).contains(&pin) {
+            return Err(format!("pins[{index}].pin must be 0..{max_pin}"));
         }
         if let Some(name) = raw.get("name") {
             if !name.is_null() && !name.is_string() {
@@ -2515,6 +2684,50 @@ firmware: firmware.img
             .find(|region| region.name == "flash")
             .unwrap();
         assert_eq!(flash.base, 0x0800_0000);
+    }
+
+    #[test]
+    fn kinetis_k64_profile_maps_flash_sram_clocks_and_uarts() {
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: k\narch: cortex-m\nchip: mk64f12\npins:\n  - {name: tx, port: B, pin: 16, level: 1}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg.chip.as_deref(), Some("mk64f12"));
+        assert_eq!(cfg.cpu.as_deref(), Some("cortex-m4f"));
+        assert_eq!(cfg.load_base, 0);
+        assert_eq!(cfg.boot.vector_base, 0);
+        let flash = region(&cfg, "flash");
+        assert_eq!((flash.base, flash.size), (0, 1024 * 1024));
+        let sram = region(&cfg, "sram");
+        assert_eq!((sram.base, sram.size), (0x1FFF_0000, 256 * 1024));
+        assert!(cfg.memory.iter().all(|item| item.name != "flash_alias"));
+        assert_eq!(region(&cfg, "uart0").base, 0x4006_A000);
+        assert_eq!(region(&cfg, "uart5").base, 0x400E_B000);
+        assert_eq!(region(&cfg, "mcg").peripheral.as_deref(), Some("kinetis_mcg"));
+        assert_eq!(region(&cfg, "wdog").peripheral.as_deref(), Some("kinetis_wdog"));
+        assert_eq!(region(&cfg, "sim").peripheral.as_deref(), Some("kinetis_sim"));
+        assert_eq!(region(&cfg, "osc").base, 0x4006_5000);
+        assert_eq!(region(&cfg, "porta").base, 0x4004_9000);
+        assert_eq!(region(&cfg, "gpioe").base, 0x400F_F100);
+        let uart0 = region(&cfg, "uart0");
+        assert_eq!(num_config(&uart0.config, "data_offset"), Some(7));
+        assert_eq!(num_config(&uart0.config, "status_offset"), Some(4));
+        assert_eq!(num_config(&uart0.config, "rx_irq"), Some(31));
+        assert_eq!(num_config(&uart0.config, "cr1_offset"), Some(0));
+        let gpiob = region(&cfg, "gpiob");
+        assert_eq!(num_config(&gpiob.config, "level_set"), Some(1 << 16));
+        assert_eq!(num_config(&gpiob.config, "level_bits"), Some(1 << 16));
+        let sim = region(&cfg, "sim");
+        assert_eq!(num_config(&sim.config, "idcode"), Some(0x1648_0104));
+        assert_ne!(num_config(&sim.config, "fcfg1").unwrap() & (0xF << 24), 0);
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/kinetis_k64f_generic.yaml");
+        let generic = load_config(&example).expect("generic k64 yaml");
+        assert_eq!(generic.chip.as_deref(), Some("kinetis_k64f"));
+        assert_eq!(generic.cpu.as_deref(), Some("cortex-m4f"));
+        assert_eq!(num_config(&region(&generic, "gpiob").config, "level_set"), Some(1 << 22));
     }
 
     #[test]
