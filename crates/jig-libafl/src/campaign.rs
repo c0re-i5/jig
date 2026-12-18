@@ -992,14 +992,15 @@ impl Campaign {
         // `snap.it_end` is 0 until `capture`. A boot slice that stops inside
         // an IT span must keep the engine's end address for the next chunk.
         // `restore` asks for the checkpoint value instead.
+        let mut held = zero_cpu();
+        self.eng.store_cpu(&mut held);
         let it_end = if self.resume_snapshot {
             self.resume_snapshot = false;
             self.snap.it_end
         } else {
-            let mut held = zero_cpu();
-            self.eng.store_cpu(&mut held);
             held.it_end
         };
+        let in_handler = held.in_handler;
         self.eng.load_cpu(&JigCpu {
             instructions: 0,
             cycle_acc: 0,
@@ -1013,7 +1014,7 @@ impl Campaign {
             defer: 0,
             clock_hot: 0,
             uart_hot: 0,
-            in_handler: 0,
+            in_handler,
             reset_request: 0,
             fault: 0,
             it_end,

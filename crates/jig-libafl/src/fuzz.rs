@@ -17,7 +17,8 @@
 //! `--tui` draws a bench dashboard on the coordinator thread. Workers only
 //! bump shared atomics; a fault records its bucket off the hot path.
 
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use libafl::corpus::{Corpus, InMemoryCorpus, InMemoryOnDiskCorpus, Testcase};
+use libafl::corpus::{Corpus, CorpusId, InMemoryCorpus, Testcase};
 use libafl::events::SimpleEventManager;
 use libafl::executors::inprocess::InProcessExecutor;
 use libafl::feedbacks::{CrashFeedback, MaxMapFeedback};
@@ -137,8 +138,12 @@ impl FuzzOptions {
 /// Counters and the merged edge map. One anonymous page, visible to every
 /// forked worker. LibAFL's in-process crash handler is process-global, so
 /// workers are processes rather than threads.
+const SYNC_INTERVAL: Duration = Duration::from_millis(500);
+const SYNC_BATCH: usize = 8;
+
 struct SharedMem {
     execs: AtomicU64,
+    corpus_gen: AtomicU64,
     crashes: AtomicU64,
     raw_crashes: AtomicU64,
     hangs: AtomicU64,
@@ -216,6 +221,9 @@ pub fn run(
     extend_unique(&mut inputs, load_disk(&corpus_dir)?);
     if inputs.is_empty() {
         return Err("fuzz needs at least one seed".to_string());
+    }
+    for seed in &inputs {
+        let _ = write_corpus_file(&corpus_dir, seed);
     }
     let yaml = opts
         .reboot
@@ -390,14 +398,16 @@ fn worker(
     let edges = campaign.edge_ptr();
     let mut cumulative = vec![0u8; MAP_SIZE];
     let cumulative_ptr = cumulative.as_mut_ptr();
+    let local_dirty = Cell::new(false);
+    let global_new = RefCell::new(HashSet::<u64>::new());
     let observer = unsafe { StdMapObserver::from_mut_ptr("edges", edges, MAP_SIZE) };
     let mut feedback = MaxMapFeedback::new(&observer);
     let mut objective = CrashFeedback::new();
-    // Solutions stay in memory. `crashes/` is written by signature so a
-    // resumed run can see which buckets already have a file.
+    // Local corpus stays in memory; <out>/corpus only receives inputs that
+    // advance the global shared edge map.
     let mut state = StdState::new(
         StdRand::with_seed(1 + id),
-        disk_corpus(&shared.corpus_dir)?,
+        InMemoryCorpus::new(),
         InMemoryCorpus::new(),
         &mut feedback,
         &mut objective,
@@ -417,6 +427,8 @@ fn worker(
         campaign,
         edges,
         cumulative: cumulative_ptr,
+        dirty: &local_dirty as *const Cell<bool>,
+        global_new: &global_new as *const RefCell<HashSet<u64>>,
         counts: shared.counts,
         hangs: shared.hangs_dir.clone(),
         crashes: shared.crashes_dir.clone(),
@@ -439,8 +451,11 @@ fn worker(
         }
         eval_seed(&mut fuzzer, &mut state, &mut executor, &mut mgr, seed)?;
     }
+    let _ = merge_map(shared, &cumulative);
+    local_dirty.set(false);
     let mut seen = HashSet::new();
     snapshot_names(&shared.corpus_dir, &mut seen);
+    let mut sync = SyncState::new(page(shared.counts).corpus_gen().load(Ordering::Acquire));
     if shared.cmplog {
         // The map outlives this stage. The observer and the harness share it,
         // and only one of them touches it at a time.
@@ -468,7 +483,10 @@ fn worker(
                 mgr: &mut mgr,
                 shared,
                 cumulative: &cumulative,
+                local_dirty: &local_dirty,
+                global_new: &global_new,
                 seen: &mut seen,
+                sync: &mut sync,
             }
             .run(&mut stages)?;
         } else {
@@ -485,7 +503,10 @@ fn worker(
                 mgr: &mut mgr,
                 shared,
                 cumulative: &cumulative,
+                local_dirty: &local_dirty,
+                global_new: &global_new,
                 seen: &mut seen,
+                sync: &mut sync,
             }
             .run(&mut stages)?;
         }
@@ -506,7 +527,10 @@ fn worker(
             mgr: &mut mgr,
             shared,
             cumulative: &cumulative,
+            local_dirty: &local_dirty,
+            global_new: &global_new,
             seen: &mut seen,
+            sync: &mut sync,
         }
         .run(&mut stages)?;
     } else {
@@ -521,7 +545,10 @@ fn worker(
             mgr: &mut mgr,
             shared,
             cumulative: &cumulative,
+            local_dirty: &local_dirty,
+            global_new: &global_new,
             seen: &mut seen,
+            sync: &mut sync,
         }
         .run(&mut stages)?;
     }
@@ -535,6 +562,8 @@ struct ExecCtx {
     campaign: *mut Campaign,
     edges: *mut u8,
     cumulative: *mut u8,
+    dirty: *const Cell<bool>,
+    global_new: *const RefCell<HashSet<u64>>,
     counts: *mut SharedMem,
     hangs: PathBuf,
     crashes: PathBuf,
@@ -568,9 +597,22 @@ impl ExecCtx {
         unsafe {
             let hits = std::slice::from_raw_parts(self.edges, MAP_SIZE);
             let slots = std::slice::from_raw_parts_mut(self.cumulative, MAP_SIZE);
-            for (slot, hit) in slots.iter_mut().zip(hits) {
+            let mut grew = false;
+            let mut beat_global = false;
+            let global_map = counts.map();
+            for ((slot, hit), gslot) in slots.iter_mut().zip(hits).zip(global_map) {
                 if *hit > *slot {
                     *slot = *hit;
+                    grew = true;
+                    if *hit > *gslot {
+                        beat_global = true;
+                    }
+                }
+            }
+            if grew {
+                (*self.dirty).set(true);
+                if beat_global {
+                    (*self.global_new).borrow_mut().insert(fnv64(slice));
                 }
             }
         }
@@ -621,6 +663,27 @@ impl ExecCtx {
     }
 }
 
+struct SyncState {
+    last_gen: u64,
+    last_sync: Instant,
+    pending: VecDeque<PathBuf>,
+}
+
+impl SyncState {
+    fn new(gen: u64) -> Self {
+        Self {
+            last_gen: gen,
+            last_sync: Instant::now(),
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+struct MergeResult {
+    edges: usize,
+    grew: bool,
+}
+
 struct Round<'a, Z, E, EM, S> {
     id: u64,
     fuzzer: &'a mut Z,
@@ -629,7 +692,10 @@ struct Round<'a, Z, E, EM, S> {
     mgr: &'a mut EM,
     shared: &'a Shared,
     cumulative: &'a [u8],
+    local_dirty: &'a Cell<bool>,
+    global_new: &'a RefCell<HashSet<u64>>,
     seen: &'a mut HashSet<String>,
+    sync: &'a mut SyncState,
 }
 
 impl<Z, E, EM, S> Round<'_, Z, E, EM, S>
@@ -643,9 +709,10 @@ where
         ST: libafl::stages::StagesTuple<E, EM, S, Z>,
     {
         while !should_stop(self.shared) {
-            import_fresh(
+            maybe_sync_corpus(
                 &self.shared.corpus_dir,
                 self.seen,
+                self.sync,
                 self.fuzzer,
                 self.state,
                 self.executor,
@@ -655,11 +722,38 @@ where
             if should_stop(self.shared) {
                 break;
             }
+            self.global_new.borrow_mut().clear();
+            let before_fuzz = self.state.corpus().count();
             self.fuzzer
                 .fuzz_one(stages, self.executor, self.state, self.mgr)
                 .map_err(|err| err.to_string())?;
-            snapshot_names(&self.shared.corpus_dir, self.seen);
-            let edges_now = merge_map(self.shared, self.cumulative);
+            let after_fuzz = self.state.corpus().count();
+            let dirty = self.local_dirty.replace(false);
+            let edges_now = if dirty {
+                let merged = merge_map(self.shared, self.cumulative);
+                let allowed = self.global_new.borrow();
+                if after_fuzz > before_fuzz && merged.grew && !allowed.is_empty() {
+                    let published = publish_new_corpus(
+                        &self.shared.corpus_dir,
+                        self.state,
+                        before_fuzz,
+                        after_fuzz,
+                        &allowed,
+                        self.seen,
+                    );
+                    if published > 0 {
+                        let prev = page(self.shared.counts)
+                            .corpus_gen()
+                            .fetch_add(1, Ordering::Release);
+                        if prev == self.sync.last_gen {
+                            self.sync.last_gen = prev + 1;
+                        }
+                    }
+                }
+                merged.edges
+            } else {
+                page(self.shared.counts).edges().load(Ordering::Relaxed) as usize
+            };
             if self.id == 0 {
                 maybe_print(self.shared, edges_now);
             }
@@ -706,9 +800,44 @@ where
     Ok(())
 }
 
-fn import_fresh<Z, E, EM, S>(
+fn collect_fresh_paths(
     dir: &Path,
     seen: &mut HashSet<String>,
+    sync: &mut SyncState,
+    cur_gen: u64,
+    now: Instant,
+) -> Result<(), String> {
+    if !sync.pending.is_empty() || now.duration_since(sync.last_sync) < SYNC_INTERVAL {
+        return Ok(());
+    }
+    sync.last_sync = now;
+    if cur_gen == sync.last_gen {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !seen.insert(name) {
+            continue;
+        }
+        sync.pending.push_back(path);
+    }
+    sync.last_gen = cur_gen;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_sync_corpus<Z, E, EM, S>(
+    dir: &Path,
+    seen: &mut HashSet<String>,
+    sync: &mut SyncState,
     fuzzer: &mut Z,
     state: &mut S,
     executor: &mut E,
@@ -719,35 +848,68 @@ where
     Z: Evaluator<E, EM, BytesInput, S>,
     S: HasCorpus<BytesInput>,
 {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
-    };
-    let mut fresh = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.path().is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !seen.insert(name) {
-            continue;
-        }
-        let bytes = fs::read(entry.path())
-            .map_err(|err| format!("cannot read {}: {err}", entry.path().display()))?;
-        fresh.push(bytes);
-    }
-    for bytes in fresh {
+    let cur_gen = page(shared.counts).corpus_gen().load(Ordering::Acquire);
+    collect_fresh_paths(dir, seen, sync, cur_gen, Instant::now())?;
+    for _ in 0..SYNC_BATCH {
         if should_stop(shared) {
             break;
         }
-        eval_seed(fuzzer, state, executor, mgr, &bytes)?;
+        let Some(path) = sync.pending.pop_front() else {
+            break;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        fuzzer
+            .evaluate_input(state, executor, mgr, &BytesInput::new(bytes))
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
-fn disk_corpus(dir: &Path) -> Result<InMemoryOnDiskCorpus<BytesInput>, String> {
-    InMemoryOnDiskCorpus::with_meta_format_and_prefix(dir, None, None, false)
-        .map_err(|err| err.to_string())
+fn publish_new_corpus<S: HasCorpus<BytesInput>>(
+    dir: &Path,
+    state: &S,
+    from: usize,
+    to: usize,
+    allowed: &HashSet<u64>,
+    seen: &mut HashSet<String>,
+) -> usize {
+    let mut published = 0usize;
+    for idx in from..to {
+        let Ok(cell) = state.corpus().get(CorpusId::from(idx)) else {
+            continue;
+        };
+        let tc = cell.borrow();
+        let bytes = match tc.input() {
+            Some(input) => input.target_bytes().as_slice().to_vec(),
+            None => continue,
+        };
+        if !allowed.contains(&fnv64(&bytes)) {
+            continue;
+        }
+        let (name, wrote) = write_corpus_file(dir, &bytes);
+        seen.insert(name);
+        if wrote {
+            published += 1;
+        }
+    }
+    published
+}
+
+fn write_corpus_file(dir: &Path, bytes: &[u8]) -> (String, bool) {
+    let name = format!("{:016x}", fnv64(bytes));
+    let path = dir.join(&name);
+    if path.exists() {
+        return (name, false);
+    }
+    let tmp = dir.join(format!(".tmp-{}-{name}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        (name, true)
+    } else {
+        let _ = fs::remove_file(&tmp);
+        (name, false)
+    }
 }
 
 fn load_disk(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
@@ -825,7 +987,24 @@ fn fnv64(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn merge_map(shared: &Shared, local: &[u8]) -> usize {
+fn merge_map_slice(global: &mut [u8], local: &[u8]) -> (u64, bool) {
+    let mut added = 0u64;
+    let mut grew = false;
+    for (index, (slot, hit)) in global.iter_mut().zip(local).enumerate() {
+        if *hit > *slot {
+            let was_edge = *slot != 0 && !(index == 0 && *slot == 1);
+            let is_edge = *hit != 0 && !(index == 0 && *hit == 1);
+            if is_edge && !was_edge {
+                added += 1;
+            }
+            *slot = *hit;
+            grew = true;
+        }
+    }
+    (added, grew)
+}
+
+fn merge_map(shared: &Shared, local: &[u8]) -> MergeResult {
     let lock = page(shared.counts).lock_ptr();
     unsafe {
         while (*lock)
@@ -835,20 +1014,19 @@ fn merge_map(shared: &Shared, local: &[u8]) -> usize {
             std::thread::yield_now();
         }
     }
-    let edges = unsafe {
+    let (added, grew) = unsafe {
         let map = std::slice::from_raw_parts_mut(page(shared.counts).map_ptr(), MAP_SIZE);
-        for (slot, hit) in map.iter_mut().zip(local) {
-            if *hit > *slot {
-                *slot = *hit;
-            }
-        }
-        edge_count(map)
+        merge_map_slice(map, local)
     };
-    page(shared.counts)
-        .edges()
-        .store(edges as u64, Ordering::Relaxed);
+    let counts = page(shared.counts);
+    let edges_atomic = counts.edges();
+    let edges = if added > 0 {
+        edges_atomic.fetch_add(added, Ordering::Relaxed) + added
+    } else {
+        edges_atomic.load(Ordering::Relaxed)
+    } as usize;
     unsafe { (*lock).store(0, Ordering::Release) };
-    edges
+    MergeResult { edges, grew }
 }
 
 fn maybe_print(shared: &Shared, edges: usize) {
@@ -906,6 +1084,10 @@ fn page(ptr: *mut SharedMem) -> Page {
 impl Page {
     fn execs(&self) -> &AtomicU64 {
         unsafe { &*(&raw const (*self.0).execs) }
+    }
+
+    fn corpus_gen(&self) -> &AtomicU64 {
+        unsafe { &*(&raw const (*self.0).corpus_gen) }
     }
 
     fn crashes(&self) -> &AtomicU64 {
@@ -1086,4 +1268,60 @@ fn edge_count(map: &[u8]) -> usize {
         .enumerate()
         .filter(|(index, slot)| **slot != 0 && !(*index == 0 && **slot == 1))
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_map_slice_gates_on_global_growth() {
+        let mut global = vec![0u8; 64];
+        let mut local = vec![0u8; 64];
+        local[3] = 1;
+        local[10] = 2;
+
+        assert_eq!(merge_map_slice(&mut global, &local), (2, true));
+        assert_eq!(merge_map_slice(&mut global, &local), (0, false));
+        local[3] = 4;
+        assert_eq!(merge_map_slice(&mut global, &local), (0, true));
+        assert_eq!(global[3], 4);
+    }
+
+    #[test]
+    fn corpus_gen_gates_directory_scans_and_cooldown() {
+        let dir = std::env::temp_dir().join(format!(
+            "jig-sync-test-{}-{}",
+            std::process::id(),
+            fnv64(b"sync-test")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let (name1, wrote1) = write_corpus_file(&dir, b"seed-one");
+        assert!(wrote1);
+        let (name1_dup, wrote1_dup) = write_corpus_file(&dir, b"seed-one");
+        assert_eq!(name1, name1_dup);
+        assert!(!wrote1_dup);
+
+        let mut seen = HashSet::new();
+        let mut sync = SyncState::new(0);
+        let t0 = sync.last_sync;
+
+        collect_fresh_paths(&dir, &mut seen, &mut sync, 1, t0 + Duration::from_millis(100))
+            .expect("sync");
+        assert!(sync.pending.is_empty());
+
+        collect_fresh_paths(&dir, &mut seen, &mut sync, 0, t0 + SYNC_INTERVAL)
+            .expect("sync");
+        assert!(sync.pending.is_empty());
+
+        collect_fresh_paths(&dir, &mut seen, &mut sync, 1, t0 + SYNC_INTERVAL * 2)
+            .expect("sync");
+        assert_eq!(sync.pending.len(), 1);
+        assert_eq!(sync.last_gen, 1);
+        assert!(seen.contains(&name1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

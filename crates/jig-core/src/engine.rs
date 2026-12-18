@@ -85,6 +85,7 @@ const FLAG_SENS: u16 = 1;
 const FLAG_FP: u16 = 2;
 const FLAG_HALT: u16 = 4;
 const FLAG_IT: u16 = 8;
+const FLAG_RET: u16 = 16;
 
 #[derive(Clone)]
 struct Cells {
@@ -1542,7 +1543,8 @@ impl Engine {
             self.emu_stop();
             return;
         }
-        if self.it_end != 0 && addr >= self.it_end {
+        let it_expired = self.it_end != 0 && addr >= self.it_end;
+        if it_expired {
             self.it_end = 0;
         }
         if self.reset_request != 0 {
@@ -1560,7 +1562,7 @@ impl Engine {
             return;
         }
         let inside_it = self.it_end != 0 && addr < self.it_end;
-        if !inside_it && !self.consider_block(addr, size) {
+        if it_expired && !inside_it && !self.consider_block(addr, size) {
             return;
         }
         self.step_sample = true;
@@ -2197,7 +2199,18 @@ impl Engine {
             }
             (n, flags, offs, lens)
         };
-        let mut needs = flags & (FLAG_SENS | FLAG_HALT) != 0 || (self.fpu && flags & FLAG_FP != 0);
+        let fp_needs = self.fpu
+            && flags & FLAG_FP != 0
+            && (!self.hostless
+                || !self.fpca
+                || (self.fpccr & 1 != 0)
+                || ((self.cpacr >> 20) & 0xF != 0xF));
+        let mut needs = if self.hostless {
+            let ret_needs = flags & FLAG_RET != 0 && (self.in_handler || self.irq.enabled);
+            flags & (FLAG_SENS | FLAG_HALT) != 0 || ret_needs || fp_needs
+        } else {
+            flags & (FLAG_SENS | FLAG_HALT | FLAG_IT | FLAG_RET) != 0 || fp_needs
+        };
         if self.shadow_stale && !needs {
             // Caller publishes Python into the shadow, then calls again.
             return true;
@@ -2344,7 +2357,12 @@ impl Engine {
     /// Those blocks used to yield, which is where `irq_policy` samples
     /// `post_config`. Classic `bx`/`pop {pc}` blocks were already stepped.
     fn block_can_step(&self, n: u32, pcs: &[u32; MAX_INSNS], lens: &[u16; MAX_INSNS]) -> Option<bool> {
-        if self.step_gate == 0 || self.fpu || self.reg_r0 == 0 || self.reg_lr == 0 || self.reg_control == 0 {
+        if self.step_gate == 0
+            || (self.fpu && !self.hostless)
+            || self.reg_r0 == 0
+            || self.reg_lr == 0
+            || self.reg_control == 0
+        {
             return None;
         }
         let mut any = false;
@@ -5244,8 +5262,9 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
         if ent.n as usize >= MAX_INSNS { return false; }
         let pc = addr + offset as u32;
         if halts.binary_search(&pc).is_ok() { ent.flags |= FLAG_HALT; }
-        if sensitive(first, has_second, second) { ent.flags |= FLAG_SENS; }
+        if is_always_sensitive(first) { ent.flags |= FLAG_SENS; }
         if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { ent.flags |= FLAG_IT; }
+        if is_return_candidate(first, has_second, second) { ent.flags |= FLAG_RET; }
         if length == 4 && first & 0xFC00 == 0xEC00 { ent.flags |= FLAG_FP; }
         let n = ent.n as usize;
         ent.off[n] = offset as u16;
@@ -5370,6 +5389,10 @@ fn it_span(addr: u32, first: u16, mut read: impl FnMut(u32) -> Option<u16>) -> O
         cursor = cursor.wrapping_add(step);
     }
     Some(cursor)
+}
+
+fn is_always_sensitive(first: u16) -> bool {
+    first == 0xBF20 || first == 0xBF30 || first & 0xFF00 == 0xDF00
 }
 
 fn sensitive(first: u16, has_second: bool, second: u16) -> bool {
@@ -7770,5 +7793,81 @@ mod tests {
         ));
         let _ = eng.on_mmio_read(0x4000_4400, 4);
         assert_eq!(eng.usart_rx_active(idx), (true, true, 1));
+    }
+
+    #[test]
+    fn hostless_fast_path_fp_and_thread_returns() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        // 0x1000: 32-bit FPU insn (vadd.f32 s0, s0, s1 -> 0xEE30, 0x0A20)
+        put_half(&mut fake, 0x1000, 0xEE30);
+        put_half(&mut fake, 0x1002, 0x0A20);
+        // 0x1010: bx lr (0x4770)
+        put_half(&mut fake, 0x1010, 0x4770);
+        // 0x1020: IT EQ (0xBF08) + MOV R0, R0 (0x4600)
+        put_half(&mut fake, 0x1020, 0xBF08);
+        put_half(&mut fake, 0x1022, 0x4600);
+
+        let mut eng = Engine::new();
+        eng.bind(&JigBind {
+            uc: &mut fake as *mut FakeCore as u64,
+            mem_read: fake_read as *const () as usize as u64,
+            mem_write: fake_write as *const () as usize as u64,
+            reg_read: fake_reg_read as *const () as usize as u64,
+            reg_write: fake_reg_write as *const () as usize as u64,
+            hook_add: 0,
+            emu_stop: 0,
+            reg_msp: 1,
+            reg_psp: 2,
+            reg_sp: 3,
+            reg_xpsr: 4,
+            reg_primask: 5,
+            reg_basepri: 6,
+            reg_faultmask: 7,
+            reg_pc: 8,
+            gate: 0,
+            step_gate: 0,
+            reg_lr: 9,
+            reg_control: 10,
+            reg_r0: 11,
+        });
+        eng.hostless = true;
+        eng.armed = true;
+        eng.fpu = true;
+
+        // FP block stays fast when CP10/11 enabled, FPCA=1, LSPACT=0.
+        eng.cpacr = 0x00F0_0000;
+        eng.fpca = true;
+        eng.fpccr = 0;
+        assert!(!eng.consider_block(0x1000, 4), "ready FP block should stay on fast path");
+
+        // FP block yields when FPCA=0 (needs 0->1 transition).
+        eng.fpca = false;
+        assert!(eng.consider_block(0x1000, 4), "FPCA=0 must yield for lazy/FPCA tracking");
+
+        // FP block yields when LSPACT=1 (needs lazy stacking).
+        eng.fpca = true;
+        eng.fpccr = 1;
+        assert!(eng.consider_block(0x1000, 4), "LSPACT=1 must yield for lazy stacking");
+
+        // FP block yields when CP10/CP11 disabled.
+        eng.fpccr = 0;
+        eng.cpacr = 0;
+        assert!(eng.consider_block(0x1000, 4), "disabled CP10/11 must yield");
+
+        // Restore ready FP state.
+        eng.cpacr = 0x00F0_0000;
+
+        // Thread-mode return stays on fast path; handler-mode return yields/steps.
+        eng.in_handler = false;
+        assert!(!eng.consider_block(0x1010, 2), "thread-mode bx lr should stay on fast path");
+        eng.in_handler = true;
+        assert!(eng.consider_block(0x1010, 2), "handler-mode bx lr must yield for EXC_RETURN");
+        eng.in_handler = false;
+
+        // Straight-line IT block with no pending IRQ stays on fast path.
+        assert!(!eng.consider_block(0x1020, 4), "straight-line IT block should stay on fast path");
     }
 }
