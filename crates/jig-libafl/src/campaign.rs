@@ -29,6 +29,10 @@ use crate::unicorn_ffi::{
 };
 use crate::MAP_SIZE;
 
+/// Block addresses and MMIO addresses seen during a stall sample, each
+/// paired with how many times it was hit.
+pub(crate) type StallSample = (Vec<(u32, u64)>, Vec<(u32, u64)>);
+
 const PAGE: u32 = 0x1000;
 const SCS: u32 = 0xE000_E000;
 
@@ -664,7 +668,7 @@ impl Campaign {
         &mut self,
         insns: u64,
         timeout_ms: u64,
-    ) -> Result<(Vec<(u32, u64)>, Vec<(u32, u64)>), String> {
+    ) -> Result<StallSample, String> {
         #[derive(Default)]
         struct Sample {
             pcs: BTreeMap<u32, u64>,

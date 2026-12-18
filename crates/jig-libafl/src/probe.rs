@@ -613,10 +613,10 @@ mod tests {
     /// 0xCAFEBABE to 0x0800_4000, clears PG, locks FLASH, reads back 0x0800_4000,
     /// writes 'P' to USART1 if it matched, then optionally faults on a locked
     /// flash write or NULL write.
-    fn ldr_pc(img: &Vec<u8>, rt: u16, pool_off: usize) -> u16 {
+    fn ldr_pc(img: &[u8], rt: u16, pool_off: usize) -> u16 {
         let base = (img.len() + 4) & !3;
         let diff = pool_off - base;
-        assert!(diff % 4 == 0 && diff / 4 <= 255);
+        assert!(diff.is_multiple_of(4) && diff / 4 <= 255);
         0x4800 | (rt << 8) | ((diff / 4) as u16)
     }
 

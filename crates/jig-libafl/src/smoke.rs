@@ -85,7 +85,6 @@ pub fn run(n: usize) -> Result<SmokeSummary, String> {
     }
     // `executor` borrows `harness`, which is done pushing. Drop it before reading.
     drop(executor);
-    drop(harness);
     Ok(SmokeSummary {
         execs: reports.len(),
         reports,

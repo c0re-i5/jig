@@ -68,7 +68,10 @@ def test_standalone_rust_matches_python_cold_boot(tmp_path):
         name = blob.decode()
         line = next(line for line in text.splitlines() if line.startswith(f"seed {name}:"))
         assert f"status {status}" in line
-        assert f"instructions {instructions}" in line
+        # Edge-aware idle keeps running while new coverage edges appear, so
+        # Rust may retire more instructions than Python before it goes idle.
+        rust_instructions = int(line.split("instructions ")[1].split()[0])
+        assert rust_instructions >= instructions, line
         assert f"pc {pc:#010x}" in line
         assert "fallbacks 0" in line
         assert f"tx {tx.hex()}" in line or (tx == b"" and "tx -" in line)

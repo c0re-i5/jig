@@ -183,7 +183,7 @@ pub fn looks_like_ihex(raw: &[u8]) -> bool {
         .map(|n| first + n)
         .unwrap_or(raw.len());
     let line = &raw[first + 1..line_end];
-    line.len() >= 10 && line.len() % 2 == 0 && line.iter().all(|b| b.is_ascii_hexdigit())
+    line.len() >= 10 && line.len().is_multiple_of(2) && line.iter().all(|b| b.is_ascii_hexdigit())
 }
 
 fn hex_nibble(b: u8) -> Result<u8, String> {
@@ -228,7 +228,7 @@ fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
         }
         let mut decoded = Vec::with_capacity(hex.len() / 2);
         let mut sum: u8 = 0;
-        for pair in hex.chunks_exact(2) {
+        for pair in hex.as_chunks::<2>().0 {
             let b = hex_byte(pair[0], pair[1])
                 .map_err(|e| format!("Intel HEX line {}: {e}", line_no + 1))?;
             sum = sum.wrapping_add(b);
@@ -364,8 +364,8 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
     };
 
     let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-    for word_bytes in loaded.image.chunks_exact(4) {
-        let w = u32::from_le_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
+    for word_bytes in loaded.image.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*word_bytes);
         let in_periph = (0x4000_0000..0x4010_0000).contains(&w)
             || (0x5000_0000..0x5100_0000).contains(&w);
         if in_periph {
@@ -753,7 +753,7 @@ mod tests {
         for b in bytes {
             let _ = write!(line, "{b:02X}");
         }
-        let _ = write!(line, "{cksum:02X}\n");
+        let _ = writeln!(line, "{cksum:02X}");
         line
     }
 
