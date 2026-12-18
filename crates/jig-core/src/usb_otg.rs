@@ -300,7 +300,9 @@ impl UsbOtg {
             gccfg: 0,
             dieptxf: [0; 3],
             dcfg: 0,
-            dctl: SDIS | GINSTS | GONSTS,
+            // DCTL resets with the global IN/OUT NAK status bits clear; SDIS stays
+            // set so the link waits until the application connects.
+            dctl: SDIS,
             diepmsk: 0,
             doepmsk: 0,
             daintmsk: 0,
@@ -594,6 +596,9 @@ impl UsbOtg {
             for buf in &mut self.in_buf {
                 buf.clear();
             }
+        }
+        if value & CSRST != 0 {
+            self.dctl = SDIS;
         }
         self.grstctl = (value & !GRST_SELF) | AHBIDL;
     }
@@ -1775,15 +1780,15 @@ mod tests {
         wr(usb, DOEPMSK, XFRC | STUP);
         wr(usb, DAINTMSK, 0x0001_0001);
         wr(usb, GAHBCFG, GINT);
-        // CGINAK | CGONAK leaves both global NAK status bits clear so OUT
-        // packets can enter the RX FIFO.
-        wr(usb, DCTL, CGINAK | CGONAK);
+        // Clear SDIS to connect. The global NAK status bits are already clear
+        // after reset, so no CGINAK or CGONAK is needed.
+        wr(usb, DCTL, 0);
     }
 
     fn arm_host(usb: &mut UsbOtg) {
         wr(usb, GINTMSK, USBRST | ENUMDNE | RXFLVL | IEPINT | OEPINT);
         wr(usb, GAHBCFG, GINT);
-        wr(usb, DCTL, CGINAK | CGONAK);
+        wr(usb, DCTL, 0);
         usb.tick(0);
     }
 
@@ -2499,6 +2504,48 @@ mod tests {
         assert_eq!(rd(&mut usb, DAINT), 1 << 1);
         wr(&mut usb, DIEPMSK, 0);
         assert_eq!(rd(&mut usb, DAINT), 0);
+    }
+
+    #[test]
+    fn dctl_resets_with_global_nak_status_clear_and_out_flows_without_cgonak() {
+        let mut usb = dev(DEFAULT_CONNECT_US);
+        assert_eq!(
+            rd(&mut usb, DCTL) & (GINSTS | GONSTS),
+            0,
+            "DCTL resets with GINSTS and GONSTS clear"
+        );
+        // Core soft reset returns DCTL to its reset value.
+        wr(&mut usb, DCTL, SGINAK | SGONAK);
+        assert_eq!(rd(&mut usb, DCTL) & (GINSTS | GONSTS), GINSTS | GONSTS);
+        wr(&mut usb, GRSTCTL, CSRST);
+        assert_eq!(rd(&mut usb, DCTL) & (GINSTS | GONSTS), 0);
+
+        // Read-modify-write of DCTL as stock drivers do (clear SDIS, write
+        // CGINAK) keeps the status bits clear, so bulk OUT is accepted.
+        let mut usb = host_bulk(1, 64);
+        usb.dctl = SDIS;
+        let dctl = rd(&mut usb, DCTL);
+        wr(&mut usb, DCTL, (dctl & !SDIS) | CGINAK);
+        assert_eq!(rd(&mut usb, DCTL) & (SDIS | GINSTS | GONSTS), 0);
+        assert!(usb.push_out(&[0x4d, 0x31, 0x31, 0x35]));
+        program_out(&mut usb, 1, 4, 1, 64);
+        assert_eq!(pull_shared(&mut usb, 1), vec![0x4d, 0x31, 0x31, 0x35]);
+    }
+
+    #[test]
+    fn sgonak_sets_gonsts_and_holds_out_until_cgonak() {
+        let mut usb = host_bulk(1, 64);
+        wr(&mut usb, DCTL, SGONAK);
+        assert_ne!(rd(&mut usb, DCTL) & GONSTS, 0, "SGONAK sets GONSTS");
+        // A later write that touches neither SGONAK nor CGONAK keeps it set.
+        wr(&mut usb, DCTL, CGINAK);
+        assert_ne!(rd(&mut usb, DCTL) & GONSTS, 0);
+        assert!(usb.push_out(&[1, 2, 3, 4]));
+        program_out(&mut usb, 1, 4, 1, 64);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0, "GONSTS holds the OUT packet back");
+        wr(&mut usb, DCTL, CGONAK);
+        assert_eq!(rd(&mut usb, DCTL) & GONSTS, 0);
+        assert_eq!(pull_shared(&mut usb, 1), vec![1, 2, 3, 4]);
     }
 
     #[test]

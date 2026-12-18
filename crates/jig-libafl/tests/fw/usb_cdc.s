@@ -56,8 +56,7 @@ reset:
     adds r2, r0
     str r1, [r2]
     movw r0, #0x804
-    // CGINAK | CGONAK. Global OUT NAK must be clear before OUT data is accepted.
-    movw r1, #0x0500
+    movs r1, #0
     mov r2, r4
     adds r2, r0
     str r1, [r2]
