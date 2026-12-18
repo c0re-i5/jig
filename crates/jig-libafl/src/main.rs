@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let which = args
             .iter()
-            .find(|arg| matches!(arg.as_str(), "replay" | "fuzz" | "frontier" | "triage"))
+            .find(|arg| matches!(arg.as_str(), "replay" | "fuzz" | "frontier" | "triage" | "inspect" | "init" | "probe"))
             .map(|arg| arg.as_str());
         print!("{}", usage(which));
         return ExitCode::SUCCESS;
@@ -69,6 +69,15 @@ fn drive(args: &[String]) -> Result<(), String> {
     }
     if args.first().map(String::as_str) == Some("triage") {
         return triage_cli(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("inspect") {
+        return inspect_cli(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("init") {
+        return init_cli(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("probe") {
+        return probe_cli(&args[1..]);
     }
     let mut mode = String::new();
     let mut config: Option<PathBuf> = None;
@@ -421,6 +430,187 @@ fn hex_bytes(bytes: &[u8]) -> String {
         .join("")
 }
 
+fn parse_hex_u32(text: &str, flag: &str) -> Result<u32, String> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("{flag} must be a valid hex u32"))
+    } else {
+        trimmed.parse::<u32>().map_err(|_| format!("{flag} must be a valid integer or 0x... hex"))
+    }
+}
+
+fn inspect_cli(args: &[String]) -> Result<(), String> {
+    let mut firmware: Option<PathBuf> = None;
+    let mut base: Option<u32> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--base" => {
+                base = Some(parse_hex_u32(&next()?, "--base")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let path = firmware.ok_or("inspect needs --firmware <image>")?;
+    let raw = fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let report = jig_libafl::firmware::inspect_firmware(&raw, base)?;
+    if json {
+        print!("{}", jig_libafl::firmware::format_inspect_json(&report));
+    } else {
+        print!("{}", jig_libafl::firmware::format_inspect_text(&report));
+    }
+    Ok(())
+}
+
+fn init_cli(args: &[String]) -> Result<(), String> {
+    let mut firmware: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut chip: Option<String> = None;
+    let mut base: Option<u32> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--chip" => {
+                chip = Some(next()?);
+                index += 2;
+            }
+            "--base" => {
+                base = Some(parse_hex_u32(&next()?, "--base")?);
+                index += 2;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let path = firmware.ok_or("init needs --firmware <image>")?;
+    let raw = fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let report = jig_libafl::firmware::inspect_firmware(&raw, base)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("target");
+    let yaml = jig_libafl::firmware::generate_init_yaml(&report, chip.as_deref(), name, false)?;
+    if let Some(out_path) = out {
+        fs::write(&out_path, &yaml)
+            .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
+        println!("wrote {}", out_path.display());
+    } else {
+        print!("{yaml}");
+    }
+    Ok(())
+}
+
+fn probe_cli(args: &[String]) -> Result<(), String> {
+    let mut firmware: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut chip: Option<String> = None;
+    let mut base: Option<u32> = None;
+    let mut max_instructions = jig_libafl::probe::DEFAULT_MAX_INSTRUCTIONS;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let next = || -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "--firmware" => {
+                firmware = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--config" => {
+                config = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--chip" => {
+                chip = Some(next()?);
+                index += 2;
+            }
+            "--base" => {
+                base = Some(parse_hex_u32(&next()?, "--base")?);
+                index += 2;
+            }
+            "--max-instructions" => {
+                max_instructions = next()?
+                    .parse()
+                    .map_err(|_| "--max-instructions must be an integer".to_string())?;
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let path = firmware.ok_or("probe needs --firmware <image>")?;
+    let raw = fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let cfg = match &config {
+        Some(cfg_path) => Some(load_config(cfg_path)?),
+        None => None,
+    };
+    let opts = jig_libafl::probe::ProbeOptions {
+        max_instructions,
+        chip_override: chip,
+        base_override: base,
+        ..Default::default()
+    };
+    let report = jig_libafl::probe::run_probe(&raw, cfg.as_ref(), &opts)?;
+    if let Some(out_path) = out {
+        if report.active_channel.is_some() {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("target");
+            let yaml = jig_libafl::probe::generate_probe_yaml(&report, name)?;
+            fs::write(&out_path, &yaml)
+                .map_err(|err| format!("cannot write {}: {err}", out_path.display()))?;
+        }
+    }
+    if json {
+        print!("{}", jig_libafl::probe::format_probe_json(&report));
+    } else {
+        print!("{}", jig_libafl::probe::format_probe_text(&report));
+    }
+    Ok(())
+}
+
 fn usage(which: Option<&str>) -> String {
     let replay = "\
 jig-libafl replay --config <yaml> --firmware <image> --seeds <dir> [--verify]
@@ -477,12 +667,32 @@ jig-libafl [N]
 
   USART echo smoke. N is the input count (default 8).
 ";
+    let inspect = "\
+jig-libafl inspect --firmware <image> [--base <hex>] [--json]
+
+  Detect ELF32, Intel HEX, or raw binary, inspect the vector table and
+  peripheral constants, and suggest a built-in chip profile.
+";
+    let init = "\
+jig-libafl init --firmware <image> [--out <yaml>] [--chip <profile>] [--base <hex>]
+
+  Generate a starter YAML config from static firmware inspection.
+";
+    let probe = "\
+jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <profile>] [--max-instructions <N>] [--json]
+
+  Boot on 1 core, watch all UARTs and USB OTG CDC enumeration, select the
+  active input channel and checkpoint, or print stall diagnostics.
+";
     match which {
         Some("replay") => format!("Usage:\n{replay}"),
         Some("fuzz") => format!("Usage:\n{fuzz}"),
         Some("frontier") => format!("Usage:\n{frontier}"),
         Some("triage") => format!("Usage:\n{triage}"),
-        _ => format!("Usage:\n{smoke}\n{replay}\n{fuzz}\n{frontier}\n{triage}"),
+        Some("inspect") => format!("Usage:\n{inspect}"),
+        Some("init") => format!("Usage:\n{init}"),
+        Some("probe") => format!("Usage:\n{probe}"),
+        _ => format!("Usage:\n{smoke}\n{inspect}\n{init}\n{probe}\n{replay}\n{fuzz}\n{frontier}\n{triage}"),
     }
 }
 

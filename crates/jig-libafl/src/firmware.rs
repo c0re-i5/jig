@@ -1,0 +1,869 @@
+/* SPDX-License-Identifier: MIT */
+//! Zero-dependency native firmware image loader (ELF32-LE ARM, Intel HEX, raw
+//! binary), static vector/peripheral inspector, and starter YAML generator.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELF_CLASS_32: u8 = 1;
+const ELF_DATA_LSB: u8 = 1;
+const EM_ARM: u16 = 40;
+const PT_LOAD: u32 = 1;
+const MAX_IMAGE_SPAN: u64 = 16 * 1024 * 1024;
+const DEFAULT_FLASH_BASE: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareFormat {
+    Elf32,
+    IntelHex,
+    RawBin,
+}
+
+impl FirmwareFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Elf32 => "elf32",
+            Self::IntelHex => "ihex",
+            Self::RawBin => "raw",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedFirmware {
+    pub format: FirmwareFormat,
+    /// Lowest load address of the flattened flash image.
+    pub base: u32,
+    /// Flattened image bytes starting at base, with gaps filled with 0xFF.
+    pub image: Vec<u8>,
+    /// Coalesced (start, end) load ranges.
+    pub segments: Vec<(u32, u32)>,
+    /// Optional entry point from ELF e_entry or Intel HEX type 05 record.
+    pub entry: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VectorInfo {
+    pub address: u32,
+    pub initial_sp: u32,
+    pub reset_vector: u32,
+    pub reset_pc: u32,
+    pub thumb: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeripheralHit {
+    pub base: u32,
+    pub count: usize,
+    pub label: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectReport {
+    pub format: FirmwareFormat,
+    pub base: u32,
+    pub size: usize,
+    pub segments: Vec<(u32, u32)>,
+    pub entry: Option<u32>,
+    pub vector: Option<VectorInfo>,
+    pub peripherals: Vec<PeripheralHit>,
+    pub suggested_chip: Option<String>,
+    pub has_usb_otg_fs: bool,
+}
+
+/// Auto-detect ELF32-LE ARM, Intel HEX, or raw binary and flatten to a single
+/// flash-aligned byte slice (gap-filled with 0xFF).
+pub fn load_firmware(raw: &[u8], default_base: u32) -> Result<LoadedFirmware, String> {
+    if raw.is_empty() {
+        return Err("firmware image is empty".to_string());
+    }
+    if raw.starts_with(ELF_MAGIC) {
+        return parse_elf32(raw);
+    }
+    if looks_like_ihex(raw) {
+        return parse_ihex(raw);
+    }
+    let end = default_base.saturating_add(raw.len() as u32);
+    Ok(LoadedFirmware {
+        format: FirmwareFormat::RawBin,
+        base: default_base,
+        image: raw.to_vec(),
+        segments: vec![(default_base, end)],
+        entry: None,
+    })
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
+    let slice = buf
+        .get(off..off + 2)
+        .ok_or_else(|| format!("truncated ELF header at offset {off:#x}"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let slice = buf
+        .get(off..off + 4)
+        .ok_or_else(|| format!("truncated ELF header at offset {off:#x}"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_elf32(raw: &[u8]) -> Result<LoadedFirmware, String> {
+    if raw.len() < 52 {
+        return Err("ELF image is shorter than a 32-bit ELF header".to_string());
+    }
+    if raw[4] != ELF_CLASS_32 {
+        return Err(format!("unsupported ELF class {} (expected ELF32)", raw[4]));
+    }
+    if raw[5] != ELF_DATA_LSB {
+        return Err(format!(
+            "unsupported ELF endianness {} (expected little-endian)",
+            raw[5]
+        ));
+    }
+    let e_machine = read_u16_le(raw, 18)?;
+    if e_machine != EM_ARM {
+        return Err(format!(
+            "unsupported ELF machine {e_machine} (expected ARM/{EM_ARM})"
+        ));
+    }
+    let e_entry = read_u32_le(raw, 24)?;
+    let e_phoff = read_u32_le(raw, 28)? as usize;
+    let e_phentsize = read_u16_le(raw, 42)? as usize;
+    let e_phnum = read_u16_le(raw, 44)? as usize;
+    if e_phentsize < 32 {
+        return Err(format!("invalid ELF program header size {e_phentsize}"));
+    }
+
+    let mut chunks: Vec<(u32, &[u8])> = Vec::new();
+    for i in 0..e_phnum {
+        let off = e_phoff
+            .checked_add(i.checked_mul(e_phentsize).ok_or("ELF phoff overflow")?)
+            .ok_or("ELF phoff overflow")?;
+        if off + 32 > raw.len() {
+            return Err("ELF program header table exceeds file length".to_string());
+        }
+        let p_type = read_u32_le(raw, off)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_offset = read_u32_le(raw, off + 4)? as usize;
+        let p_vaddr = read_u32_le(raw, off + 8)?;
+        let p_paddr = read_u32_le(raw, off + 12)?;
+        let p_filesz = read_u32_le(raw, off + 16)? as usize;
+        if p_filesz == 0 {
+            continue;
+        }
+        let end = p_offset
+            .checked_add(p_filesz)
+            .ok_or("ELF segment offset overflow")?;
+        let data = raw
+            .get(p_offset..end)
+            .ok_or_else(|| format!("ELF PT_LOAD[{i}] extends past EOF"))?;
+        let addr = if p_paddr != 0 { p_paddr } else { p_vaddr };
+        chunks.push((addr, data));
+    }
+
+    if chunks.is_empty() {
+        return Err("ELF image has no file-backed PT_LOAD segments".to_string());
+    }
+    flatten_chunks(FirmwareFormat::Elf32, &mut chunks, Some(e_entry))
+}
+
+pub fn looks_like_ihex(raw: &[u8]) -> bool {
+    let Some(first) = raw.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    if raw[first] != b':' {
+        return false;
+    }
+    let line_end = raw[first..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map(|n| first + n)
+        .unwrap_or(raw.len());
+    let line = &raw[first + 1..line_end];
+    line.len() >= 10 && line.len() % 2 == 0 && line.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex character {:?}", b as char)),
+    }
+}
+
+fn hex_byte(hi: u8, lo: u8) -> Result<u8, String> {
+    Ok((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
+fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "Intel HEX image contains non-UTF-8 bytes".to_string())?;
+    let mut upper: u32 = 0;
+    let mut entry: Option<u32> = None;
+    let mut records: Vec<(u32, Vec<u8>)> = Vec::new();
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes[0] != b':' {
+            return Err(format!(
+                "Intel HEX line {} does not start with ':'",
+                line_no + 1
+            ));
+        }
+        let hex = &bytes[1..];
+        if hex.len() < 10 || hex.len() % 2 != 0 {
+            return Err(format!(
+                "Intel HEX line {} has invalid length {}",
+                line_no + 1,
+                hex.len()
+            ));
+        }
+        let mut decoded = Vec::with_capacity(hex.len() / 2);
+        let mut sum: u8 = 0;
+        for pair in hex.chunks_exact(2) {
+            let b = hex_byte(pair[0], pair[1])
+                .map_err(|e| format!("Intel HEX line {}: {e}", line_no + 1))?;
+            sum = sum.wrapping_add(b);
+            decoded.push(b);
+        }
+        if sum != 0 {
+            return Err(format!("Intel HEX line {} checksum mismatch", line_no + 1));
+        }
+        let count = decoded[0] as usize;
+        if decoded.len() != count + 5 {
+            return Err(format!(
+                "Intel HEX line {} byte count {} does not match payload",
+                line_no + 1,
+                count
+            ));
+        }
+        let offset = u16::from_be_bytes([decoded[1], decoded[2]]) as u32;
+        let rec_type = decoded[3];
+        let payload = &decoded[4..4 + count];
+        match rec_type {
+            0x00 => {
+                if count > 0 {
+                    records.push((upper.wrapping_add(offset), payload.to_vec()));
+                }
+            }
+            0x01 => break,
+            0x02 => {
+                if count != 2 {
+                    return Err(format!(
+                        "Intel HEX line {}: type 02 expects 2 bytes",
+                        line_no + 1
+                    ));
+                }
+                upper = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 4;
+            }
+            0x04 => {
+                if count != 2 {
+                    return Err(format!(
+                        "Intel HEX line {}: type 04 expects 2 bytes",
+                        line_no + 1
+                    ));
+                }
+                upper = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 16;
+            }
+            0x05 => {
+                if count != 4 {
+                    return Err(format!(
+                        "Intel HEX line {}: type 05 expects 4 bytes",
+                        line_no + 1
+                    ));
+                }
+                entry = Some(u32::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
+            }
+            0x03 => {}
+            other => {
+                return Err(format!(
+                    "Intel HEX line {}: unsupported record type {other:#04x}",
+                    line_no + 1
+                ));
+            }
+        }
+    }
+    if records.is_empty() {
+        return Err("Intel HEX image has no data records".to_string());
+    }
+    let mut refs: Vec<(u32, &[u8])> = records.iter().map(|(a, d)| (*a, d.as_slice())).collect();
+    flatten_chunks(FirmwareFormat::IntelHex, &mut refs, entry)
+}
+
+fn flatten_chunks(
+    format: FirmwareFormat,
+    chunks: &mut [(u32, &[u8])],
+    entry: Option<u32>,
+) -> Result<LoadedFirmware, String> {
+    chunks.sort_by_key(|(addr, _)| *addr);
+    let min_base = chunks[0].0;
+    let mut max_end: u64 = u64::from(min_base);
+    let mut segments: Vec<(u32, u32)> = Vec::new();
+    for &(addr, data) in chunks.iter() {
+        let end = u64::from(addr) + data.len() as u64;
+        if end > max_end {
+            max_end = end;
+        }
+        let end32 = u32::try_from(end).map_err(|_| "firmware segment exceeds 32-bit address space")?;
+        if let Some(last) = segments.last_mut() {
+            if addr <= last.1 {
+                if end32 > last.1 {
+                    last.1 = end32;
+                }
+                continue;
+            }
+        }
+        segments.push((addr, end32));
+    }
+    let span = max_end - u64::from(min_base);
+    if span == 0 || span > MAX_IMAGE_SPAN {
+        return Err(format!(
+            "firmware image span {span:#x} bytes ({min_base:#010x}..{max_end:#010x}) exceeds {MAX_IMAGE_SPAN:#x} limit"
+        ));
+    }
+    let mut image = vec![0xFFu8; span as usize];
+    for &(addr, data) in chunks.iter() {
+        let off = (addr - min_base) as usize;
+        image[off..off + data.len()].copy_from_slice(data);
+    }
+    Ok(LoadedFirmware {
+        format,
+        base: min_base,
+        image,
+        segments,
+        entry,
+    })
+}
+
+/// Inspect a firmware image: detect format, vector table, 1 KiB-aligned
+/// peripheral constants, and best-guess chip profile.
+pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<InspectReport, String> {
+    let loaded = load_firmware(raw, base_override.unwrap_or(DEFAULT_FLASH_BASE))?;
+    let vector = if loaded.image.len() >= 8 {
+        let sp = u32::from_le_bytes(loaded.image[0..4].try_into().unwrap());
+        let reset = u32::from_le_bytes(loaded.image[4..8].try_into().unwrap());
+        Some(VectorInfo {
+            address: loaded.base,
+            initial_sp: sp,
+            reset_vector: reset,
+            reset_pc: reset & !1,
+            thumb: (reset & 1) != 0,
+        })
+    } else {
+        None
+    };
+
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for word_bytes in loaded.image.chunks_exact(4) {
+        let w = u32::from_le_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
+        let in_periph = (0x4000_0000..0x4010_0000).contains(&w)
+            || (0x5000_0000..0x5100_0000).contains(&w);
+        if in_periph {
+            let aligned = w & !0x3FF;
+            *counts.entry(aligned).or_insert(0) += 1;
+        }
+    }
+
+    let suggested_chip = guess_chip(&counts, vector.as_ref(), loaded.image.len());
+    let is_f1 = suggested_chip
+        .as_deref()
+        .map(|c| c.starts_with("stm32f1") || c.starts_with("gd32f1"))
+        .unwrap_or(false);
+    let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
+
+    let mut peripherals: Vec<PeripheralHit> = counts
+        .into_iter()
+        .map(|(base, count)| PeripheralHit {
+            base,
+            count,
+            label: label_peripheral(base, is_f1),
+        })
+        .collect();
+    peripherals.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.base.cmp(&b.base)));
+
+    Ok(InspectReport {
+        format: loaded.format,
+        base: loaded.base,
+        size: loaded.image.len(),
+        segments: loaded.segments,
+        entry: loaded.entry,
+        vector,
+        peripherals,
+        suggested_chip,
+        has_usb_otg_fs,
+    })
+}
+
+fn guess_chip(
+    counts: &BTreeMap<u32, usize>,
+    vector: Option<&VectorInfo>,
+    image_len: usize,
+) -> Option<String> {
+    let has = |addr: u32| counts.contains_key(&addr);
+    let mut f4_score: usize = 0;
+    let mut f1_score: usize = 0;
+
+    for &addr in &[
+        0x4002_3800, // F4 RCC
+        0x4002_3C00, // F4 FLASH
+        0x4001_1000, // F4 USART1
+        0x4001_1400, // F4 USART6
+        0x4002_6000, // F4 DMA1
+        0x4002_6400, // F4 DMA2
+        0x5000_0000, // OTG_FS
+    ] {
+        if has(addr) {
+            f4_score += 2;
+        }
+    }
+    for addr in (0x4002_0400..=0x4002_2000).step_by(0x400) {
+        if has(addr) {
+            f4_score += 1;
+        }
+    }
+
+    for &addr in &[
+        0x4002_1000, // F1 RCC
+        0x4002_2000, // F1 FLASH
+        0x4001_3800, // F1 USART1
+        0x4001_0000, // F1 AFIO
+    ] {
+        if has(addr) {
+            f1_score += 2;
+        }
+    }
+    for addr in (0x4001_0800..=0x4001_1800).step_by(0x400) {
+        if has(addr) {
+            f1_score += 1;
+        }
+    }
+
+    let sp = vector.map(|v| v.initial_sp).unwrap_or(0);
+    if f4_score > f1_score && f4_score >= 2 {
+        if (sp > 0x2002_0000 && sp <= 0x2003_0000) || image_len > 1024 * 1024 || has(0x4001_6800) {
+            return Some("stm32f429".to_string());
+        }
+        if has(0x4002_8000) || has(0x4004_0000) {
+            return Some("stm32f407".to_string());
+        }
+        return Some("stm32f405".to_string());
+    }
+    if f1_score >= 2 {
+        if sp > 0x2000_0000 && sp <= 0x2000_5000 && image_len <= 64 * 1024 {
+            return Some("stm32f103c8".to_string());
+        }
+        return Some("stm32f103".to_string());
+    }
+    None
+}
+
+pub fn label_peripheral(base: u32, is_f1: bool) -> Option<&'static str> {
+    if is_f1 {
+        return match base {
+            0x4000_0000 => Some("TIM2"),
+            0x4000_0400 => Some("TIM3"),
+            0x4000_0800 => Some("TIM4"),
+            0x4000_2800 => Some("RTC"),
+            0x4000_2C00 => Some("WWDG"),
+            0x4000_3000 => Some("IWDG"),
+            0x4000_3800 => Some("SPI2"),
+            0x4000_4400 => Some("USART2"),
+            0x4000_4800 => Some("USART3"),
+            0x4000_5400 => Some("I2C1"),
+            0x4000_5800 => Some("I2C2"),
+            0x4000_7000 => Some("PWR"),
+            0x4000_7400 => Some("DAC"),
+            0x4001_0000 => Some("AFIO"),
+            0x4001_0400 => Some("EXTI"),
+            0x4001_0800 => Some("GPIOA"),
+            0x4001_0C00 => Some("GPIOB"),
+            0x4001_1000 => Some("GPIOC"),
+            0x4001_1400 => Some("GPIOD"),
+            0x4001_1800 => Some("GPIOE"),
+            0x4001_2400 => Some("ADC1"),
+            0x4001_2800 => Some("ADC2"),
+            0x4001_2C00 => Some("TIM1"),
+            0x4001_3000 => Some("SPI1"),
+            0x4001_3800 => Some("USART1"),
+            0x4002_0000 => Some("DMA1"),
+            0x4002_0400 => Some("DMA2"),
+            0x4002_1000 => Some("RCC"),
+            0x4002_2000 => Some("FLASH"),
+            0x4002_3000 => Some("CRC"),
+            _ => None,
+        };
+    }
+    match base {
+        0x4000_0000 => Some("TIM2"),
+        0x4000_0400 => Some("TIM3"),
+        0x4000_0800 => Some("TIM4"),
+        0x4000_0C00 => Some("TIM5"),
+        0x4000_1000 => Some("TIM6"),
+        0x4000_1400 => Some("TIM7"),
+        0x4000_2800 => Some("RTC"),
+        0x4000_2C00 => Some("WWDG"),
+        0x4000_3000 => Some("IWDG"),
+        0x4000_3800 => Some("SPI2"),
+        0x4000_3C00 => Some("SPI3"),
+        0x4000_4400 => Some("USART2"),
+        0x4000_4800 => Some("USART3"),
+        0x4000_4C00 => Some("UART4"),
+        0x4000_5000 => Some("UART5"),
+        0x4000_5400 => Some("I2C1"),
+        0x4000_5800 => Some("I2C2"),
+        0x4000_5C00 => Some("I2C3"),
+        0x4000_6400 => Some("CAN1"),
+        0x4000_6800 => Some("CAN2"),
+        0x4000_7000 => Some("PWR"),
+        0x4000_7400 => Some("DAC"),
+        0x4001_0000 => Some("TIM1"),
+        0x4001_0400 => Some("TIM8"),
+        0x4001_1000 => Some("USART1"),
+        0x4001_1400 => Some("USART6"),
+        0x4001_2000 => Some("ADC1"),
+        0x4001_2C00 => Some("SDIO"),
+        0x4001_3000 => Some("SPI1"),
+        0x4001_3800 => Some("SYSCFG"),
+        0x4001_3C00 => Some("EXTI"),
+        0x4001_4000 => Some("TIM9"),
+        0x4001_4400 => Some("TIM10"),
+        0x4001_4800 => Some("TIM11"),
+        0x4001_6800 => Some("LTDC"),
+        0x4002_0000 => Some("GPIOA"),
+        0x4002_0400 => Some("GPIOB"),
+        0x4002_0800 => Some("GPIOC"),
+        0x4002_0C00 => Some("GPIOD"),
+        0x4002_1000 => Some("GPIOE"),
+        0x4002_1400 => Some("GPIOF"),
+        0x4002_1800 => Some("GPIOG"),
+        0x4002_1C00 => Some("GPIOH"),
+        0x4002_2000 => Some("GPIOI"),
+        0x4002_3000 => Some("CRC"),
+        0x4002_3800 => Some("RCC"),
+        0x4002_3C00 => Some("FLASH"),
+        0x4002_6000 => Some("DMA1"),
+        0x4002_6400 => Some("DMA2"),
+        0x4002_8000 => Some("ETH"),
+        0x4004_0000 => Some("OTG_HS"),
+        0x5000_0000 => Some("OTG_FS"),
+        0x5006_0800 => Some("RNG"),
+        _ => None,
+    }
+}
+
+pub fn format_inspect_text(report: &InspectReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "format: {}", report.format.as_str());
+    let _ = writeln!(out, "base: {:#010x}", report.base);
+    let _ = writeln!(out, "size: {} bytes ({:#x})", report.size, report.size);
+    if let Some(entry) = report.entry {
+        let _ = writeln!(out, "entry: {entry:#010x}");
+    }
+    let _ = writeln!(out, "segments: {}", report.segments.len());
+    for (i, (start, end)) in report.segments.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  [{i}] {start:#010x}..{end:#010x} ({} bytes)",
+            end.saturating_sub(*start)
+        );
+    }
+    if let Some(vec) = &report.vector {
+        let thumb = if vec.thumb { "Thumb" } else { "non-Thumb" };
+        let _ = writeln!(out, "vector_table: {:#010x}", vec.address);
+        let _ = writeln!(out, "  initial_sp: {:#010x}", vec.initial_sp);
+        let _ = writeln!(
+            out,
+            "  reset_vector: {:#010x} ({thumb}, target {:#010x})",
+            vec.reset_vector, vec.reset_pc
+        );
+    }
+    let _ = writeln!(
+        out,
+        "suggested_chip: {}",
+        report.suggested_chip.as_deref().unwrap_or("unknown")
+    );
+    let _ = writeln!(out, "usb_otg_fs: {}", report.has_usb_otg_fs);
+    let _ = writeln!(
+        out,
+        "peripherals ({} unique 1 KiB windows):",
+        report.peripherals.len()
+    );
+    for hit in report.peripherals.iter().take(24) {
+        match hit.label {
+            Some(name) => {
+                let _ = writeln!(out, "  {:#010x}  {:>4}x  {name}", hit.base, hit.count);
+            }
+            None => {
+                let _ = writeln!(out, "  {:#010x}  {:>4}x", hit.base, hit.count);
+            }
+        }
+    }
+    out
+}
+
+pub fn format_inspect_json(report: &InspectReport) -> String {
+    let mut out = String::from("{\n");
+    let _ = writeln!(out, "  \"format\": \"{}\",", report.format.as_str());
+    let _ = writeln!(out, "  \"base\": {},", report.base);
+    let _ = writeln!(out, "  \"base_hex\": \"{:#010x}\",", report.base);
+    let _ = writeln!(out, "  \"size\": {},", report.size);
+    match report.entry {
+        Some(e) => {
+            let _ = writeln!(out, "  \"entry\": \"{e:#010x}\",");
+        }
+        None => {
+            let _ = writeln!(out, "  \"entry\": null,");
+        }
+    }
+    let _ = write!(out, "  \"segments\": [");
+    for (i, (start, end)) in report.segments.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{{\"start\": \"{start:#010x}\", \"end\": \"{end:#010x}\", \"size\": {}}}",
+            end.saturating_sub(*start)
+        );
+    }
+    out.push_str("],\n");
+    match &report.vector {
+        Some(v) => {
+            let _ = writeln!(
+                out,
+                "  \"vector\": {{\"address\": \"{:#010x}\", \"initial_sp\": \"{:#010x}\", \"reset_vector\": \"{:#010x}\", \"reset_pc\": \"{:#010x}\", \"thumb\": {}}},",
+                v.address, v.initial_sp, v.reset_vector, v.reset_pc, v.thumb
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  \"vector\": null,");
+        }
+    }
+    match &report.suggested_chip {
+        Some(chip) => {
+            let _ = writeln!(out, "  \"suggested_chip\": \"{chip}\",");
+        }
+        None => {
+            let _ = writeln!(out, "  \"suggested_chip\": null,");
+        }
+    }
+    let _ = writeln!(out, "  \"usb_otg_fs\": {},", report.has_usb_otg_fs);
+    out.push_str("  \"peripherals\": [");
+    for (i, hit) in report.peripherals.iter().take(32).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let label = match hit.label {
+            Some(l) => format!("\"{l}\""),
+            None => "null".to_string(),
+        };
+        let _ = write!(
+            out,
+            "{{\"base\": \"{:#010x}\", \"count\": {}, \"label\": {label}}}",
+            hit.base, hit.count
+        );
+    }
+    out.push_str("]\n}\n");
+    out
+}
+
+/// Generate a valid starter YAML config from an inspection report.
+pub fn generate_init_yaml(
+    report: &InspectReport,
+    chip_override: Option<&str>,
+    name: &str,
+    include_usb_cdc: bool,
+) -> Result<String, String> {
+    let chip = chip_override
+        .or(report.suggested_chip.as_deref())
+        .ok_or_else(|| {
+            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103)"
+                .to_string()
+        })?;
+    let cpu = match chip {
+        "stm32f405" | "stm32f407" | "stm32f429" => "cortex-m4f",
+        "stm32f103" | "stm32f103c8" | "gd32f103" => "cortex-m3",
+        other => {
+            return Err(format!(
+                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103)"
+            ));
+        }
+    };
+    let is_f4 = chip.starts_with("stm32f4");
+    let mut out = String::new();
+    let _ = writeln!(out, "name: {name}");
+    let _ = writeln!(out, "arch: cortex-m");
+    let _ = writeln!(out, "chip: {chip}");
+    let _ = writeln!(out, "cpu: {cpu}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "load:");
+    let _ = writeln!(out, "  base: {:#010x}", report.base);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "boot:");
+    let _ = writeln!(out, "  mode: vector");
+    let _ = writeln!(out, "  vector_base: {:#010x}", report.base);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "clock:");
+    let _ = writeln!(out, "  virtual_us: true");
+    if is_f4 && (include_usb_cdc || report.has_usb_otg_fs) {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "devices:");
+        let _ = writeln!(
+            out,
+            "  - {{name: usb_cdc, kind: usb_cdc, peripheral: otg_fs}}"
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "run:");
+    let _ = writeln!(out, "  execution: block");
+    let _ = writeln!(out, "  timeout_ms: 5000");
+    let _ = writeln!(out, "  max_instructions: 30000000");
+    let _ = writeln!(out, "  halt_on_bkpt: true");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "poll:");
+    let _ = writeln!(out, "  enabled: true");
+    let _ = writeln!(out, "  threshold: 8");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ihex_record(addr: u16, rec_type: u8, data: &[u8]) -> String {
+        let mut bytes = Vec::with_capacity(4 + data.len());
+        bytes.push(data.len() as u8);
+        bytes.push((addr >> 8) as u8);
+        bytes.push((addr & 0xFF) as u8);
+        bytes.push(rec_type);
+        bytes.extend_from_slice(data);
+        let sum: u8 = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        let cksum = sum.wrapping_neg();
+        let mut line = String::from(":");
+        for b in bytes {
+            let _ = write!(line, "{b:02X}");
+        }
+        let _ = write!(line, "{cksum:02X}\n");
+        line
+    }
+
+    fn make_elf32(segments: &[(u32, &[u8])], entry: u32) -> Vec<u8> {
+        let phoff: u32 = 52;
+        let phentsize: u16 = 32;
+        let phnum: u16 = segments.len() as u16;
+        let data_start = phoff as usize + (phentsize as usize) * segments.len();
+        let mut out = vec![0u8; data_start];
+        out[0..4].copy_from_slice(ELF_MAGIC);
+        out[4] = ELF_CLASS_32;
+        out[5] = ELF_DATA_LSB;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&2u16.to_le_bytes());
+        out[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[24..28].copy_from_slice(&entry.to_le_bytes());
+        out[28..32].copy_from_slice(&phoff.to_le_bytes());
+        out[40..42].copy_from_slice(&52u16.to_le_bytes());
+        out[42..44].copy_from_slice(&phentsize.to_le_bytes());
+        out[44..46].copy_from_slice(&phnum.to_le_bytes());
+
+        for (i, &(addr, data)) in segments.iter().enumerate() {
+            let p_offset = out.len() as u32;
+            out.extend_from_slice(data);
+            let off = phoff as usize + i * (phentsize as usize);
+            out[off..off + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&p_offset.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&addr.to_le_bytes());
+            out[off + 12..off + 16].copy_from_slice(&addr.to_le_bytes());
+            out[off + 16..off + 20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            out[off + 20..off + 24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            out[off + 24..off + 28].copy_from_slice(&5u32.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn loads_ihex_with_extended_linear_address_and_ff_gaps() {
+        let mut hex = String::new();
+        hex.push_str(&make_ihex_record(0, 0x04, &[0x08, 0x00]));
+        hex.push_str(&make_ihex_record(0x0000, 0x00, &[0x11, 0x22, 0x33, 0x44]));
+        hex.push_str(&make_ihex_record(0x0008, 0x00, &[0xAA, 0xBB]));
+        hex.push_str(&make_ihex_record(0, 0x05, &[0x08, 0x00, 0x00, 0x09]));
+        hex.push_str(&make_ihex_record(0, 0x01, &[]));
+
+        let loaded = load_firmware(hex.as_bytes(), 0x0800_0000).expect("parse ihex");
+        assert_eq!(loaded.format, FirmwareFormat::IntelHex);
+        assert_eq!(loaded.base, 0x0800_0000);
+        assert_eq!(loaded.entry, Some(0x0800_0009));
+        assert_eq!(
+            loaded.image,
+            vec![0x11, 0x22, 0x33, 0x44, 0xFF, 0xFF, 0xFF, 0xFF, 0xAA, 0xBB]
+        );
+        assert_eq!(
+            loaded.segments,
+            vec![(0x0800_0000, 0x0800_0004), (0x0800_0008, 0x0800_000A)]
+        );
+    }
+
+    #[test]
+    fn loads_elf32_arm_segments_and_fills_gaps() {
+        let seg0 = [0x00, 0x00, 0x02, 0x20, 0x09, 0x00, 0x00, 0x08];
+        let seg1 = [0xDE, 0xAD, 0xBE, 0xEF];
+        let elf = make_elf32(&[(0x0800_0000, &seg0), (0x0800_0010, &seg1)], 0x0800_0009);
+
+        let loaded = load_firmware(&elf, 0x0800_0000).expect("parse elf32");
+        assert_eq!(loaded.format, FirmwareFormat::Elf32);
+        assert_eq!(loaded.base, 0x0800_0000);
+        assert_eq!(loaded.entry, Some(0x0800_0009));
+        assert_eq!(loaded.image.len(), 0x14);
+        assert_eq!(&loaded.image[0..8], &seg0);
+        assert_eq!(&loaded.image[8..16], &[0xFF; 8]);
+        assert_eq!(&loaded.image[16..20], &seg1);
+    }
+
+    #[test]
+    fn loads_raw_binary_unchanged() {
+        let raw = vec![0x00, 0x20, 0x00, 0x20, 0x09, 0x00, 0x00, 0x08];
+        let loaded = load_firmware(&raw, 0x0800_4000).expect("raw");
+        assert_eq!(loaded.format, FirmwareFormat::RawBin);
+        assert_eq!(loaded.base, 0x0800_4000);
+        assert_eq!(loaded.image, raw);
+    }
+
+    #[test]
+    fn inspect_and_init_detect_f4_peripherals_and_vectors() {
+        let mut blob = Vec::new();
+        for w in [
+            0x2002_0000u32,
+            0x0800_0101u32,
+            0x4002_3800u32,
+            0x4002_3C00u32,
+            0x4001_1000u32,
+            0x5000_0000u32,
+        ] {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        let report = inspect_firmware(&blob, None).expect("inspect");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f405"));
+        assert!(report.has_usb_otg_fs);
+        let vec = report.vector.as_ref().expect("vector");
+        assert_eq!(vec.initial_sp, 0x2002_0000);
+        assert_eq!(vec.reset_pc, 0x0800_0100);
+        assert!(vec.thumb);
+
+        let yaml = generate_init_yaml(&report, None, "probe-test", false).expect("init yaml");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap())
+            .expect("generated yaml must parse");
+        assert_eq!(parsed.chip.as_deref(), Some("stm32f405"));
+        assert!(parsed.clock.virtual_us);
+    }
+}

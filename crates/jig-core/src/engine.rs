@@ -252,6 +252,7 @@ struct F4Block {
     cells: std::collections::BTreeMap<u32, u32>,
     key_stage: u8,
     idcode: u32,
+    pending_erase: Option<(u32, u32)>,
 }
 
 /// Sticky register file for an unmodeled window (`stm32_mmio`).
@@ -498,6 +499,13 @@ pub struct Engine {
     mmio_log: Option<mmio_trace::MmioLog>,
     poll: poll::PollState,
     pub irq: IrqState,
+    flash_base: u32,
+    flash_size: u32,
+    pub flash_pages_open: bool,
+    pub flash_open_page: Option<u32>,
+    flash_close_pending: bool,
+    flash_pending_erase: Option<(u32, u32)>,
+    flash_skip_erase_pc: Option<u32>,
 }
 
 impl Engine {
@@ -633,6 +641,13 @@ impl Engine {
             mmio_log: None,
             poll: poll::PollState::new(),
             irq: IrqState::new(),
+            flash_base: 0,
+            flash_size: 0,
+            flash_pages_open: false,
+            flash_open_page: None,
+            flash_close_pending: false,
+            flash_pending_erase: None,
+            flash_skip_erase_pc: None,
         }
     }
 
@@ -814,12 +829,104 @@ impl Engine {
             cells: std::collections::BTreeMap::new(),
             key_stage: 0,
             idcode,
+            pending_erase: None,
         };
         block.reset();
         let index = self.devs.len();
         self.devs.push(Dev::F4(block));
         Some(index)
     }
+
+    /// Register the internal flash window so an unlocked flash controller with
+    /// PG set can toggle write access and execute sector/mass erases.
+    pub fn set_flash_window(&mut self, base: u32, size: u32) {
+        self.flash_base = base;
+        self.flash_size = size;
+        self.flash_pages_open = false;
+        self.flash_open_page = None;
+        self.flash_close_pending = false;
+        self.flash_pending_erase = None;
+        self.flash_skip_erase_pc = None;
+    }
+
+    /// True if address lies strictly inside the registered flash bank (never 0x0).
+    pub fn in_flash_window(&self, addr: u64) -> bool {
+        if self.flash_size == 0 {
+            return false;
+        }
+        let start = u64::from(self.flash_base);
+        let end = start + u64::from(self.flash_size);
+        addr >= start && addr < end
+    }
+
+    /// Take a pending flash sector/mass erase (outside uc_emu_start) and clamp
+    /// it to the registered flash window.
+    pub fn take_flash_erase(&mut self) -> Option<(u32, u32)> {
+        let (base, size) = self.flash_pending_erase.take()?;
+        if self.flash_size == 0 || size == 0 {
+            return None;
+        }
+        let flash_start = u64::from(self.flash_base);
+        let flash_end = flash_start + u64::from(self.flash_size);
+        let req_start = u64::from(base);
+        let req_end = req_start.saturating_add(u64::from(size));
+        let start = req_start.max(flash_start);
+        let end = req_end.min(flash_end);
+        if start >= end {
+            return None;
+        }
+        Some((start as u32, (end - start) as u32))
+    }
+
+    /// True when a flash controller is unlocked (LOCK == 0).
+    pub fn flash_unlocked(&self) -> bool {
+        self.devs.iter().any(|dev| {
+            let Dev::F4(block) = dev else {
+                return false;
+            };
+            if block.kind != F4_FLASH {
+                return false;
+            }
+            (block.word_value(0x10) & (1 << 31)) == 0
+        })
+    }
+
+    /// True when a flash controller is unlocked (LOCK == 0) and PG == 1.
+    pub fn flash_programming_active(&self) -> bool {
+        self.devs.iter().any(|dev| {
+            let Dev::F4(block) = dev else {
+                return false;
+            };
+            if block.kind != F4_FLASH {
+                return false;
+            }
+            let cr = block.word_value(0x10);
+            (cr & (1 << 31)) == 0 && (cr & 1) != 0
+        })
+    }
+
+    /// If flash pages were opened for PG writes and the flash controller is now
+    /// re-locked, stop uc_emu_start so the host can re-protect only those pages.
+    pub fn request_flash_protect_sync(&mut self) {
+        if self.flash_pages_open && !self.flash_unlocked() {
+            self.flash_close_pending = true;
+            if self.uc != 0 && self.emu_stop != 0 {
+                self.emu_stop();
+            }
+        }
+    }
+
+    /// True when open flash pages should be re-protected back to RX.
+    pub fn take_flash_close(&mut self) -> bool {
+        if self.flash_close_pending || (self.flash_pages_open && !self.flash_unlocked()) {
+            self.flash_close_pending = false;
+            self.flash_pages_open = false;
+            return true;
+        }
+        false
+    }
+
+
 
     /// Architectural FPU reset. `configure` owns the `fpu` flag; this owns the
     /// registers a hostless Cortex-M4F stacks.
@@ -3964,7 +4071,29 @@ impl Engine {
             6 => self.write_systick(index, offset, size, value),
             8 => self.write_sticky_raw(index, offset, size, value),
             9 => self.write_simple(index, offset, size, value),
-            10 => self.write_simple(index, offset, size, value),
+            10 => {
+                let effect = self.write_simple(index, offset, size, value);
+                let (is_flash, erase) = match &mut self.devs[index] {
+                    Dev::F4(dev) if dev.kind == F4_FLASH => (true, dev.pending_erase.take()),
+                    _ => (false, None),
+                };
+                if is_flash {
+                    if let Some((ebase, esize)) = erase {
+                        let pc = self.reg_read(self.reg_pc).unwrap_or(0) as u32 & !1;
+                        if self.flash_skip_erase_pc == Some(pc) {
+                            self.flash_skip_erase_pc = None;
+                        } else {
+                            self.flash_skip_erase_pc = Some(pc);
+                            self.flash_pending_erase = Some((ebase, esize));
+                            if self.uc != 0 && self.emu_stop != 0 {
+                                self.emu_stop();
+                            }
+                        }
+                    }
+                    self.request_flash_protect_sync();
+                }
+                effect
+            }
             11 => self.write_bus(index, offset, size, value),
             12 => {
                 let ok = match &mut self.devs[index] {
@@ -6088,12 +6217,29 @@ impl F4Block {
     fn transform_read(&self, word: u32, stored: u32) -> u32 {
         match self.kind {
             F4_PWR if word == 0x04 => {
-                let vos = (self.word_value(0) >> 14) & 3;
-                if vos != 0 {
-                    stored | (1 << 14)
+                let cr = self.word_value(0);
+                let mut value = stored;
+                if (cr >> 14) & 3 != 0 {
+                    value |= 1 << 14;
                 } else {
-                    stored & !(1 << 14)
+                    value &= !(1 << 14);
                 }
+                if cr & (1 << 16) != 0 {
+                    value |= 1 << 16;
+                } else {
+                    value &= !(1 << 16);
+                }
+                if cr & (1 << 17) != 0 {
+                    value |= 1 << 17;
+                } else {
+                    value &= !(1 << 17);
+                }
+                if stored & (1 << 9) != 0 {
+                    value |= 1 << 3;
+                } else {
+                    value &= !(1 << 3);
+                }
+                value
             }
             F4_FLASH if word == 0x04 || word == 0x08 => 0,
             F4_FLASH if word == 0x0C => stored & !(1 << 16),
@@ -6133,6 +6279,28 @@ impl F4Block {
                 0
             }
             F4_FLASH if word == 0x0C => old & !new & !(1 << 16),
+            F4_FLASH if word == 0x10 => {
+                const LOCK: u32 = 1 << 31;
+                const STRT: u32 = 1 << 16;
+                const SER: u32 = 1 << 1;
+                const MER: u32 = 1 << 2;
+                if old & LOCK != 0 {
+                    return old;
+                }
+                if new & LOCK != 0 {
+                    return (new | LOCK) & !STRT;
+                }
+                if new & STRT != 0 {
+                    if new & SER != 0 {
+                        let snb = (new >> 3) & 0xF;
+                        self.pending_erase = Some(f4_flash_sector(snb));
+                    } else if new & MER != 0 {
+                        self.pending_erase = Some((0x0800_0000, u32::MAX));
+                    }
+                    return new & !STRT;
+                }
+                new
+            }
             F4_IWDG if word == 0x00 => 0,
             F4_WWDG if word == 0x08 => old & new,
             F4_CRC if word == 0x00 => crc_word(old, new),
@@ -6167,6 +6335,16 @@ impl F4Block {
             F4_DBGMCU if word == 0 => self.idcode,
             _ => new,
         }
+    }
+}
+
+fn f4_flash_sector(snb: u32) -> (u32, u32) {
+    match snb {
+        0..=3 => (0x0800_0000 + snb * 0x4000, 0x4000),
+        4 => (0x0801_0000, 0x10000),
+        5..=11 => (0x0802_0000 + (snb - 5) * 0x20000, 0x20000),
+        12..=15 => (0x0810_0000 + (snb - 12) * 0x4000, 0x4000),
+        _ => (0x0800_0000, 0),
     }
 }
 
@@ -6630,6 +6808,45 @@ mod tests {
         ));
         assert_eq!(eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 31), 0);
         assert_eq!(eng.on_mmio_read(0x4002_3C04, 4).unwrap(), 0);
+        // PWR_CSR reflects ODRDY, ODSWRDY, and BRR when enabled.
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_7000, 4, (3 << 14) | (1 << 16) | (1 << 17)),
+            Effect::Done
+        ));
+        let csr = eng.on_mmio_read(0x4000_7004, 4).unwrap();
+        assert_ne!(csr & (1 << 16), 0);
+        assert_ne!(csr & (1 << 17), 0);
+        assert_eq!(csr & (1 << 3), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_7004, 4, 1 << 9),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4000_7004, 4).unwrap() & (1 << 3), 0);
+
+        // Unlocked FLASH_CR accepts PG and sector erase, and re-locking blocks PG.
+        assert!(!eng.flash_programming_active());
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C10, 4, 1),
+            Effect::Done
+        ));
+        assert!(eng.flash_programming_active());
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C10, 4, (1 << 1) | (1 << 3) | (1 << 16)),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 16), 0);
+        assert!(!eng.flash_programming_active());
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C10, 4, 1 << 31),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x4002_3C10, 4).unwrap() & (1 << 31), 0);
+        // Locked FLASH_CR ignores PG writes.
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C10, 4, 1),
+            Effect::Done
+        ));
+        assert!(!eng.flash_programming_active());
         let _ = flash;
 
         eng.add_f4(F4_SYSCFG, 0x4001_3800, 0x400, 0).unwrap();

@@ -142,6 +142,9 @@ pub struct Campaign {
     /// this. Boot chunks that did not restore keep the engine's `it_end`.
     resume_snapshot: bool,
     kinds: Vec<DevKind>,
+    all_uarts: Vec<(String, u32)>,
+    all_usbs: Vec<String>,
+    writable_flash_pages: Vec<u32>,
     uart: Option<u32>,
     uart_max: usize,
     /// Ordinal passed to `usb_cdc_ready` / `usb_cdc_push_out` / `usb_cdc_drain_in`.
@@ -170,6 +173,85 @@ pub struct Campaign {
 
 impl Campaign {
     pub fn boot(config: &MachineConfig, firmware: &[u8]) -> Result<Self, String> {
+        let started = Instant::now();
+        let mut campaign = Self::boot_raw(config, firmware)?;
+        let fuzz = config.fuzz.as_ref();
+        let mode = fuzz.map(|f| f.checkpoint_mode.as_str()).unwrap_or("boot");
+        let stop = match mode {
+            "instructions" => {
+                let count = fuzz
+                    .and_then(|f| f.checkpoint_instructions)
+                    .ok_or("checkpoint instructions missing")?;
+                campaign.execute(count, config.run.timeout_ms.max(0) as u64, None)?
+            }
+            "banner" => {
+                let idle = fuzz
+                    .and_then(|f| f.checkpoint_idle)
+                    .ok_or("banner checkpoint needs idle_instructions")?;
+                let cap = fuzz
+                    .and_then(|f| f.checkpoint_max)
+                    .unwrap_or(config.run.max_instructions.max(0) as u64);
+                let stop =
+                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle))?;
+                if stop.status != "halted" {
+                    return Err(format!(
+                        "banner checkpoint did not go quiet ({status}: {detail})",
+                        status = stop.status,
+                        detail = stop.detail
+                    ));
+                }
+                stop
+            }
+            _ if campaign.usb.is_some() => {
+                let cap = config.run.max_instructions.max(0) as u64;
+                let timeout = config.run.timeout_ms.max(0) as u64;
+                campaign.boot_until_usb(cap, timeout)?
+            }
+            _ => RunStop {
+                status: "boot".into(),
+                detail: String::new(),
+                instructions: 0,
+                pc: read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32,
+            },
+        };
+        if mode == "instructions"
+            && (stop.status != "instruction_limit"
+                || stop.instructions != fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0))
+        {
+            return Err(format!(
+                "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
+                stop.instructions,
+                stop.status,
+                stop.detail,
+                fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
+            ));
+        }
+        if let Some(index) = campaign.usb {
+            if !campaign.eng.usb_cdc_ready(index as usize) {
+                return Err(format!(
+                    "usb cdc on {} was not ready at the checkpoint after {} instructions ({status}: {detail})",
+                    campaign.usb_name,
+                    stop.instructions,
+                    status = stop.status,
+                    detail = stop.detail
+                ));
+            }
+            let _ = campaign.eng.usb_cdc_drain_in(index as usize);
+        }
+        campaign.capture()?;
+        campaign.eng.irq_finish(stop.status == "fault");
+        campaign.boot = BootReport {
+            checkpoint_pc: stop.pc,
+            boot_instructions: stop.instructions,
+            boot_fallbacks: campaign.host.fallbacks.clone(),
+            boot_slow: campaign.host.slow,
+            boot_ms: started.elapsed().as_secs_f64() * 1000.0,
+            status: stop.status,
+        };
+        Ok(campaign)
+    }
+
+    pub(crate) fn boot_raw(config: &MachineConfig, firmware: &[u8]) -> Result<Self, String> {
         if config.arch != "cortex-m" {
             return Err(format!(
                 "standalone runner supports cortex-m, not {}",
@@ -185,7 +267,16 @@ impl Campaign {
                     .to_string(),
             );
         }
-        let started = Instant::now();
+        let loaded = crate::firmware::load_firmware(firmware, config.load_base)?;
+        let load_base = loaded.base;
+        let image = &loaded.image;
+        let vector_base = if loaded.format != crate::firmware::FirmwareFormat::RawBin
+            && config.boot.vector_base == config.load_base
+        {
+            load_base
+        } else {
+            config.boot.vector_base
+        };
         let mut uc = std::ptr::null_mut();
         let mode = unicorn_ffi::UC_MODE_THUMB
             | unicorn_ffi::UC_MODE_MCLASS
@@ -210,16 +301,19 @@ impl Campaign {
             .iter()
             .find(|r| r.name == "flash")
             .ok_or("chip map has no flash")?;
-        if firmware.len() as u64 > flash.size as u64 {
+        let flash_start = u64::from(flash.base);
+        let flash_end = flash_start + u64::from(flash.size);
+        let img_start = u64::from(load_base);
+        let img_end = img_start + image.len() as u64;
+        if img_start < flash_start || img_end > flash_end {
             unsafe { uc_close(uc) };
             return Err(format!(
-                "firmware is {} bytes and flash is {} bytes",
-                firmware.len(),
-                flash.size
+                "firmware ({img_start:#010x}..{img_end:#010x}, {} bytes) does not fit in flash ({flash_start:#010x}..{flash_end:#010x})",
+                image.len(),
             ));
         }
-        write_mem(uc, config.load_base, firmware)?;
-        mirror_flash_alias(uc, config, firmware)?;
+        write_mem(uc, load_base, image)?;
+        mirror_flash_alias(uc, config, load_base, image)?;
         for (addr, blob) in &config.seeds {
             write_mem(uc, *addr, blob)?;
         }
@@ -266,12 +360,13 @@ impl Campaign {
             reg_r0: unicorn_ffi::UC_ARM_REG_R0,
         });
         gate.arm(&eng)?;
+        eng.set_flash_window(flash.base, flash.size);
         let sram = config
             .memory
             .iter()
             .find(|r| r.name == "sram")
             .ok_or("chip map has no sram")?;
-        let Claimed { uart, kinds, usbs } = claim(&mut eng, config)?;
+        let Claimed { uart, uarts, kinds, usbs } = claim(&mut eng, config)?;
         let rams = config
             .memory
             .iter()
@@ -374,8 +469,8 @@ impl Campaign {
             }
             _ => (uart, None, String::new(), 0, false),
         };
-        boot_cpu(uc, config)?;
-        let vtor = config.boot.vector_base & 0xFFFF_FF80;
+        boot_cpu(uc, config, vector_base)?;
+        let vtor = vector_base & 0xFFFF_FF80;
         eng.load_nvic(&clean_nvic(vtor, cpu.cpuid));
         eng.reset_fpu(cpu.fpu);
         let enabled = u32::from(config.run.irq_policy);
@@ -383,7 +478,7 @@ impl Campaign {
         eng.set_halts(&config.run.halt_addresses, false);
 
         let fpu_state = eng.store_fpu();
-        let mut campaign = Campaign {
+        let campaign = Campaign {
             uc,
             eng,
             gate,
@@ -400,6 +495,9 @@ impl Campaign {
             },
             resume_snapshot: false,
             kinds,
+            all_uarts: uarts,
+            all_usbs: usbs,
+            writable_flash_pages: Vec::new(),
             uart: uart_index,
             uart_max,
             usb: usb_index,
@@ -441,80 +539,132 @@ impl Campaign {
                 status: "boot".into(),
             },
         };
-        let mode = fuzz.map(|f| f.checkpoint_mode.as_str()).unwrap_or("boot");
-        let stop = match mode {
-            "instructions" => {
-                let count = fuzz
-                    .and_then(|f| f.checkpoint_instructions)
-                    .ok_or("checkpoint instructions missing")?;
-                campaign.execute(count, config.run.timeout_ms.max(0) as u64, None)?
-            }
-            "banner" => {
-                let idle = fuzz
-                    .and_then(|f| f.checkpoint_idle)
-                    .ok_or("banner checkpoint needs idle_instructions")?;
-                let cap = fuzz
-                    .and_then(|f| f.checkpoint_max)
-                    .unwrap_or(config.run.max_instructions.max(0) as u64);
-                let stop =
-                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle))?;
-                if stop.status != "halted" {
-                    return Err(format!(
-                        "banner checkpoint did not go quiet ({status}: {detail})",
-                        status = stop.status,
-                        detail = stop.detail
-                    ));
-                }
-                stop
-            }
-            _ if campaign.usb.is_some() => {
-                let cap = config.run.max_instructions.max(0) as u64;
-                let timeout = config.run.timeout_ms.max(0) as u64;
-                campaign.boot_until_usb(cap, timeout)?
-            }
-            _ => RunStop {
-                status: "boot".into(),
-                detail: String::new(),
-                instructions: 0,
-                pc: read_reg(uc, unicorn_ffi::UC_ARM_REG_PC)? as u32,
-            },
-        };
-        if mode == "instructions"
-            && (stop.status != "instruction_limit"
-                || stop.instructions != fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0))
-        {
-            return Err(format!(
-                "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
-                stop.instructions,
-                stop.status,
-                stop.detail,
-                fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
-            ));
-        }
-        if let Some(index) = campaign.usb {
-            if !campaign.eng.usb_cdc_ready(index as usize) {
-                return Err(format!(
-                    "usb cdc on {} was not ready at the checkpoint after {} instructions ({status}: {detail})",
-                    campaign.usb_name,
-                    stop.instructions,
-                    status = stop.status,
-                    detail = stop.detail
-                ));
-            }
-            // Enumeration replies are not part of the next testcase.
-            let _ = campaign.eng.usb_cdc_drain_in(index as usize);
-        }
-        campaign.capture()?;
-        campaign.eng.irq_finish(stop.status == "fault");
-        campaign.boot = BootReport {
-            checkpoint_pc: stop.pc,
-            boot_instructions: stop.instructions,
-            boot_fallbacks: campaign.host.fallbacks.clone(),
-            boot_slow: campaign.host.slow,
-            boot_ms: started.elapsed().as_secs_f64() * 1000.0,
-            status: stop.status,
-        };
         Ok(campaign)
+    }
+
+    pub(crate) fn probe_step(&mut self, insns: u64, timeout_ms: u64) -> Result<(String, String, u64, u32), String> {
+        let stop = self.execute(insns, timeout_ms, None)?;
+        Ok((stop.status, stop.detail, stop.instructions, stop.pc))
+    }
+
+    pub(crate) fn drain_all_uarts(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (name, index) in &self.all_uarts {
+            let bytes = copy_queue(&self.eng, *index, true);
+            if !bytes.is_empty() {
+                let mut state = usart_zero();
+                self.eng.store_usart(*index, &mut state);
+                let nctrl = self.eng.usart_ctrls(*index, std::ptr::null_mut(), 0).max(0) as usize;
+                let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+                if nctrl > 0 {
+                    self.eng.usart_ctrls(*index, ctrl.as_mut_ptr(), nctrl as u32);
+                }
+                let rx = copy_queue(&self.eng, *index, false);
+                let _ = self.eng.load_usart(*index, &state, &ctrl, &[], &rx);
+                out.push((name.clone(), bytes));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn poll_usb_ready(&mut self) -> Vec<(String, bool, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (idx, name) in self.all_usbs.iter().enumerate() {
+            let ready = self.eng.usb_cdc_ready(idx);
+            let banner = if ready {
+                self.eng.usb_cdc_drain_in(idx)
+            } else {
+                Vec::new()
+            };
+            out.push((name.clone(), ready, banner));
+        }
+        out
+    }
+
+    pub(crate) fn boot_fallbacks(&self) -> &[u32] {
+        &self.host.fallbacks
+    }
+
+    pub(crate) fn sample_stall(
+        &mut self,
+        insns: u64,
+        timeout_ms: u64,
+    ) -> Result<(Vec<(u32, u64)>, Vec<(u32, u64)>), String> {
+        #[derive(Default)]
+        struct Sample {
+            pcs: BTreeMap<u32, u64>,
+            mmio: BTreeMap<u32, u64>,
+        }
+        extern "C" fn on_sample_block(
+            _uc: *mut c_void,
+            address: u64,
+            _size: u32,
+            user: *mut c_void,
+        ) {
+            if user.is_null() {
+                return;
+            }
+            let sample = unsafe { &mut *(user as *mut Sample) };
+            *sample.pcs.entry(address as u32).or_insert(0) += 1;
+        }
+        extern "C" fn on_sample_mmio(
+            _uc: *mut c_void,
+            _kind: i32,
+            address: u64,
+            _size: i32,
+            _value: i64,
+            user: *mut c_void,
+        ) {
+            if user.is_null() {
+                return;
+            }
+            let sample = unsafe { &mut *(user as *mut Sample) };
+            *sample.mmio.entry(address as u32).or_insert(0) += 1;
+        }
+
+        let mut sample = Box::new(Sample::default());
+        let user = sample.as_mut() as *mut Sample as *mut c_void;
+        let mut h_block: u64 = 0;
+        let mut h_mmio: u64 = 0;
+        unsafe {
+            let _ = uc_hook_add(
+                self.uc,
+                &mut h_block,
+                unicorn_ffi::UC_HOOK_BLOCK,
+                on_sample_block as *mut c_void,
+                user,
+                1,
+                0,
+            );
+            let _ = uc_hook_add(
+                self.uc,
+                &mut h_mmio,
+                unicorn_ffi::UC_HOOK_MEM_READ,
+                on_sample_mmio as *mut c_void,
+                user,
+                0x4000_0000,
+                0x5FFF_FFFF,
+            );
+            unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb());
+        }
+        let res = self.execute(insns, timeout_ms, None);
+        unsafe {
+            if h_block != 0 {
+                let _ = uc_hook_del(self.uc, h_block);
+            }
+            if h_mmio != 0 {
+                let _ = uc_hook_del(self.uc, h_mmio);
+            }
+            unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb());
+        }
+        res?;
+        let mut pcs: Vec<(u32, u64)> = sample.pcs.into_iter().collect();
+        pcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pcs.truncate(8);
+        let mut mmio: Vec<(u32, u64)> = sample.mmio.into_iter().collect();
+        mmio.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        mmio.truncate(8);
+        Ok((pcs, mmio))
     }
 
     /// True only during [`Campaign::exec_traced`], while the code hook is installed.
@@ -823,6 +973,43 @@ impl Campaign {
             // A redirect miss stops with UC_ERR_OK and an empty detail. Python
             // starts again at redirect_pc from the callback. Resume here, at
             // the same CPU and peripheral state, with the time still left.
+            let mut flash_resumed = false;
+            if let Some((ebase, esize)) = self.eng.take_flash_erase() {
+                let ff = vec![0xFFu8; esize as usize];
+                write_mem(self.uc, ebase, &ff)?;
+                unsafe {
+                    unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
+                }
+                flash_resumed = true;
+            }
+            if let Some(page) = self.eng.flash_open_page.take() {
+                if !self.writable_flash_pages.contains(&page) {
+                    on_flash_protect(self.uc, page, PAGE, true);
+                    self.writable_flash_pages.push(page);
+                    self.eng.flash_pages_open = true;
+                }
+                status = unicorn_ffi::UC_ERR_OK;
+                flash_resumed = true;
+            }
+            if self.eng.take_flash_close() {
+                for page in self.writable_flash_pages.drain(..) {
+                    on_flash_protect(self.uc, page, PAGE, false);
+                }
+                flash_resumed = true;
+            }
+            if flash_resumed {
+                let instructions = self.eng.instructions;
+                let under_limit = max_instructions == 0 || instructions < max_instructions;
+                if status == unicorn_ffi::UC_ERR_OK
+                    && !self.eng.faulted()
+                    && timed_out == 0
+                    && under_limit
+                {
+                    let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                    start_pc = u64::from(pc & !1) | 1;
+                    continue;
+                }
+            }
             let Some(target) = self.eng.take_redirect_restart() else {
                 break;
             };
@@ -977,6 +1164,12 @@ impl Campaign {
         self.eng.load_nvic(&self.snap.nvic);
         self.eng.load_fpu(&self.snap.fpu);
         restore_devices(&mut self.eng, &self.snap.devices);
+        if self.eng.take_flash_close() || !self.writable_flash_pages.is_empty() {
+            for page in self.writable_flash_pages.drain(..) {
+                on_flash_protect(self.uc, page, PAGE, false);
+            }
+            self.eng.flash_pages_open = false;
+        }
         self.resume_snapshot = true;
         Ok(())
     }
@@ -1014,6 +1207,7 @@ struct RunStop {
 
 struct Claimed {
     uart: Option<u32>,
+    uarts: Vec<(String, u32)>,
     kinds: Vec<DevKind>,
     usbs: Vec<String>,
 }
@@ -1264,6 +1458,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
     }
     Ok(Claimed {
         uart: uart_index,
+        uarts,
         kinds,
         usbs,
     })
@@ -1425,6 +1620,7 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
 fn mirror_flash_alias(
     uc: *mut c_void,
     config: &MachineConfig,
+    load_base: u32,
     firmware: &[u8],
 ) -> Result<(), String> {
     let Some(alias) = config
@@ -1441,7 +1637,7 @@ fn mirror_flash_alias(
     else {
         return Ok(());
     };
-    let image_start = u64::from(config.load_base);
+    let image_start = u64::from(load_base);
     let image_end = image_start + firmware.len() as u64;
     let flash_start = u64::from(flash.base);
     let flash_end = flash_start + u64::from(flash.size);
@@ -1543,10 +1739,10 @@ fn protect(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn boot_cpu(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+fn boot_cpu(uc: *mut c_void, config: &MachineConfig, vector_base: u32) -> Result<(), String> {
     let (sp, entry) = if config.boot.mode == "vector" {
         let mut buf = [0u8; 8];
-        read_mem(uc, config.boot.vector_base, &mut buf)?;
+        read_mem(uc, vector_base, &mut buf)?;
         let sp = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let entry = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         (sp, entry)
@@ -2026,6 +2222,18 @@ extern "C" fn flush_tlb(uc: *mut c_void) {
     unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_flush_tlb()) };
 }
 
+extern "C" fn on_flash_protect(uc: *mut c_void, base: u32, size: u32, writable: bool) {
+    let perms = if writable {
+        unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE
+    } else {
+        unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_EXEC
+    };
+    unsafe {
+        let _ = uc_mem_protect(uc, u64::from(base), size as usize, perms);
+        unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_flush_tlb());
+    }
+}
+
 extern "C" fn on_slow(addr: u64, size: u32, user: *mut c_void) {
     if user.is_null() {
         return;
@@ -2075,6 +2283,13 @@ extern "C" fn on_mem_fault(
         unicorn_ffi::UC_MEM_WRITE_PROT => ("prot write", true),
         _ => ("unmapped access", false),
     };
+    if kind == unicorn_ffi::UC_MEM_WRITE_PROT && !host.eng.is_null() {
+        let eng = unsafe { &mut *host.eng };
+        if eng.flash_programming_active() && eng.in_flash_window(address) {
+            eng.flash_open_page = Some((address as u32) & !0xFFF);
+            return false;
+        }
+    }
     if prot || kind == unicorn_ffi::UC_MEM_FETCH_UNMAPPED || !host.action_log {
         if !host.eng.is_null() {
             unsafe {
