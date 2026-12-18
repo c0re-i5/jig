@@ -56,7 +56,8 @@ reset:
     adds r2, r0
     str r1, [r2]
     movw r0, #0x804
-    movs r1, #0
+    // CGINAK | CGONAK. Global OUT NAK must be clear before OUT data is accepted.
+    movw r1, #0x0500
     mov r2, r4
     adds r2, r0
     str r1, [r2]
@@ -210,10 +211,9 @@ rx_len:
 rx_copy:
     cmp r0, #0
     beq rx_more
-    mov r1, r3
-    lsls r1, r1, #12
-    movw r2, #0x1000
-    adds r1, r2
+    // Slave-mode RX data is one shared FIFO. DFIFO0 returns the packet
+    // whose status was popped, for every OUT endpoint.
+    movw r1, #0x1000
     adds r1, r4
 rx_byte:
     cmp r0, #0
