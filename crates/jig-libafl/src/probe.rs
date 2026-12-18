@@ -14,6 +14,7 @@ use crate::firmware::{generate_init_yaml, inspect_firmware, label_peripheral, In
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 30_000_000;
 const CHUNK_INSTRUCTIONS: u64 = 250_000;
 const UART_QUIET_SETTLE: u64 = 1_500_000;
+const UART_RX_QUIET_SETTLE: u64 = 2_000_000;
 const USB_POST_READY_SETTLE: u64 = 500_000;
 const STALL_SAMPLE_INSTRUCTIONS: u64 = 50_000;
 
@@ -57,6 +58,12 @@ pub enum ActiveChannel {
         first_tx_insn: u64,
         total_bytes: usize,
         banner: Vec<u8>,
+    },
+    UartRx {
+        peripheral: String,
+        first_rx_insn: u64,
+        rxneie: bool,
+        status_polls: u32,
     },
 }
 
@@ -106,6 +113,7 @@ pub fn run_probe(
 
     let mut total_instructions: u64 = 0;
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
+    let mut rx_uarts_seen: BTreeMap<String, (u64, bool, u32)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
     let mut fault_detail: Option<String> = None;
@@ -132,6 +140,14 @@ pub fn run_probe(
                 let take = (512 - entry.sample.len()).min(bytes.len());
                 entry.sample.extend_from_slice(&bytes[..take]);
             }
+        }
+
+        for (name, rxneie, polls) in campaign.active_rx_uarts() {
+            let entry = rx_uarts_seen
+                .entry(name)
+                .or_insert((total_instructions, rxneie, polls));
+            entry.1 |= rxneie;
+            entry.2 = polls;
         }
 
         for (name, ready, banner) in campaign.poll_usb_ready() {
@@ -176,6 +192,12 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
+        } else if !inspect.has_usb_otg_fs && uarts.is_empty() && !rx_uarts_seen.is_empty() {
+            let earliest_rx = rx_uarts_seen.values().map(|v| v.0).min().unwrap_or(total_instructions);
+            if total_instructions.saturating_sub(earliest_rx) >= UART_RX_QUIET_SETTLE {
+                stopped_status = "ready".to_string();
+                break;
+            }
         }
     }
 
@@ -206,6 +228,27 @@ pub fn run_probe(
                 first_tx_insn: top.first_tx_insn,
                 total_bytes: top.total_bytes,
                 banner: top.sample.clone(),
+            }),
+            Some(ckpt),
+        )
+    } else if !rx_uarts_seen.is_empty() {
+        let mut rx_list: Vec<(String, u64, bool, u32)> = rx_uarts_seen
+            .into_iter()
+            .map(|(k, (ins, rxneie, polls))| (k, ins, rxneie, polls))
+            .collect();
+        rx_list.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let (periph, first_rx_insn, rxneie, status_polls) = rx_list.remove(0);
+        let ckpt = (first_rx_insn + 500_000).min(total_instructions.max(first_rx_insn));
+        (
+            Some(ActiveChannel::UartRx {
+                peripheral: periph,
+                first_rx_insn,
+                rxneie,
+                status_polls,
             }),
             Some(ckpt),
         )
@@ -265,7 +308,7 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
             let _ = writeln!(yaml, "    max_size: 256");
             let _ = writeln!(yaml, "    newline: true");
         }
-        ActiveChannel::Uart { peripheral, .. } => {
+        ActiveChannel::Uart { peripheral, .. } | ActiveChannel::UartRx { peripheral, .. } => {
             let _ = writeln!(yaml, "  mode: uart");
             let _ = writeln!(yaml, "  uart:");
             let _ = writeln!(yaml, "    name: {peripheral}");
@@ -353,6 +396,17 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
             if !banner.is_empty() {
                 let _ = writeln!(out, "uart_banner: \"{}\"", preview_ascii(banner));
             }
+        }
+        Some(ActiveChannel::UartRx {
+            peripheral,
+            first_rx_insn,
+            rxneie,
+            status_polls,
+        }) => {
+            let _ = writeln!(
+                out,
+                "active_channel: uart_rx ({peripheral}, RX active at {first_rx_insn} insns, rxneie={rxneie}, polls={status_polls})"
+            );
         }
         None => {
             let _ = writeln!(out, "active_channel: none");
@@ -455,6 +509,21 @@ pub fn format_probe_json(report: &ProbeReport) -> String {
                 first_tx_insn,
                 total_bytes,
                 escape_json(&preview_ascii(banner))
+            );
+        }
+        Some(ActiveChannel::UartRx {
+            peripheral,
+            first_rx_insn,
+            rxneie,
+            status_polls,
+        }) => {
+            let _ = writeln!(
+                out,
+                "  \"active_channel\": {{\"kind\": \"uart_rx\", \"peripheral\": \"{}\", \"first_rx_insn\": {}, \"rxneie\": {}, \"status_polls\": {}}},",
+                escape_json(peripheral),
+                first_rx_insn,
+                rxneie,
+                status_polls
             );
         }
         None => {
@@ -668,6 +737,149 @@ mod tests {
                 .contains("prot write at 0x0"),
             "unexpected fault: {:?}",
             null_w.fault_detail
+        );
+    }
+
+    /// Synthetic F4 firmware that programs flash + writes RTC_BKP1R + triggers
+    /// AIRCR.SYSRESETREQ. When loop_forever is false, the post-reset boot
+    /// verifies RCC_CSR.SFTRSTF, RTC_BKP1R, and the programmed flash word and
+    /// emits "R" on USART1.
+    fn synthetic_soft_reset_f4(loop_forever: bool) -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000); // SP
+        push_u32(&mut img, 0x0800_0009); // Reset
+        let insn = ldr_pc(&img, 4, 0x60); push_u16(&mut img, insn); // r4 = RTC_BKP1R
+        let insn = ldr_pc(&img, 3, 0x64); push_u16(&mut img, insn); // r3 = 0x1234_5678
+        push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
+        push_u16(&mut img, 0x4298); // cmp r0, r3
+        if loop_forever {
+            push_u16(&mut img, 0xBF00); // nop (always reset)
+        } else {
+            push_u16(&mut img, 0xD016); // beq +44 -> offset 0x42
+        }
+        // First boot: write RTC_BKP1R, unlock + program flash 0x0800_4000, then SYSRESETREQ
+        push_u16(&mut img, 0x6023); // str r3, [r4, #0]  RTC_BKP1R = 0x1234_5678
+        let insn = ldr_pc(&img, 5, 0x68); push_u16(&mut img, insn); // r5 = FLASH
+        let insn = ldr_pc(&img, 1, 0x6C); push_u16(&mut img, insn); // r1 = KEY1
+        push_u16(&mut img, 0x6069); // str r1, [r5, #4]
+        let insn = ldr_pc(&img, 1, 0x70); push_u16(&mut img, insn); // r1 = KEY2
+        push_u16(&mut img, 0x6069); // str r1, [r5, #4]
+        push_u16(&mut img, 0x2101); // movs r1, #1 (PG)
+        push_u16(&mut img, 0x6129); // str r1, [r5, #0x10]
+        let insn = ldr_pc(&img, 2, 0x74); push_u16(&mut img, insn); // r2 = 0x0800_4000
+        push_u16(&mut img, 0x6013); // str r3, [r2, #0]  program flash
+        let insn = ldr_pc(&img, 1, 0x78); push_u16(&mut img, insn); // r1 = LOCK
+        push_u16(&mut img, 0x6129); // str r1, [r5, #0x10]
+        let insn = ldr_pc(&img, 6, 0x7C); push_u16(&mut img, insn); // r6 = AIRCR
+        let insn = ldr_pc(&img, 1, 0x80); push_u16(&mut img, insn); // r1 = 0x05FA_0004
+        push_u16(&mut img, 0x6031); // str r1, [r6, #0]  SYSRESETREQ
+        push_u16(&mut img, 0xE7FE); // b .
+        while img.len() < 0x42 {
+            push_u16(&mut img, 0xBF00);
+        }
+        // post_reset at 0x42: verify flash[0x0800_4000] == r3 and RCC_CSR.SFTRSTF != 0
+        let insn = ldr_pc(&img, 2, 0x74); push_u16(&mut img, insn); // r2 = 0x0800_4000
+        push_u16(&mut img, 0x6810); // ldr r0, [r2, #0]
+        push_u16(&mut img, 0x4298); // cmp r0, r3
+        push_u16(&mut img, 0xD106); // bne spin
+        let insn = ldr_pc(&img, 2, 0x84); push_u16(&mut img, insn); // r2 = RCC_CSR
+        push_u16(&mut img, 0x6810); // ldr r0, [r2, #0]
+        push_u16(&mut img, 0x0F00); // lsrs r0, r0, #28
+        push_u16(&mut img, 0xD002); // beq spin
+        let insn = ldr_pc(&img, 5, 0x88); push_u16(&mut img, insn); // r5 = USART1
+        push_u16(&mut img, 0x2052); // movs r0, #'R'
+        push_u16(&mut img, 0x6068); // str r0, [r5, #4]
+        push_u16(&mut img, 0xE7FE); // spin: b .
+        while img.len() < 0x60 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4000_2854); // 0x60 RTC_BKP1R
+        push_u32(&mut img, 0x1234_5678); // 0x64 magic
+        push_u32(&mut img, 0x4002_3C00); // 0x68 FLASH
+        push_u32(&mut img, 0x4567_0123); // 0x6C KEY1
+        push_u32(&mut img, 0xCDEF_89AB); // 0x70 KEY2
+        push_u32(&mut img, 0x0800_4000); // 0x74 flash target
+        push_u32(&mut img, 0x8000_0000); // 0x78 LOCK
+        push_u32(&mut img, 0xE000_ED0C); // 0x7C AIRCR
+        push_u32(&mut img, 0x05FA_0004); // 0x80 VECTKEY | SYSRESETREQ
+        push_u32(&mut img, 0x4002_3874); // 0x84 RCC_CSR
+        push_u32(&mut img, 0x4001_1000); // 0x88 USART1
+        push_u32(&mut img, 0x4002_3800); // 0x8C RCC
+        img
+    }
+
+    #[test]
+    fn soft_reset_preserves_flash_and_rtc_backup_and_caps_loops() {
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let ok = run_probe(&synthetic_soft_reset_f4(false), None, &opts).expect("soft reset ok");
+        assert_eq!(ok.status, "ready", "{ok:?}");
+        match ok.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart { banner, .. } => assert_eq!(banner, b"R"),
+            other => panic!("expected uart, got {other:?}"),
+        }
+
+        let looped = run_probe(&synthetic_soft_reset_f4(true), None, &opts).expect("soft reset cap");
+        assert_eq!(looped.status, "fault", "{looped:?}");
+        assert!(
+            looped
+                .fault_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("core reset request 1"),
+            "unexpected detail: {:?}",
+            looped.fault_detail
+        );
+    }
+
+    #[test]
+    fn probe_detects_silent_uart_rx_channel_and_svc_0x3f_default_stub() {
+        let mut img = Vec::new();
+        // Vector table: 16 entries (0x40 bytes), SVCall (vec 11) points to b . at 0x40
+        push_u32(&mut img, 0x2002_0000); // SP
+        push_u32(&mut img, 0x0800_0045); // Reset at 0x44
+        for _ in 2..16u32 {
+            push_u32(&mut img, 0x0800_0041);
+        }
+        // 0x40: Default_Handler: b . ; nop
+        push_u16(&mut img, 0xE7FE);
+        push_u16(&mut img, 0xBF00);
+        // 0x44: Reset: svc #0x3f, then enable USART2 CR1 = UE|RE|RXNEIE, then spin
+        push_u16(&mut img, 0xDF3F); // svc #0x3f
+        let insn = ldr_pc(&img, 4, 0x60); push_u16(&mut img, insn); // r4 = USART2
+        let insn = ldr_pc(&img, 1, 0x64); push_u16(&mut img, insn); // r1 = UE|RE|RXNEIE
+        push_u16(&mut img, 0x60E1); // str r1, [r4, #0x0C] CR1
+        push_u16(&mut img, 0xE7FE); // b .
+        while img.len() < 0x60 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4000_4400); // 0x60 USART2
+        push_u32(&mut img, 0x0000_2024); // 0x64 UE|RE|RXNEIE
+        push_u32(&mut img, 0x4002_3800); // 0x68 RCC
+
+        let opts = ProbeOptions {
+            max_instructions: 3_000_000,
+            ..Default::default()
+        };
+        let report = run_probe(&img, None, &opts).expect("silent uart rx probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart_rx") {
+            ActiveChannel::UartRx {
+                peripheral, rxneie, ..
+            } => {
+                assert_eq!(peripheral, "usart2");
+                assert!(*rxneie);
+            }
+            other => panic!("expected uart_rx, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "silent-rx").expect("yaml");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
+        assert_eq!(
+            parsed.fuzz.as_ref().unwrap().uart_name.as_deref(),
+            Some("usart2")
         );
     }
 }

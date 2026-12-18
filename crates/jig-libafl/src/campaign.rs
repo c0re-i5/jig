@@ -145,6 +145,12 @@ pub struct Campaign {
     all_uarts: Vec<(String, u32)>,
     all_usbs: Vec<String>,
     writable_flash_pages: Vec<u32>,
+    vector_base: u32,
+    cpuid: u32,
+    boot_mode_vector: bool,
+    boot_sp: Option<u32>,
+    boot_entry: Option<u32>,
+    initial_devices: Vec<DevSnap>,
     uart: Option<u32>,
     uart_max: usize,
     /// Ordinal passed to `usb_cdc_ready` / `usb_cdc_push_out` / `usb_cdc_drain_in`.
@@ -476,6 +482,14 @@ impl Campaign {
         let enabled = u32::from(config.run.irq_policy);
         eng.irq_load(&[], &[], &[], enabled, 8, 32);
         eng.set_halts(&config.run.halt_addresses, false);
+        eng.soft_reset_limit = if config.run.halt_on_reset {
+            0
+        } else if config.run.max_resets <= 0 {
+            4
+        } else {
+            (config.run.max_resets as u32).min(16)
+        };
+        let initial_devices = snap_devices(&eng, &kinds);
 
         let fpu_state = eng.store_fpu();
         let campaign = Campaign {
@@ -498,6 +512,12 @@ impl Campaign {
             all_uarts: uarts,
             all_usbs: usbs,
             writable_flash_pages: Vec::new(),
+            vector_base,
+            cpuid: cpu.cpuid,
+            boot_mode_vector: config.boot.mode == "vector",
+            boot_sp: config.boot.sp,
+            boot_entry: config.boot.entry,
+            initial_devices,
             uart: uart_index,
             uart_max,
             usb: usb_index,
@@ -579,6 +599,61 @@ impl Campaign {
             out.push((name.clone(), ready, banner));
         }
         out
+    }
+
+    pub(crate) fn active_rx_uarts(&self) -> Vec<(String, bool, u32)> {
+        let mut out = Vec::new();
+        for (name, index) in &self.all_uarts {
+            let (ue_re, rxneie, polls) = self.eng.usart_rx_active(*index);
+            if ue_re && (rxneie || polls > 0) {
+                out.push((name.clone(), rxneie, polls));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn soft_resets_used(&self) -> u32 {
+        self.eng.soft_resets_used
+    }
+
+    fn perform_soft_reset(&mut self) -> Result<(), String> {
+        let (sp, entry) = if self.boot_mode_vector {
+            let mut buf = [0u8; 8];
+            read_mem(self.uc, self.vector_base, &mut buf)?;
+            let sp = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let entry = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            (sp, entry)
+        } else {
+            (
+                self.boot_sp.ok_or("boot.sp missing")?,
+                self.boot_entry.ok_or("boot.entry missing")?,
+            )
+        };
+        for reg in 0..13 {
+            write_reg(self.uc, unicorn_ffi::UC_ARM_REG_R0 + reg, 0)?;
+        }
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_CONTROL, 0)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_PRIMASK, 0)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_BASEPRI, 0)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_FAULTMASK, 0)?;
+        let sp = (sp & !3) as u64;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_MSP, sp)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_SP, sp)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_PSP, 0)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_LR, 0xFFFF_FFFF)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_XPSR, 1 << 24)?;
+        write_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC, (entry & !1) as u64)?;
+        self.eng.load_nvic(&clean_nvic(self.vector_base & 0xFFFF_FF80, self.cpuid));
+        self.eng.reset_fpu(self.fpu != 0);
+        restore_devices_inner(&mut self.eng, &self.initial_devices, true);
+        self.eng.mark_rcc_soft_reset();
+        self.eng.reset_soft_cpu_state();
+        unsafe {
+            unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
+        }
+        Ok(())
     }
 
     pub(crate) fn boot_fallbacks(&self) -> &[u32] {
@@ -1010,6 +1085,23 @@ impl Campaign {
                     continue;
                 }
             }
+            if self.eng.take_soft_reset() {
+                if self.eng.take_flash_close() || !self.writable_flash_pages.is_empty() {
+                    for page in self.writable_flash_pages.drain(..) {
+                        on_flash_protect(self.uc, page, PAGE, false);
+                    }
+                    self.eng.flash_pages_open = false;
+                }
+                self.perform_soft_reset()?;
+                status = unicorn_ffi::UC_ERR_OK;
+                let instructions = self.eng.instructions;
+                let under_limit = max_instructions == 0 || instructions < max_instructions;
+                if !self.eng.faulted() && timed_out == 0 && under_limit {
+                    let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                    start_pc = u64::from(pc & !1) | 1;
+                    continue;
+                }
+            }
             let Some(target) = self.eng.take_redirect_restart() else {
                 break;
             };
@@ -1170,6 +1262,7 @@ impl Campaign {
             }
             self.eng.flash_pages_open = false;
         }
+        self.eng.soft_resets_used = 0;
         self.resume_snapshot = true;
         Ok(())
     }
@@ -1859,8 +1952,15 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
 }
 
 fn restore_devices(eng: &mut Engine, devices: &[DevSnap]) {
+    restore_devices_inner(eng, devices, false);
+}
+
+fn restore_devices_inner(eng: &mut Engine, devices: &[DevSnap], preserve_backup_domain: bool) {
     for (index, snap) in devices.iter().enumerate() {
         let index = index as u32;
+        if preserve_backup_domain && eng.is_backup_domain_device(index) {
+            continue;
+        }
         match snap {
             DevSnap::Usart {
                 state,

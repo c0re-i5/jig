@@ -145,6 +145,7 @@ struct Usart {
     /// `u32::MAX` means this unit has no deadline. `0` means the next chunk.
     due_steps: u32,
     due_cycles: u32,
+    rx_polls: u32,
 }
 
 struct Gpio {
@@ -504,6 +505,9 @@ pub struct Engine {
     pub flash_pages_open: bool,
     pub flash_open_page: Option<u32>,
     flash_close_pending: bool,
+    pub soft_reset_limit: u32,
+    pub soft_resets_used: u32,
+    soft_reset_pending: bool,
     flash_pending_erase: Option<(u32, u32)>,
     flash_skip_erase_pc: Option<u32>,
 }
@@ -646,6 +650,9 @@ impl Engine {
             flash_pages_open: false,
             flash_open_page: None,
             flash_close_pending: false,
+            soft_reset_limit: 0,
+            soft_resets_used: 0,
+            soft_reset_pending: false,
             flash_pending_erase: None,
             flash_skip_erase_pc: None,
         }
@@ -766,6 +773,7 @@ impl Engine {
             owed_cycles: 0,
             due_steps: 0,
             due_cycles: 0,
+            rx_polls: 0,
         }));
         self.uart_index.push(index);
         index
@@ -924,6 +932,62 @@ impl Engine {
             return true;
         }
         false
+    }
+
+    /// True when AIRCR.SYSRESETREQ triggered a soft reset that the host should
+    /// execute while preserving flash contents.
+    pub fn take_soft_reset(&mut self) -> bool {
+        if self.soft_reset_pending {
+            self.soft_reset_pending = false;
+            return true;
+        }
+        false
+    }
+
+    /// Clear transient CPU execution state for a Cortex-M soft reset.
+    pub fn reset_soft_cpu_state(&mut self) {
+        self.reset_request = 0;
+        self.it_end = 0;
+        self.in_handler = false;
+        self.fault = false;
+        self.fault_text.clear();
+        self.stop_detail.clear();
+        self.idle_halted = false;
+        self.defer = false;
+        self.disarm_step();
+        self.flash_pending_erase = None;
+        self.flash_skip_erase_pc = None;
+        self.flash_open_page = None;
+        self.flash_close_pending = false;
+    }
+
+    /// Set RCC_CSR.SFTRSTF (bit 28) on all RCC instances after a Cortex-M SYSRESETREQ.
+    pub fn mark_rcc_soft_reset(&mut self) {
+        for dev in &mut self.devs {
+            if let Dev::Rcc(rcc) = dev {
+                let csr_off = if rcc.f4 { 0x74 } else { 0x24 };
+                let cur = rcc.word_value(csr_off);
+                rcc.set_word(csr_off, cur | (1 << 28));
+            }
+        }
+    }
+
+    /// True when device index is an STM32F4 RTC (backup domain, preserved across SYSRESETREQ).
+    pub fn is_backup_domain_device(&self, index: u32) -> bool {
+        matches!(self.devs.get(index as usize), Some(Dev::F4(dev)) if dev.kind == F4_RTC)
+    }
+
+    /// Returns (ue_and_re, rxneie, rx_status_polls) for a USART device.
+    pub fn usart_rx_active(&self, index: u32) -> (bool, bool, u32) {
+        match self.devs.get(index as usize) {
+            Some(Dev::Usart(uart)) => {
+                let cr1 = uart.cr1();
+                let ue_re = (cr1 & 0x2004) == 0x2004;
+                let rxneie = (cr1 & 0x20) != 0;
+                (ue_re, rxneie, uart.rx_polls)
+            }
+            _ => (false, false, 0),
+        }
     }
 
 
@@ -1482,6 +1546,13 @@ impl Engine {
             self.it_end = 0;
         }
         if self.reset_request != 0 {
+            if self.reset_request == 1 && self.soft_resets_used < self.soft_reset_limit {
+                self.soft_resets_used += 1;
+                self.soft_reset_pending = true;
+                self.reset_request = 0;
+                self.emu_stop();
+                return;
+            }
             self.fault = true;
             self.fault_text = format!("core reset request {}", self.reset_request);
             self.stop_detail = self.fault_text.clone();
@@ -1511,6 +1582,15 @@ impl Engine {
         }
         if vector == 2 {
             let pc = self.r32(self.reg_pc).unwrap_or(0) & !1;
+            if self.read_u16(pc.wrapping_sub(2)) == Some(0xDF3F) {
+                if let Some(handler) = self.read_u32(self.vtor.wrapping_add(11 * 4)) {
+                    if self.read_u16(handler & !1) == Some(0xE7FE) {
+                        let _ = self.w_gpr(0, 0);
+                        self.disarm_step();
+                        return;
+                    }
+                }
+            }
             if self.try_enter(11, pc) || self.try_enter(3, pc) {
                 self.disarm_step();
                 return;
@@ -2316,6 +2396,13 @@ impl Engine {
         if self.reset_request != 0 || (self.it_end != 0 && !self.hostless) {
             if self.hostless && self.reset_request != 0 {
                 self.disarm_step();
+                if self.reset_request == 1 && self.soft_resets_used < self.soft_reset_limit {
+                    self.soft_resets_used += 1;
+                    self.soft_reset_pending = true;
+                    self.reset_request = 0;
+                    self.emu_stop();
+                    return;
+                }
                 self.fault = true;
                 self.fault_text = format!("core reset request {}", self.reset_request);
                 self.stop_detail = self.fault_text.clone();
@@ -3215,7 +3302,9 @@ impl Engine {
     }
 
     fn note_it(&mut self, addr: u32, size: u32) {
-        self.in_it = self.lookup_block(addr, size).map(|ent| ent.flags & FLAG_IT != 0).unwrap_or(false);
+        let prev = self.in_it;
+        let has_it = self.lookup_block(addr, size).map(|ent| ent.flags & FLAG_IT != 0).unwrap_or(false);
+        self.in_it = has_it || (prev && enclosing_it_end(addr & !1, |p| self.read_u16(p)).is_some());
     }
 
     fn expire_it(&mut self, addr: u32) {
@@ -5340,6 +5429,9 @@ impl Usart {
             return Some(byte & mask(size));
         }
         if offset == self.status_off {
+            if (self.cr1() & 0x2004) == 0x2004 {
+                self.rx_polls = self.rx_polls.saturating_add(1);
+            }
             return Some(self.status_flags() & mask(size));
         }
         if let Some(index) = self.control_index(offset, size) {
@@ -5626,7 +5718,13 @@ impl Rcc {
         let Some(word) = word_of(offset, size, self.size) else { return false };
         let old = self.word_value(word);
         let new = insert(old, offset, size, word, value);
-        self.set_word(word, new);
+        let csr_off = if self.f4 { 0x74 } else { 0x24 };
+        let final_val = if word == csr_off && (new & (1 << 24)) != 0 {
+            new & !0xFF00_0000
+        } else {
+            new
+        };
+        self.set_word(word, final_val);
         self.recompute();
         true
     }
@@ -6175,7 +6273,7 @@ impl F4Block {
             F4_SYSCFG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x20),
             F4_IWDG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
             F4_WWDG => matches!(word, 0x00 | 0x04 | 0x08),
-            F4_RTC => word == 0x0C,
+            F4_RTC => word == 0x0C || (0x50..=0x9C).contains(&word),
             F4_CRC => matches!(word, 0x00 | 0x04 | 0x08),
             F4_DMA => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C) || dma_stream_cr(word),
             F4_OTG => matches!(word, 0x10 | 0x14),
@@ -7608,5 +7706,69 @@ mod tests {
         eng.redirect_pc = 0x2000;
         assert!(!eng.consider_block(0x1004, 2));
         assert_eq!(eng.take_redirect_restart(), None);
+    }
+
+    #[test]
+    fn rcc_csr_soft_reset_and_rtc_backup_domain() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_3800,
+            size: 0x400,
+            kind: 1,
+            hse: 8_000_000,
+            hsi: 16_000_000,
+        });
+        let rtc_idx = eng.add_f4(F4_RTC, 0x4000_2800, 0x400, 0).unwrap();
+        let pwr_idx = eng.add_f4(F4_PWR, 0x4000_7000, 0x400, 0).unwrap();
+        assert!(eng.is_backup_domain_device(rtc_idx as u32));
+        assert!(!eng.is_backup_domain_device(pwr_idx as u32));
+
+        // RTC backup registers 0x50..=0x9C store and read back 32-bit values.
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_2854, 4, 0x007A_1200),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4000_2854, 4), Some(0x007A_1200));
+
+        // Soft reset sets RCC_CSR.SFTRSTF (bit 28), and RMVF (bit 24) clears it.
+        eng.mark_rcc_soft_reset();
+        assert_ne!(eng.on_mmio_read(0x4002_3874, 4).unwrap() & (1 << 28), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3874, 4, 1 << 24),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3874, 4).unwrap() & (1 << 28), 0);
+    }
+
+    #[test]
+    fn usart_rx_active_tracks_enable_rxneie_and_polls() {
+        let mut eng = Engine::new();
+        let idx = eng.add_usart(&JigUsartInfo {
+            base: 0x4000_4400,
+            size: 0x400,
+            data_off: 0x04,
+            status_off: 0x00,
+            tx_empty: 1 << 7,
+            tx_complete: 1 << 6,
+            rx_ready: 1 << 5,
+            rx_irq: 38,
+            rx_level: 1,
+            cr1_off: 0x0C,
+            txeie: 1 << 7,
+            tcie: 1 << 6,
+            tx_irq: 38,
+            tx_model: 1,
+            linked: 0,
+            paced: 0,
+        }) as u32;
+        if let Dev::Usart(u) = &mut eng.devs[idx as usize] { u.controls.push((0x0C, 0)); }
+        assert_eq!(eng.usart_rx_active(idx), (false, false, 0));
+        // Enable UE (bit 13) + RE (bit 2) + RXNEIE (bit 5).
+        assert!(matches!(
+            eng.on_mmio_write(0x4000_440C, 4, (1 << 13) | (1 << 2) | (1 << 5)),
+            Effect::Uart(_) | Effect::Done
+        ));
+        let _ = eng.on_mmio_read(0x4000_4400, 4);
+        assert_eq!(eng.usart_rx_active(idx), (true, true, 1));
     }
 }
