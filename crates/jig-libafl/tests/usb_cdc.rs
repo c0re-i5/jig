@@ -57,6 +57,14 @@ fn firmware() -> Vec<u8> {
 }
 
 fn machine(exec_max: u64, boot_max: u64) -> String {
+    machine_with(exec_max, boot_max, 64, None)
+}
+
+fn machine_with(exec_max: u64, boot_max: u64, usb_max: usize, idle: Option<u64>) -> String {
+    let idle_line = match idle {
+        Some(limit) => format!("idle_instructions: {limit}, "),
+        None => String::new(),
+    };
     format!(
         r#"
 name: cdc
@@ -70,8 +78,8 @@ run:
   halt_on_bkpt: true
 fuzz:
   mode: usb_cdc
-  usb_cdc: {{max_size: 64}}
-  exec: {{max_instructions: {exec_max}, timeout_ms: 4000}}
+  usb_cdc: {{max_size: {usb_max}}}
+  exec: {{{idle_line}max_instructions: {exec_max}, timeout_ms: 4000}}
 devices:
   - {{name: console, kind: usb_cdc, peripheral: otg_fs, connect_after_us: 0}}
   - {{name: late, kind: usb_cdc, peripheral: otg_hs, connect_after_us: 5000000}}
@@ -175,6 +183,27 @@ fn usb_cdc_checkpoint_restores_ram_and_a_bulk_out_crash() {
         ),
         ccm_magic.wrapping_add(sum2)
     );
+}
+
+#[test]
+fn usb_cdc_multipacket_out_echoes_and_then_idles() {
+    let image = firmware();
+    // Three bulk packets (64/64/19). The guest rearms between them; once the
+    // host queue is drained, idle exit ends the spin.
+    let text = machine_with(80_000, 150_000, 256, Some(8_000));
+    let cfg = parse_config(serde_yaml::from_str(&text).unwrap()).expect("yaml");
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    let payload: Vec<u8> = (0..147u8)
+        .map(|n| n.wrapping_mul(3).wrapping_add(1))
+        .collect();
+    let report = campaign.exec_one(&payload).expect("multipacket");
+    assert_ne!(report.status, "fault", "{report:?}");
+    assert_eq!(report.status, "halted", "{report:?}");
+    assert!(
+        report.instructions < 80_000,
+        "idle exit should beat the instruction cap: {report:?}"
+    );
+    assert_eq!(report.tx, payload, "{report:?}");
 }
 
 #[test]
