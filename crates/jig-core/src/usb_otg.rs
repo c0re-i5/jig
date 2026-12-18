@@ -273,9 +273,10 @@ pub struct UsbOtg {
     bulk_q: VecDeque<u8>,
     bulk_inflight: bool,
     bulk_hold: Option<BulkHold>,
-    /// After an RX flush returns a bulk chunk to `bulk_q`, keep it there
-    /// until the application programs that OUT endpoint again. Otherwise
-    /// the poll at the end of the flush write would refill the FIFO.
+    /// Host bytes stay in `bulk_q` until the application arms the bulk OUT
+    /// endpoint again. Set when a transfer completes and when a flush puts
+    /// an unread chunk back, so the poll at the end of that write cannot
+    /// refill an endpoint that is no longer accepting.
     bulk_needs_rearm: bool,
     in_drain: Vec<u8>,
 }
@@ -403,13 +404,19 @@ impl UsbOtg {
     }
 
     /// `(tx_len, rx_empty)` view for generic idle-halt detection.
+    ///
+    /// Bytes still sitting in the host queue do not count as receive
+    /// activity while the bulk OUT endpoint is not accepting them. A guest
+    /// that stops arming the endpoint can therefore go idle. A packet
+    /// already in the RX FIFO, or a queue the endpoint would take on the
+    /// next poll, still counts.
     pub fn idle_view(&self) -> (u32, bool) {
-        let rx_empty = self.bulk_q.is_empty()
-            && !self.bulk_inflight
-            && self.bulk_hold.is_none()
-            && self.rx_q.is_empty()
-            && self.active.is_none();
-        (self.in_drain.len() as u32, rx_empty)
+        let fifo_busy = self.bulk_inflight
+            || self.bulk_hold.is_some()
+            || !self.rx_q.is_empty()
+            || self.active.is_some();
+        let waiting_on_arm = !self.bulk_q.is_empty() && self.bulk_can_accept();
+        (self.in_drain.len() as u32, !fifo_busy && !waiting_on_arm)
     }
 
     /// Advance the host by emulated microseconds.
@@ -955,6 +962,37 @@ impl UsbOtg {
         ctl & EPENA != 0 && ctl & NAKSTS == 0 && ctl & STALL == 0
     }
 
+    /// `EPENA` is set, NAK is clear, and `DOEPTSIZ` still expects data.
+    fn out_ready(&self, ep: usize) -> bool {
+        if ep >= EP_COUNT || !self.out_armed(ep) {
+            return false;
+        }
+        let siz = self.doeptsiz[ep];
+        let pkt = (siz >> PKTCNT_SHIFT) & PKTCNT_MASK;
+        let xfr = siz & XFRSIZ_MASK;
+        pkt > 0 && xfr > 0
+    }
+
+    fn bulk_can_accept(&self) -> bool {
+        let Some(ep) = self.bulk_out_ep else {
+            return false;
+        };
+        let index = ep as usize;
+        index < EP_COUNT
+            && !self.bulk_needs_rearm
+            && !self.bulk_rx_busy(ep)
+            && self.out_ready(index)
+    }
+
+    fn bulk_rx_busy(&self, ep: u8) -> bool {
+        if self.active.as_ref().is_some_and(|pkt| pkt.ep == ep) {
+            return true;
+        }
+        self.rx_q
+            .iter()
+            .any(|pkt| pkt.ep == ep && (pkt.status == PKT_OUT || pkt.status == PKT_OUT_COMP))
+    }
+
     fn ep0_stalled(&self) -> bool {
         self.diepctl[0] & STALL != 0 || self.doepctl[0] & STALL != 0
     }
@@ -1149,18 +1187,14 @@ impl UsbOtg {
         if self.bulk_inflight || self.bulk_needs_rearm || self.bulk_q.is_empty() {
             return false;
         }
-        let Some(ep) = self.bulk_out_ep else {
+        let Some(ep_num) = self.bulk_out_ep else {
             return false;
         };
-        let ep = ep as usize;
-        if ep == 0 || ep >= EP_COUNT || !self.out_armed(ep) {
+        let ep = ep_num as usize;
+        if ep == 0 || !self.out_ready(ep) || self.bulk_rx_busy(ep_num) {
             return false;
         }
-        let pkt = (self.doeptsiz[ep] >> PKTCNT_SHIFT) & PKTCNT_MASK;
         let xfr = (self.doeptsiz[ep] & XFRSIZ_MASK) as usize;
-        if pkt == 0 || xfr == 0 {
-            return false;
-        }
         let mps = self.out_mps(ep).max(1);
         let n = self.bulk_q.len().min(mps).min(xfr);
         let mut chunk = Vec::with_capacity(n);
@@ -1181,6 +1215,11 @@ impl UsbOtg {
     /// Count one OUT data packet against `DOEPTSIZ` and push it into the RX
     /// FIFO. `PKT_OUT_COMP` follows only when the transfer is finished:
     /// `PKTCNT` reached 0, `XFRSIZ` reached 0, or the packet was short.
+    ///
+    /// A finished bulk transfer NAKs and clears `EPENA` as soon as that
+    /// packet is accepted. `XFRC` still waits until the application pops
+    /// the completion word. Further host bytes stay queued until a later
+    /// write leaves the endpoint armed with a non-zero `DOEPTSIZ`.
     fn submit_out(&mut self, ep: usize, data: &[u8]) -> bool {
         self.account_out(ep, data.len());
         let complete = self.out_done(ep, data.len());
@@ -1193,8 +1232,20 @@ impl UsbOtg {
         });
         if complete {
             self.enqueue(ep, PKT_OUT_COMP, &[]);
+            if self.bulk_out_ep == Some(ep as u8) {
+                self.close_bulk_out(ep);
+            }
         }
         complete
+    }
+
+    fn close_bulk_out(&mut self, ep: usize) {
+        if ep >= EP_COUNT {
+            return;
+        }
+        self.doepctl[ep] &= !EPENA;
+        self.doepctl[ep] |= NAKSTS;
+        self.bulk_needs_rearm = true;
     }
 
     fn account_out(&mut self, ep: usize, len: usize) {
@@ -1232,7 +1283,11 @@ impl UsbOtg {
     }
 
     fn note_out_program(&mut self, ep: usize) {
-        if self.bulk_out_ep == Some(ep as u8) {
+        // Only an armed endpoint with room in DOEPTSIZ may take the next
+        // chunk. A size write that lands while NAK is set, or a control
+        // write that does not set EPENA and clear NAK, leaves the host
+        // queue where it is.
+        if self.bulk_out_ep == Some(ep as u8) && self.out_ready(ep) {
             self.bulk_needs_rearm = false;
         }
     }
@@ -2501,6 +2556,170 @@ mod tests {
         assert_eq!(rd(&mut usb, GRXSTSR), 0, "NAKSTS blocks the next OUT");
         wr(&mut usb, 0xB20, EPENA | CNAK | USBAEP | 64);
         assert_eq!(pull_shared(&mut usb, 1), vec![0xAA, 0xBB, 0xCC]);
+    }
+
+    /// One arm accepts one packet. The short tail of a >64-byte OUT stays in
+    /// the host queue across polls until the application sets `EPENA`, clears
+    /// NAK, and programs `DOEPTSIZ` again.
+    #[test]
+    fn multipacket_bulk_out_waits_for_each_rearm() {
+        let mut usb = host_bulk(1, 64);
+        let payload: Vec<u8> = (0..147).map(|n| (n * 3) as u8).collect();
+        assert!(usb.push_out(&payload));
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+
+        let mut got = Vec::new();
+        program_out(&mut usb, 1, 64, 1, 64);
+        let mut armed = true;
+        let mut gap = 0u32;
+        for _ in 0..24 {
+            if gap > 0 {
+                gap -= 1;
+                usb.tick(1_000);
+                let _ = rd(&mut usb, GINTSTS);
+                assert_eq!(rd(&mut usb, GRXSTSR), 0, "the next OUT stays queued");
+                assert_eq!(rd(&mut usb, 0xB20) & EPENA, 0);
+                assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+                assert!(
+                    usb.idle_view().1,
+                    "a NAK'd endpoint with host bytes left is idle"
+                );
+                assert!(!armed);
+                if gap == 0 && got.len() < payload.len() {
+                    // A size write alone does not open the endpoint.
+                    wr(&mut usb, 0xB30, 64 | (1 << PKTCNT_SHIFT));
+                    usb.tick(1);
+                    assert_eq!(rd(&mut usb, GRXSTSR), 0);
+                    program_out(&mut usb, 1, 64, 1, 64);
+                    armed = true;
+                }
+                continue;
+            }
+            if rd(&mut usb, GINTSTS) & RXFLVL == 0 {
+                break;
+            }
+            let status = rd(&mut usb, GRXSTSP);
+            let kind = ((status >> 17) & 0xF) as u8;
+            let bcnt = ((status >> 4) & 0x7FF) as usize;
+            if kind == PKT_OUT {
+                assert!(
+                    armed,
+                    "RXFLVL data for an endpoint whose buffer was cleared"
+                );
+                let mut chunk = Vec::new();
+                let mut left = bcnt;
+                while left > 0 {
+                    let word = rd(&mut usb, 0x1000);
+                    let n = left.min(4);
+                    chunk.extend_from_slice(&word.to_le_bytes()[..n]);
+                    left -= n;
+                }
+                got.extend(chunk);
+            } else {
+                assert_eq!(kind, PKT_OUT_COMP);
+                assert_ne!(rd(&mut usb, 0xB28) & XFRC, 0);
+                wr(&mut usb, 0xB28, XFRC);
+                armed = false;
+                gap = 3;
+            }
+        }
+        assert_eq!(got, payload);
+        assert_eq!(got.len(), 64 + 64 + 19);
+        assert!(!armed);
+        assert!(usb.idle_view().1);
+    }
+
+    #[test]
+    fn bulk_out_that_stops_rearming_idles_with_the_tail_queued() {
+        let mut usb = host_bulk(1, 64);
+        let payload: Vec<u8> = (0..147).map(|n| n as u8).collect();
+        assert!(usb.push_out(&payload));
+        program_out(&mut usb, 1, 64, 1, 64);
+        let first = pull_shared(&mut usb, 1);
+        assert_eq!(first.len(), 64);
+        assert_eq!(rd(&mut usb, 0xB20) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+        for _ in 0..8 {
+            usb.tick(5_000);
+            let _ = rd(&mut usb, GINTSTS);
+            assert_eq!(rd(&mut usb, GRXSTSR), 0);
+            assert_eq!(usb.idle_view(), (0, true));
+        }
+        // DOEPTSIZ with the endpoint still NAK'd does not release the tail.
+        wr(&mut usb, 0xB30, 64 | (1 << PKTCNT_SHIFT));
+        usb.tick(1);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+        assert!(usb.idle_view().1);
+
+        program_out(&mut usb, 1, 64, 1, 64);
+        assert!(!usb.idle_view().1, "an armed packet is receive activity");
+        let second = pull_shared(&mut usb, 1);
+        assert_eq!(second.len(), 64);
+        assert!(usb.idle_view().1);
+        program_out(&mut usb, 1, 64, 1, 64);
+        let third = pull_shared(&mut usb, 1);
+        assert_eq!(third.len(), 19);
+        assert_eq!([first, second, third].concat(), payload);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+        assert!(usb.idle_view().1);
+    }
+
+    #[test]
+    fn one_arm_still_accepts_every_packet_of_a_multipacket_out() {
+        let mut usb = host_bulk(1, 64);
+        let payload: Vec<u8> = (0..147).map(|n| (n + 9) as u8).collect();
+        assert!(usb.push_out(&payload));
+        // Three packets, one program: XFRSIZ covers the whole transfer.
+        program_out(&mut usb, 1, 192, 3, 64);
+
+        let mut got = Vec::new();
+        for (index, expect) in [64usize, 64, 19].into_iter().enumerate() {
+            let status = rd(&mut usb, GRXSTSP);
+            assert_eq!((status >> 17) & 0xF, u32::from(PKT_OUT));
+            assert_eq!((status >> 4) & 0x7FF, expect as u32);
+            let mut left = expect;
+            while left > 0 {
+                let word = rd(&mut usb, 0x1000);
+                let n = left.min(4);
+                got.extend_from_slice(&word.to_le_bytes()[..n]);
+                left -= n;
+            }
+            if index == 0 {
+                assert_ne!(rd(&mut usb, 0xB20) & EPENA, 0);
+                assert_eq!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+                assert_eq!(rd(&mut usb, 0xB28) & XFRC, 0);
+                let queued = rd(&mut usb, GRXSTSR);
+                assert_eq!(queued & 0xF, 1);
+                assert_eq!((queued >> 4) & 0x7FF, 64);
+                assert_eq!(
+                    (queued >> 17) & 0xF,
+                    u32::from(PKT_OUT),
+                    "the next packet is already queued"
+                );
+            }
+        }
+        // The short packet completed the transfer as it was accepted, so the
+        // endpoint is already NAK'd before the completion word is popped.
+        assert_eq!(rd(&mut usb, 0xB20) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+        let comp = rd(&mut usb, GRXSTSP);
+        assert_eq!((comp >> 17) & 0xF, u32::from(PKT_OUT_COMP));
+        assert_ne!(rd(&mut usb, 0xB28) & XFRC, 0);
+        assert_eq!(rd(&mut usb, 0xB20) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+        assert_eq!(got, payload);
+
+        assert!(usb.push_out(&[0xEE, 0xFF]));
+        for _ in 0..4 {
+            usb.tick(100);
+            assert_eq!(rd(&mut usb, GRXSTSR), 0);
+        }
+        assert!(usb.idle_view().1);
+        // Programming the size before clearing NAK still holds the chunk.
+        wr(&mut usb, 0xB30, 2 | (1 << PKTCNT_SHIFT));
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+        wr(&mut usb, 0xB20, EPENA | CNAK | USBAEP | 64);
+        assert_eq!(pull_shared(&mut usb, 1), vec![0xEE, 0xFF]);
     }
 
     #[test]
