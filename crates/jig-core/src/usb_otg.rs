@@ -257,6 +257,10 @@ pub struct UsbOtg {
     ctrl: Ctrl,
     in_data: Vec<u8>,
     ready: bool,
+    /// A finished control transfer left `STUPCNT` at 0. The next idle
+    /// `GINTSTS` read arms one SETUP, unless the application programs the
+    /// count itself first.
+    pending_auto: bool,
     ep0_mps: u16,
     i_product: u8,
     config_value: u8,
@@ -300,9 +304,10 @@ impl UsbOtg {
             gccfg: 0,
             dieptxf: [0; 3],
             dcfg: 0,
-            // DCTL resets with the global IN/OUT NAK status bits clear; SDIS stays
-            // set so the link waits until the application connects.
-            dctl: SDIS,
+            // DCTL resets with soft-disconnect, global IN NAK, and global OUT NAK
+            // clear. A stack that never writes DCTL still connects once the
+            // global interrupt is enabled. A core reset restores this value.
+            dctl: 0,
             diepmsk: 0,
             doepmsk: 0,
             daintmsk: 0,
@@ -323,6 +328,7 @@ impl UsbOtg {
             ctrl: Ctrl::Idle,
             in_data: Vec::new(),
             ready: false,
+            pending_auto: false,
             ep0_mps: 64,
             i_product: 0,
             config_value: 0,
@@ -493,7 +499,17 @@ impl UsbOtg {
             GAHBCFG => self.gahbcfg,
             GUSBCFG => self.gusbcfg,
             GRSTCTL => (self.grstctl & !GRST_SELF) | AHBIDL,
-            GINTSTS => self.gintsts_view(),
+            GINTSTS => {
+                let value = self.gintsts_view();
+                if self.pending_auto
+                    && self.stupcnt0() == 0
+                    && value & (RXFLVL | IEPINT | OEPINT) == 0
+                {
+                    self.pending_auto = false;
+                    self.set_stupcnt0(1);
+                }
+                value
+            }
             GINTMSK => self.gintmsk,
             GRXSTSR => self.rx_q.front().map(status_word).unwrap_or(0),
             GRXSTSP => self.pop_rx(),
@@ -578,6 +594,9 @@ impl UsbOtg {
                 }
                 (false, 0x08) => self.doepint[ep] &= !value,
                 (false, 0x10) => {
+                    if ep == 0 && (value >> STUPCNT_SHIFT) & STUPCNT_MASK != 0 {
+                        self.pending_auto = false;
+                    }
                     self.doeptsiz[ep] = value;
                     self.note_out_program(ep);
                 }
@@ -608,7 +627,7 @@ impl UsbOtg {
             }
         }
         if value & CSRST != 0 {
-            self.dctl = SDIS;
+            self.dctl = 0;
         }
         self.grstctl = (value & !GRST_SELF) | AHBIDL;
     }
@@ -1286,6 +1305,14 @@ impl UsbOtg {
         if let Some(step) = step {
             self.on_step_done(step, &data);
         }
+        // Slave-mode device stacks arm DOEPTSIZ0.STUPCNT once, at reset, and
+        // the status stage of a control transfer is what lets the core take
+        // the next SETUP. A count that has already reached 0 is reloaded with
+        // one so that transfer can be delivered. A count the application left
+        // non-zero is unchanged.
+        if self.stupcnt0() == 0 {
+            self.pending_auto = true;
+        }
     }
 
     fn on_step_done(&mut self, step: Step, data: &[u8]) {
@@ -1566,7 +1593,7 @@ mod tests {
         assert_eq!(grst & (CSRST | TXFFLSH | RXFFLSH), 0);
         assert_ne!(grst & AHBIDL, 0);
         assert_eq!(rd(&mut usb, DSTS) & (3 << 1), 3 << 1);
-        assert_ne!(rd(&mut usb, DCTL) & SDIS, 0);
+        assert_eq!(rd(&mut usb, DCTL) & SDIS, 0, "core reset leaves soft-disconnect clear");
 
         wr(&mut usb, GINTMSK, USBRST | RXFLVL | IEPINT | OEPINT);
         wr(&mut usb, GAHBCFG, GINT);
@@ -2264,6 +2291,42 @@ mod tests {
         assert!(usb.kick_setup(), "programming STUPCNT arms SETUP again");
         assert_eq!(usb.stupcnt0(), 0);
         assert_eq!(usb.rx_q.len(), 2);
+    }
+
+    #[test]
+    fn soft_disconnect_is_clear_after_reset_and_a_global_interrupt_connects() {
+        let mut usb = dev(1_000);
+        assert_eq!(rd(&mut usb, DCTL) & SDIS, 0);
+        wr(&mut usb, GRSTCTL, CSRST);
+        assert_eq!(rd(&mut usb, DCTL) & SDIS, 0, "core reset restores DCTL");
+        wr(&mut usb, GINTMSK, USBRST);
+        wr(&mut usb, GAHBCFG, GINT);
+        usb.tick(999);
+        assert_eq!(rd(&mut usb, GINTSTS) & USBRST, 0);
+        usb.tick(1);
+        assert_ne!(rd(&mut usb, GINTSTS) & USBRST, 0);
+    }
+
+    #[test]
+    fn status_completion_reloads_one_setup_when_stupcnt_is_zero() {
+        let mut usb = dev(0);
+        usb.link = Link::Run;
+        usb.ctrl = Ctrl::StatusIn;
+        usb.current = Some(Step::SetAddr);
+        usb.diepctl[0] = EPENA | USBAEP;
+        usb.complete_in(0);
+        assert_eq!(usb.stupcnt0(), 0);
+        assert!(usb.pending_auto);
+        assert_eq!(rd(&mut usb, GINTSTS) & (RXFLVL | IEPINT | OEPINT), 0);
+        assert_eq!(usb.stupcnt0(), 1, "an idle interrupt read arms one SETUP");
+        assert!(matches!(usb.ctrl, Ctrl::Idle));
+
+        usb.ctrl = Ctrl::StatusIn;
+        usb.current = Some(Step::SetCfg);
+        usb.set_stupcnt0(2);
+        usb.diepctl[0] = EPENA | USBAEP;
+        usb.complete_in(0);
+        assert_eq!(usb.stupcnt0(), 2, "a count the application left is kept");
     }
 
     #[test]
