@@ -1271,16 +1271,19 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
 
 /// Clip a USB CDC testcase. Newline framing appends `\n` unless the bytes
 /// already end in `\n` or `\r`, matching a line-oriented serial feed. Raw
-/// bytes are the default.
+/// bytes are the default. A positive `max` reserves one byte for that
+/// newline so the clip cannot strip the framing byte.
 fn frame_usb(input: &[u8], max: usize, newline: bool) -> Vec<u8> {
     let mut out = input.to_vec();
+    if newline && max > 0 && out.len() >= max {
+        out.truncate(max - 1);
+    }
     if newline {
         match out.last() {
             Some(byte) if *byte == b'\n' || *byte == b'\r' => {}
             _ => out.push(b'\n'),
         }
-    }
-    if max > 0 && out.len() > max {
+    } else if max > 0 && out.len() > max {
         out.truncate(max);
     }
     out
@@ -2276,7 +2279,12 @@ devices:
         assert_eq!(frame_usb(b"abc\n", 8, true), b"abc\n");
         assert_eq!(frame_usb(b"abc\r", 8, true), b"abc\r");
         assert_eq!(frame_usb(b"", 8, true), b"\n");
-        assert_eq!(frame_usb(b"abcdef", 4, true), b"abcd");
+        assert_eq!(frame_usb(b"abcdef", 4, true), b"abc\n");
+        assert_eq!(frame_usb(b"abcdef", 1, true), b"\n");
+        assert_eq!(frame_usb(b"ab", 3, true), b"ab\n");
+        assert_eq!(frame_usb(b"abc\n", 4, true), b"abc\n");
+        assert_eq!(frame_usb(b"ab\ncdef", 4, true), b"ab\n");
+        assert_eq!(frame_usb(b"abcdef", 0, true), b"abcdef\n");
     }
 }
 

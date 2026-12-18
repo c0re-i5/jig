@@ -2,11 +2,11 @@
 //! Synopsys DesignWare USB OTG FS device core and a USB 2.0 CDC ACM host.
 //!
 //! The register block is the FS device programming model: four bidirectional
-//! endpoints, the global and device register files, and one data FIFO per
-//! endpoint. A board file turns the host on by attaching `kind: usb_cdc` to
-//! an `stm32_otg` window. Endpoint numbers, packet sizes, and the CDC
-//! interface index come from the descriptors the guest returns. Nothing
-//! here names a board or a firmware image.
+//! endpoints, the global and device register files, a per-endpoint IN FIFO,
+//! and one shared slave-mode RX FIFO. A board file turns the host on by
+//! attaching `kind: usb_cdc` to an `stm32_otg` window. Endpoint numbers,
+//! packet sizes, and the CDC interface index come from the descriptors the
+//! guest returns. Nothing here names a board or a firmware image.
 //!
 //! Without a `usb_cdc` attachment the engine keeps the small `GRSTCTL`
 //! handshake on the plain F4 block. This model is only installed when the
@@ -83,9 +83,14 @@ const EPDISD: u32 = 1 << 1;
 const STUP: u32 = 1 << 3;
 const TXFE: u32 = 1 << 7;
 const XFRSIZ_MASK: u32 = 0x7_FFFF;
+/// DOEPTSIZx.PKTCNT, bits [28:19]. EP0 uses only bit 19; the rest stay zero.
+const PKTCNT_SHIFT: u32 = 19;
+const PKTCNT_MASK: u32 = 0x3FF;
 /// DOEPTSIZ0.STUPCNT, bits [30:29]. A count of 1..=3 arms EP0 for SETUP.
 const STUPCNT_SHIFT: u32 = 29;
 const STUPCNT_MASK: u32 = 0x3;
+/// DOEPCTLx.MPSIZ, bits [10:0]. EP0 encodes the size in bits [1:0].
+const MPSIZ_MASK: u32 = 0x7FF;
 
 const ASVLD: u32 = 1 << 18;
 const BSVLD: u32 = 1 << 19;
@@ -128,6 +133,8 @@ struct RxPkt {
     status: u8,
     dpid: u8,
     data: Vec<u8>,
+    /// Set on an OUT data packet that ends the transfer. `PKT_OUT_COMP` follows.
+    completes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +142,16 @@ struct ActiveRx {
     ep: u8,
     data: Vec<u8>,
     off: usize,
+    completes: bool,
+}
+
+/// Bulk OUT bytes moved out of `bulk_q` and into the RX FIFO, and how many
+/// of them the application has already read. A flush puts the unread tail
+/// back at the front of `bulk_q`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BulkHold {
+    data: Vec<u8>,
+    read: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +268,11 @@ pub struct UsbOtg {
     bulk_out_mps: u16,
     bulk_q: VecDeque<u8>,
     bulk_inflight: bool,
+    bulk_hold: Option<BulkHold>,
+    /// After an RX flush returns a bulk chunk to `bulk_q`, keep it there
+    /// until the application programs that OUT endpoint again. Otherwise
+    /// the poll at the end of the flush write would refill the FIFO.
+    bulk_needs_rearm: bool,
     in_drain: Vec<u8>,
 }
 
@@ -310,6 +332,8 @@ impl UsbOtg {
             bulk_out_mps: 64,
             bulk_q: VecDeque::new(),
             bulk_inflight: false,
+            bulk_hold: None,
+            bulk_needs_rearm: false,
             in_drain: Vec::new(),
         };
         dev.diepctl[0] |= USBAEP;
@@ -536,9 +560,15 @@ impl UsbOtg {
                 (true, 0x08) => self.diepint[ep] &= !(value & !TXFE),
                 (true, 0x10) => self.dieptsiz[ep] = value,
                 (true, 0x18) => {}
-                (false, 0x00) => self.write_out_ctl(ep, value),
+                (false, 0x00) => {
+                    self.write_out_ctl(ep, value);
+                    self.note_out_program(ep);
+                }
                 (false, 0x08) => self.doepint[ep] &= !value,
-                (false, 0x10) => self.doeptsiz[ep] = value,
+                (false, 0x10) => {
+                    self.doeptsiz[ep] = value;
+                    self.note_out_program(ep);
+                }
                 _ => {
                     self.cells.insert(word, value);
                 }
@@ -550,6 +580,9 @@ impl UsbOtg {
 
     fn write_grstctl(&mut self, value: u32) {
         if value & (CSRST | RXFFLSH) != 0 {
+            if self.restore_bulk_hold() {
+                self.bulk_needs_rearm = true;
+            }
             self.rx_q.clear();
             self.active = None;
             self.bulk_inflight = false;
@@ -620,26 +653,36 @@ impl UsbOtg {
         self.on_in_done(ep, data);
     }
 
-    fn fifo_read(&mut self, ep: usize, size: u32) -> u32 {
-        let Some(active) = &mut self.active else {
-            return 0;
-        };
-        if active.ep as usize != ep {
-            return 0;
-        }
-        let n = size.min(4) as usize;
-        let mut buf = [0u8; 4];
-        for byte in buf.iter_mut().take(n) {
-            if active.off < active.data.len() {
-                *byte = active.data[active.off];
-                active.off += 1;
+    fn fifo_read(&mut self, _ep: usize, size: u32) -> u32 {
+        // Slave mode has one RX FIFO. GRXSTSP names the endpoint; a read of
+        // any DFIFO window (0x1000..0x4FFF) returns the next bytes of the
+        // packet that pop made current. IN writes stay per endpoint.
+        let (word, done, ep, completes, off) = {
+            let Some(active) = &mut self.active else {
+                return 0;
+            };
+            let n = size.min(4) as usize;
+            let mut buf = [0u8; 4];
+            for byte in buf.iter_mut().take(n) {
+                if active.off < active.data.len() {
+                    *byte = active.data[active.off];
+                    active.off += 1;
+                }
             }
-        }
-        let done = active.off >= active.data.len();
+            (
+                u32::from_le_bytes(buf),
+                active.off >= active.data.len(),
+                active.ep,
+                active.completes,
+                active.off,
+            )
+        };
+        self.note_hold(ep, off);
         if done {
             self.active = None;
+            self.finish_out_payload(ep, completes);
         }
-        u32::from_le_bytes(buf)
+        word
     }
 
     fn fifo_write(&mut self, ep: usize, value: u32, size: u32) {
@@ -666,11 +709,21 @@ impl UsbOtg {
         let ep = pkt.ep as usize;
         match pkt.status {
             PKT_SETUP | PKT_OUT => {
-                self.active = Some(ActiveRx {
-                    ep: pkt.ep,
-                    data: pkt.data,
-                    off: 0,
-                });
+                let completes = pkt.completes;
+                let ep_num = pkt.ep;
+                if pkt.data.is_empty() {
+                    self.active = None;
+                    if pkt.status == PKT_OUT {
+                        self.finish_out_payload(ep_num, completes);
+                    }
+                } else {
+                    self.active = Some(ActiveRx {
+                        ep: ep_num,
+                        data: pkt.data,
+                        off: 0,
+                        completes,
+                    });
+                }
             }
             PKT_SETUP_COMP => {
                 self.active = None;
@@ -702,7 +755,10 @@ impl UsbOtg {
             return;
         }
         self.doepint[ep] |= XFRC;
+        // Completing an OUT transfer clears EPENA and sets NAKSTS. The
+        // application writes CNAK before the endpoint can accept again.
         self.doepctl[ep] &= !EPENA;
+        self.doepctl[ep] |= NAKSTS;
         if ep == 0 {
             let done = match &mut self.ctrl {
                 Ctrl::DataOut {
@@ -818,12 +874,17 @@ impl UsbOtg {
     fn daint(&self) -> u32 {
         let mut value = 0;
         for ep in 0..EP_COUNT {
+            // DAINT is the masked view. TXFE stays on DIEPEMPMSK; DIEPMSK.TXFE
+            // unmasks it as well because it is part of (DIEPINT & DIEPMSK).
             let raw = self.diepint_view(ep);
-            let txfe_masked = raw & TXFE != 0 && self.diepempmsk & (1 << ep) != 0;
-            if raw & !TXFE != 0 || txfe_masked {
+            let mut bits = raw & self.diepmsk;
+            if raw & TXFE != 0 && self.diepempmsk & (1 << ep) != 0 {
+                bits |= TXFE;
+            }
+            if bits != 0 {
                 value |= 1 << ep;
             }
-            if self.doepint[ep] != 0 {
+            if self.doepint[ep] & self.doepmsk != 0 {
                 value |= 1 << (16 + ep);
             }
         }
@@ -851,6 +912,11 @@ impl UsbOtg {
     }
 
     fn out_armed(&self, ep: usize) -> bool {
+        // DCTL.GONSTS NAKs every OUT endpoint. The packet stays in the host
+        // queue until the application clears the status with CGONAK.
+        if self.dctl & GONSTS != 0 {
+            return false;
+        }
         let ctl = self.doepctl[ep];
         ctl & EPENA != 0 && ctl & NAKSTS == 0 && ctl & STALL == 0
     }
@@ -1019,14 +1085,17 @@ impl UsbOtg {
             return false;
         }
         let mps = (self.ep0_mps as usize).max(1);
-        let n = (payload.len() - sent).min(mps);
+        let xfr = (self.doeptsiz[0] & XFRSIZ_MASK) as usize;
+        if xfr == 0 {
+            return false;
+        }
+        let n = (payload.len() - sent).min(mps).min(xfr);
         let chunk = payload[sent..sent + n].to_vec();
         if let Ctrl::DataOut { sent, inflight, .. } = &mut self.ctrl {
             *sent += n;
             *inflight = true;
         }
-        self.enqueue(0, PKT_OUT, &chunk);
-        self.enqueue(0, PKT_OUT_COMP, &[]);
+        self.submit_out(0, &chunk);
         true
     }
 
@@ -1038,13 +1107,12 @@ impl UsbOtg {
             return false;
         }
         self.ctrl = Ctrl::StatusOut { inflight: true };
-        self.enqueue(0, PKT_OUT, &[]);
-        self.enqueue(0, PKT_OUT_COMP, &[]);
+        self.submit_out(0, &[]);
         true
     }
 
     fn pump_bulk(&mut self) -> bool {
-        if self.bulk_inflight || self.bulk_q.is_empty() {
+        if self.bulk_inflight || self.bulk_needs_rearm || self.bulk_q.is_empty() {
             return false;
         }
         let Some(ep) = self.bulk_out_ep else {
@@ -1054,8 +1122,13 @@ impl UsbOtg {
         if ep == 0 || ep >= EP_COUNT || !self.out_armed(ep) {
             return false;
         }
-        let mps = (self.bulk_out_mps as usize).max(1);
-        let n = self.bulk_q.len().min(mps);
+        let pkt = (self.doeptsiz[ep] >> PKTCNT_SHIFT) & PKTCNT_MASK;
+        let xfr = (self.doeptsiz[ep] & XFRSIZ_MASK) as usize;
+        if pkt == 0 || xfr == 0 {
+            return false;
+        }
+        let mps = self.out_mps(ep).max(1);
+        let n = self.bulk_q.len().min(mps).min(xfr);
         let mut chunk = Vec::with_capacity(n);
         for _ in 0..n {
             if let Some(byte) = self.bulk_q.pop_front() {
@@ -1063,8 +1136,121 @@ impl UsbOtg {
             }
         }
         self.bulk_inflight = true;
-        self.enqueue(ep, PKT_OUT, &chunk);
-        self.enqueue(ep, PKT_OUT_COMP, &[]);
+        self.submit_out(ep, &chunk);
+        self.bulk_hold = Some(BulkHold {
+            data: chunk,
+            read: 0,
+        });
+        true
+    }
+
+    /// Count one OUT data packet against `DOEPTSIZ` and push it into the RX
+    /// FIFO. `PKT_OUT_COMP` follows only when the transfer is finished:
+    /// `PKTCNT` reached 0, `XFRSIZ` reached 0, or the packet was short.
+    fn submit_out(&mut self, ep: usize, data: &[u8]) -> bool {
+        self.account_out(ep, data.len());
+        let complete = self.out_done(ep, data.len());
+        self.rx_q.push_back(RxPkt {
+            ep: ep as u8,
+            status: PKT_OUT,
+            dpid: 0,
+            data: data.to_vec(),
+            completes: complete,
+        });
+        if complete {
+            self.enqueue(ep, PKT_OUT_COMP, &[]);
+        }
+        complete
+    }
+
+    fn account_out(&mut self, ep: usize, len: usize) {
+        let siz = self.doeptsiz[ep];
+        let xfr = (siz & XFRSIZ_MASK) as usize;
+        let pkt = (siz >> PKTCNT_SHIFT) & PKTCNT_MASK;
+        let new_xfr = (xfr.saturating_sub(len) as u32) & XFRSIZ_MASK;
+        let new_pkt = pkt.saturating_sub(1) & PKTCNT_MASK;
+        self.doeptsiz[ep] = (siz & !XFRSIZ_MASK & !(PKTCNT_MASK << PKTCNT_SHIFT))
+            | new_xfr
+            | (new_pkt << PKTCNT_SHIFT);
+    }
+
+    fn out_done(&self, ep: usize, len: usize) -> bool {
+        let siz = self.doeptsiz[ep];
+        let xfr = siz & XFRSIZ_MASK;
+        let pkt = (siz >> PKTCNT_SHIFT) & PKTCNT_MASK;
+        pkt == 0 || xfr == 0 || len < self.out_mps(ep)
+    }
+
+    fn out_mps(&self, ep: usize) -> usize {
+        let programmed = (self.doepctl[ep] & MPSIZ_MASK) as usize;
+        if ep == 0 {
+            return match programmed & 0x3 {
+                0b00 => 64,
+                0b01 => 32,
+                0b10 => 16,
+                _ => 8,
+            };
+        }
+        if programmed == 0 {
+            return (self.bulk_out_mps as usize).max(1);
+        }
+        programmed
+    }
+
+    fn note_out_program(&mut self, ep: usize) {
+        if self.bulk_out_ep == Some(ep as u8) {
+            self.bulk_needs_rearm = false;
+        }
+    }
+
+    fn note_hold(&mut self, ep: u8, off: usize) {
+        if self.bulk_out_ep != Some(ep) {
+            return;
+        }
+        if let Some(hold) = &mut self.bulk_hold {
+            hold.read = off.min(hold.data.len());
+        }
+    }
+
+    /// The application finished reading an OUT packet. A packet that does
+    /// not end the transfer frees the endpoint so the next one can enter
+    /// the FIFO. Bytes already read are not returned by a later flush.
+    fn finish_out_payload(&mut self, ep: u8, completes: bool) {
+        if self.bulk_out_ep == Some(ep) {
+            self.bulk_hold = None;
+            if !completes {
+                self.bulk_inflight = false;
+            }
+            return;
+        }
+        if ep == 0 && !completes {
+            if let Ctrl::DataOut { inflight, .. } = &mut self.ctrl {
+                *inflight = false;
+            }
+        }
+    }
+
+    /// Put the unread tail of the in-flight bulk OUT chunk back at the
+    /// front of the host queue. Returns whether any byte was restored.
+    fn restore_bulk_hold(&mut self) -> bool {
+        if let Some(active) = &self.active {
+            if self.bulk_out_ep == Some(active.ep) {
+                if let Some(hold) = &mut self.bulk_hold {
+                    hold.read = active.off.min(hold.data.len());
+                }
+            }
+        }
+        let Some(hold) = self.bulk_hold.take() else {
+            return false;
+        };
+        let read = hold.read.min(hold.data.len());
+        let unread = &hold.data[read..];
+        if unread.is_empty() {
+            return false;
+        }
+        for byte in unread.iter().rev() {
+            self.bulk_q.push_front(*byte);
+        }
         true
     }
 
@@ -1074,6 +1260,7 @@ impl UsbOtg {
             status,
             dpid: 0,
             data: data.to_vec(),
+            completes: false,
         });
     }
 
@@ -1588,13 +1775,15 @@ mod tests {
         wr(usb, DOEPMSK, XFRC | STUP);
         wr(usb, DAINTMSK, 0x0001_0001);
         wr(usb, GAHBCFG, GINT);
-        wr(usb, DCTL, 0);
+        // CGINAK | CGONAK leaves both global NAK status bits clear so OUT
+        // packets can enter the RX FIFO.
+        wr(usb, DCTL, CGINAK | CGONAK);
     }
 
     fn arm_host(usb: &mut UsbOtg) {
         wr(usb, GINTMSK, USBRST | ENUMDNE | RXFLVL | IEPINT | OEPINT);
         wr(usb, GAHBCFG, GINT);
-        wr(usb, DCTL, 0);
+        wr(usb, DCTL, CGINAK | CGONAK);
         usb.tick(0);
     }
 
@@ -1611,7 +1800,9 @@ mod tests {
         let mut data = Vec::new();
         let mut left = bcnt;
         while left > 0 {
-            let word = rd(usb, 0x1000 + ep * 0x1000);
+            // Slave mode reads the shared RX FIFO at DFIFO0. The endpoint
+            // number stays in GRXSTSP; it does not select a second FIFO.
+            let word = rd(usb, 0x1000);
             let n = left.min(4);
             data.extend_from_slice(&word.to_le_bytes()[..n]);
             left -= n;
@@ -1747,14 +1938,13 @@ mod tests {
 
         fn take_rx(&mut self, usb: &mut UsbOtg) {
             let status = rd(usb, GRXSTSP);
-            let ep = (status & 0xF) as usize;
             let bcnt = ((status >> 4) & 0x7FF) as usize;
             let kind = ((status >> 17) & 0xF) as u8;
             if kind == PKT_SETUP || kind == PKT_OUT {
                 let mut data = Vec::new();
                 let mut left = bcnt;
                 while left > 0 {
-                    let word = rd(usb, 0x1000 + (ep as u32) * 0x1000);
+                    let word = rd(usb, 0x1000);
                     let n = left.min(4);
                     data.extend_from_slice(&word.to_le_bytes()[..n]);
                     left -= n;
@@ -2160,5 +2350,265 @@ mod tests {
         usb.doepctl[0] |= STALL;
         assert!(usb.observe_stall());
         assert_eq!(usb.current, None);
+    }
+
+    #[test]
+    fn shared_rx_fifo_serves_any_dfifo_for_a_multipacket_bulk_out() {
+        let mut usb = host_bulk(1, 64);
+        let payload: Vec<u8> = (0..70).map(|n| (n * 3) as u8).collect();
+        assert!(usb.push_out(&payload));
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "OUT waits until the endpoint is armed"
+        );
+        program_out(&mut usb, 1, 70, 2, 64);
+
+        let first = rd(&mut usb, GRXSTSP);
+        assert_eq!(first & 0xF, 1);
+        assert_eq!((first >> 4) & 0x7FF, 64);
+        assert_eq!((first >> 17) & 0xF, u32::from(PKT_OUT));
+        let mut got = Vec::new();
+        for _ in 0..15 {
+            let word = rd(&mut usb, 0x1000);
+            got.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(got, payload[..60]);
+        assert_eq!(rd(&mut usb, 0xB30) & XFRSIZ_MASK, 6);
+        assert_eq!((rd(&mut usb, 0xB30) >> PKTCNT_SHIFT) & PKTCNT_MASK, 1);
+        assert_ne!(
+            rd(&mut usb, 0xB20) & EPENA,
+            0,
+            "EPENA stays set between packets"
+        );
+        assert_eq!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+        assert_eq!(rd(&mut usb, 0xB28) & XFRC, 0);
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "no completion status after a full packet"
+        );
+        // The same packet continues from any other DFIFO window.
+        let tail = usb.read(0x2000, 4).unwrap();
+        got.extend_from_slice(&tail.to_le_bytes());
+        assert_eq!(got, payload[..64]);
+
+        let second = rd(&mut usb, GRXSTSP);
+        assert_eq!(second & 0xF, 1);
+        assert_eq!((second >> 4) & 0x7FF, 6);
+        assert_eq!((second >> 17) & 0xF, u32::from(PKT_OUT));
+        let mut rest = Vec::new();
+        rest.push(usb.read(0x1000, 1).unwrap() as u8);
+        let mid = usb.read(0x3000, 2).unwrap();
+        rest.extend_from_slice(&mid.to_le_bytes()[..2]);
+        rest.push(usb.read(0x1001, 1).unwrap() as u8);
+        rest.push(usb.read(0x4000, 1).unwrap() as u8);
+        rest.push(usb.read(0x1000, 1).unwrap() as u8);
+        assert_eq!(rest, payload[64..]);
+        assert_eq!(rd(&mut usb, 0xB30) & XFRSIZ_MASK, 0);
+        assert_eq!((rd(&mut usb, 0xB30) >> PKTCNT_SHIFT) & PKTCNT_MASK, 0);
+
+        let comp = rd(&mut usb, GRXSTSP);
+        assert_eq!((comp >> 17) & 0xF, u32::from(PKT_OUT_COMP));
+        assert_ne!(rd(&mut usb, 0xB28) & XFRC, 0);
+        assert_eq!(rd(&mut usb, 0xB20) & EPENA, 0);
+        assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0, "completion sets NAKSTS");
+        assert_ne!(rd(&mut usb, DAINT) & (1 << 17), 0);
+        assert_ne!(rd(&mut usb, GINTSTS) & OEPINT, 0);
+
+        assert!(usb.push_out(&[0xAA, 0xBB, 0xCC]));
+        wr(&mut usb, 0xB30, 3 | (1 << 19));
+        wr(&mut usb, 0xB20, EPENA | USBAEP | 64);
+        assert_ne!(rd(&mut usb, 0xB20) & NAKSTS, 0);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0, "NAKSTS blocks the next OUT");
+        wr(&mut usb, 0xB20, EPENA | CNAK | USBAEP | 64);
+        assert_eq!(pull_shared(&mut usb, 1), vec![0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn doeptsiz_keeps_stupcnt_and_rxdpid_while_counting_out() {
+        let mut usb = dev(0);
+        usb.doepctl[0] = USBAEP;
+        usb.doeptsiz[0] = 8 | (1 << PKTCNT_SHIFT) | (3 << STUPCNT_SHIFT);
+        usb.account_out(0, 8);
+        assert_eq!(usb.doeptsiz[0] & XFRSIZ_MASK, 0);
+        assert_eq!((usb.doeptsiz[0] >> PKTCNT_SHIFT) & PKTCNT_MASK, 0);
+        assert_eq!((usb.doeptsiz[0] >> STUPCNT_SHIFT) & STUPCNT_MASK, 3);
+        assert!(usb.out_done(0, 8));
+
+        usb.doepctl[1] = USBAEP | 64;
+        usb.doeptsiz[1] = 128 | (2 << PKTCNT_SHIFT) | (1 << 29);
+        usb.account_out(1, 64);
+        assert_eq!(usb.doeptsiz[1] & XFRSIZ_MASK, 64);
+        assert_eq!((usb.doeptsiz[1] >> PKTCNT_SHIFT) & PKTCNT_MASK, 1);
+        assert_eq!((usb.doeptsiz[1] >> 29) & 0x3, 1, "RXDPID stays put");
+        assert!(
+            !usb.out_done(1, 64),
+            "a full packet with counts left continues"
+        );
+        usb.account_out(1, 64);
+        assert!(usb.out_done(1, 64));
+    }
+
+    #[test]
+    fn endpoint_masks_gate_daint_until_the_bit_is_unmasked() {
+        let mut usb = dev(0);
+        usb.gahbcfg = GINT;
+        usb.gintmsk = IEPINT | OEPINT;
+        usb.daintmsk = 0x0002_0002;
+        usb.doepint[1] = XFRC | EPDISD;
+        usb.diepint[1] = XFRC;
+        assert_eq!(rd(&mut usb, DAINT), 0);
+        assert_eq!(rd(&mut usb, GINTSTS) & (IEPINT | OEPINT), 0);
+        assert!(!usb.irq_asserted());
+
+        wr(&mut usb, DOEPMSK, EPDISD);
+        assert_eq!(rd(&mut usb, DAINT), 1 << 17);
+        assert_ne!(rd(&mut usb, GINTSTS) & OEPINT, 0);
+        assert!(usb.irq_asserted());
+        wr(&mut usb, DOEPMSK, 0);
+        assert_eq!(rd(&mut usb, DAINT), 0);
+        assert!(!usb.irq_asserted());
+
+        wr(&mut usb, DOEPMSK, XFRC);
+        assert_eq!(rd(&mut usb, DAINT), 1 << 17);
+        wr(&mut usb, DOEPMSK, 0);
+        assert_eq!(rd(&mut usb, DAINT), 0);
+
+        wr(&mut usb, DIEPMSK, XFRC);
+        assert_eq!(rd(&mut usb, DAINT), 1 << 1);
+        assert_ne!(rd(&mut usb, GINTSTS) & IEPINT, 0);
+        wr(&mut usb, DIEPMSK, 0);
+        assert_eq!(rd(&mut usb, DAINT), 0);
+
+        usb.diepint[1] = 0;
+        usb.diepctl[1] = EPENA | USBAEP;
+        usb.dieptsiz[1] = 8;
+        usb.in_buf[1].clear();
+        assert_eq!(rd(&mut usb, 0x928) & TXFE, TXFE);
+        assert_eq!(
+            rd(&mut usb, DAINT) & (1 << 1),
+            0,
+            "TXFE needs DIEPEMPMSK or DIEPMSK"
+        );
+        wr(&mut usb, DIEPEMPMSK, 1 << 1);
+        assert_eq!(rd(&mut usb, DAINT), 1 << 1);
+        wr(&mut usb, DIEPEMPMSK, 0);
+        assert_eq!(rd(&mut usb, DAINT), 0);
+        wr(&mut usb, DIEPMSK, TXFE);
+        assert_eq!(rd(&mut usb, DAINT), 1 << 1);
+        wr(&mut usb, DIEPMSK, 0);
+        assert_eq!(rd(&mut usb, DAINT), 0);
+    }
+
+    #[test]
+    fn global_out_nak_holds_bulk_out_and_still_accepts_setup() {
+        let mut usb = host_bulk(1, 64);
+        usb.set_stupcnt0(1);
+        usb.ctrl = Ctrl::NeedSetup(setup(0x80, GET_DESCRIPTOR, DEV_DESC, 0, 8));
+        usb.dctl |= GONSTS;
+        assert!(usb.kick_setup(), "GONSTS does not block SETUP");
+        assert_eq!(usb.rx_q[0].status, PKT_SETUP);
+        usb.rx_q.clear();
+        usb.active = None;
+        usb.ctrl = Ctrl::Idle;
+
+        assert!(usb.push_out(&[0x10, 0x20, 0x30, 0x40]));
+        program_out(&mut usb, 1, 4, 1, 64);
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "GONSTS keeps the OUT packet out of the FIFO"
+        );
+        assert_ne!(rd(&mut usb, 0xB20) & EPENA, 0);
+        wr(&mut usb, DCTL, CGONAK);
+        assert_eq!(rd(&mut usb, DCTL) & GONSTS, 0);
+        assert_eq!(pull_shared(&mut usb, 1), vec![0x10, 0x20, 0x30, 0x40]);
+    }
+
+    #[test]
+    fn rx_flush_requeues_the_unread_bulk_chunk_once() {
+        let mut usb = host_bulk(1, 64);
+        assert!(usb.push_out(&[1, 2, 3, 4, 5]));
+        program_out(&mut usb, 1, 5, 1, 64);
+        assert_eq!((rd(&mut usb, GRXSTSR) >> 4) & 0x7FF, 5);
+        wr(&mut usb, GRSTCTL, RXFFLSH);
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "the flush leaves the RX FIFO empty"
+        );
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "the chunk stays out until the endpoint is programmed"
+        );
+        program_out(&mut usb, 1, 5, 1, 64);
+        assert_eq!(pull_shared(&mut usb, 1), vec![1, 2, 3, 4, 5]);
+        program_out(&mut usb, 1, 5, 1, 64);
+        assert_eq!(
+            rd(&mut usb, GRXSTSR),
+            0,
+            "a delivered chunk is not sent twice"
+        );
+
+        assert!(usb.push_out(&[9, 8, 7, 6, 5]));
+        program_out(&mut usb, 1, 5, 1, 64);
+        let status = rd(&mut usb, GRXSTSP);
+        assert_eq!((status >> 4) & 0x7FF, 5);
+        assert_eq!(usb.read(0x1000, 1).unwrap(), 9);
+        assert_eq!(usb.read(0x2000, 1).unwrap(), 8);
+        wr(&mut usb, GRSTCTL, RXFFLSH);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+        program_out(&mut usb, 1, 3, 1, 64);
+        assert_eq!(pull_shared(&mut usb, 1), vec![7, 6, 5]);
+        program_out(&mut usb, 1, 3, 1, 64);
+        assert_eq!(rd(&mut usb, GRXSTSR), 0);
+    }
+
+    fn host_bulk(ep: u8, mps: u16) -> UsbOtg {
+        let mut usb = dev(0);
+        usb.link = Link::Run;
+        usb.ready = true;
+        usb.bulk_out_ep = Some(ep);
+        usb.bulk_out_mps = mps;
+        usb.gahbcfg = GINT;
+        usb.dctl = 0;
+        usb.gintmsk = RXFLVL | OEPINT | IEPINT;
+        usb.doepmsk = XFRC | STUP;
+        usb.diepmsk = XFRC;
+        usb.daintmsk = 1 << (16 + ep);
+        usb
+    }
+
+    fn program_out(usb: &mut UsbOtg, ep: u32, xfr: u32, pkt: u32, mps: u32) {
+        wr(
+            usb,
+            0xB00 + ep * 0x20 + 0x10,
+            (xfr & XFRSIZ_MASK) | ((pkt & PKTCNT_MASK) << PKTCNT_SHIFT),
+        );
+        wr(
+            usb,
+            0xB00 + ep * 0x20,
+            EPENA | CNAK | USBAEP | (mps & MPSIZ_MASK),
+        );
+    }
+
+    fn pull_shared(usb: &mut UsbOtg, ep: u32) -> Vec<u8> {
+        let status = rd(usb, GRXSTSP);
+        assert_eq!(status & 0xF, ep);
+        assert_eq!((status >> 17) & 0xF, u32::from(PKT_OUT));
+        let bcnt = ((status >> 4) & 0x7FF) as usize;
+        let mut data = Vec::new();
+        let mut left = bcnt;
+        while left > 0 {
+            let word = rd(usb, 0x1000);
+            let n = left.min(4);
+            data.extend_from_slice(&word.to_le_bytes()[..n]);
+            left -= n;
+        }
+        let comp = rd(usb, GRXSTSP);
+        assert_eq!((comp >> 17) & 0xF, u32::from(PKT_OUT_COMP));
+        data
     }
 }
