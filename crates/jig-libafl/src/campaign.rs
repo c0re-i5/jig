@@ -188,7 +188,7 @@ impl Campaign {
                 let count = fuzz
                     .and_then(|f| f.checkpoint_instructions)
                     .ok_or("checkpoint instructions missing")?;
-                campaign.execute(count, config.run.timeout_ms.max(0) as u64, None)?
+                campaign.execute(count, config.run.timeout_ms.max(0) as u64, None, false)?
             }
             "banner" => {
                 let idle = fuzz
@@ -198,7 +198,7 @@ impl Campaign {
                     .and_then(|f| f.checkpoint_max)
                     .unwrap_or(config.run.max_instructions.max(0) as u64);
                 let stop =
-                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle))?;
+                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle), false)?;
                 if stop.status != "halted" {
                     return Err(format!(
                         "banner checkpoint did not go quiet ({status}: {detail})",
@@ -563,7 +563,7 @@ impl Campaign {
     }
 
     pub(crate) fn probe_step(&mut self, insns: u64, timeout_ms: u64) -> Result<(String, String, u64, u32), String> {
-        let stop = self.execute(insns, timeout_ms, None)?;
+        let stop = self.execute(insns, timeout_ms, None, false)?;
         Ok((stop.status, stop.detail, stop.instructions, stop.pc))
     }
 
@@ -722,7 +722,7 @@ impl Campaign {
             );
             unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb());
         }
-        let res = self.execute(insns, timeout_ms, None);
+        let res = self.execute(insns, timeout_ms, None, false);
         unsafe {
             if h_block != 0 {
                 let _ = uc_hook_del(self.uc, h_block);
@@ -740,6 +740,11 @@ impl Campaign {
         mmio.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         mmio.truncate(8);
         Ok((pcs, mmio))
+    }
+
+    /// Override the per-input idle-instruction early-exit window (`None` disables).
+    pub fn set_exec_idle(&mut self, idle: Option<u64>) {
+        self.exec_idle = idle.filter(|&n| n > 0);
     }
 
     /// True only during [`Campaign::exec_traced`], while the code hook is installed.
@@ -800,7 +805,7 @@ impl Campaign {
             }
         }
         let idle = self.exec_idle;
-        let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle)?;
+        let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle, true)?;
         self.eng.irq_finish(stop.status == "fault");
         let tx = if let Some(index) = self.usb {
             self.eng.usb_cdc_drain_in(index as usize)
@@ -966,6 +971,7 @@ impl Campaign {
         max_instructions: u64,
         timeout_ms: u64,
         idle: Option<u64>,
+        check_edges: bool,
     ) -> Result<RunStop, String> {
         self.eng.configure(&JigConfig {
             block_rejoin: self.rejoin,
@@ -1023,9 +1029,26 @@ impl Campaign {
             shadow_live: 1,
         });
         if let Some(limit) = idle {
-            let index = self.uart.ok_or("idle halt needs a fuzz USART")?;
-            let tx_len = copy_queue(&self.eng, index, true).len() as u32;
-            self.eng.set_idle(index as i32, limit, tx_len, 0);
+            if let Some(index) = self.uart {
+                let tx_len = copy_queue(&self.eng, index, true).len() as u32;
+                self.eng.set_idle(index as i32, limit, tx_len, 0);
+            } else if let Some(usb_ord) = self.usb {
+                let dev_index = self
+                    .eng
+                    .usb_dev_index(usb_ord as usize)
+                    .ok_or("idle halt needs a fuzz USB CDC device")?;
+                let tx_len = self
+                    .eng
+                    .usb_cdc_idle_view(usb_ord as usize)
+                    .map(|(tx, _)| tx)
+                    .unwrap_or(0);
+                self.eng.set_idle(dev_index as i32, limit, tx_len, 0);
+            } else {
+                return Err("idle halt needs a fuzz USART or USB CDC channel".to_string());
+            }
+            if check_edges {
+                self.eng.set_idle_check_edges(true);
+            }
         } else {
             self.eng.set_idle(-1, 0, 0, 0);
         }
@@ -1190,7 +1213,7 @@ impl Campaign {
             } else {
                 timeout.saturating_sub(started.elapsed()).as_millis().max(1) as u64
             };
-            let stop = self.execute(step, remain_ms, None)?;
+            let stop = self.execute(step, remain_ms, None, false)?;
             total = total.saturating_add(stop.instructions);
             fallbacks.extend(self.host.fallbacks.iter().copied());
             slow = slow.saturating_add(self.host.slow);
@@ -2687,7 +2710,7 @@ run:
         write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC, u64::from(MISS)).expect("pc");
         campaign.eng.redirect_valid = true;
         campaign.eng.redirect_pc = HANDLER;
-        let stop = campaign.execute(64, 1000, None).expect("execute");
+        let stop = campaign.execute(64, 1000, None, false).expect("execute");
         assert_eq!(stop.status, "halted", "{stop:?}");
         assert_eq!(stop.detail, "bkpt", "{stop:?}");
         assert_eq!(stop.pc & !1, HANDLER + 6, "{stop:?}");
@@ -2707,7 +2730,7 @@ run:
             (1 << 24) | (1 << 29),
         )
         .expect("xpsr");
-        let first = campaign.execute(2, 1000, None).expect("first chunk");
+        let first = campaign.execute(2, 1000, None, false).expect("first chunk");
         assert_eq!(first.status, "instruction_limit", "{first:?}");
         assert_eq!(it_end_of(&campaign.eng), IT + 8, "{first:?}");
         // A stop inside the span can land on the first instruction after it
@@ -2744,12 +2767,12 @@ run:
         .expect("protect");
         unsafe { unicorn_ffi::uc_ctl(campaign.uc, unicorn_ffi::ctl_flush_tb()) };
 
-        let second = campaign.execute(1, 1000, None).expect("second chunk");
+        let second = campaign.execute(1, 1000, None, false).expect("second chunk");
         assert_eq!(second.status, "instruction_limit", "{second:?}");
         assert_eq!(it_end_of(&campaign.eng), IT + 8, "{second:?}");
 
         campaign.restore().expect("restore");
-        let restored = campaign.execute(4, 1000, None).expect("restored chunk");
+        let restored = campaign.execute(4, 1000, None, false).expect("restored chunk");
         assert_eq!(restored.status, "halted", "{restored:?}");
         assert_eq!(restored.detail, "bkpt", "{restored:?}");
         assert_eq!(it_end_of(&campaign.eng), 0, "{restored:?}");

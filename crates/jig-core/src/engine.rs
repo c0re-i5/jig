@@ -481,6 +481,9 @@ pub struct Engine {
     pub idle_quiet: u64,
     pub idle_tx_len: u32,
     idle_uart: Option<usize>,
+    cov_unique: u64,
+    idle_edges: u64,
+    idle_check_edges: bool,
     pub idle_halted: bool,
     stepping: bool,
     /// This stepped block contains a Thumb-2 PC pop, so it used to run the
@@ -633,6 +636,9 @@ impl Engine {
             idle_quiet: 0,
             idle_tx_len: 0,
             idle_uart: None,
+            cov_unique: 0,
+            idle_edges: 0,
+            idle_check_edges: false,
             idle_halted: false,
             stepping: false,
             step_policy: false,
@@ -1209,6 +1215,18 @@ impl Engine {
         usb.drain_in()
     }
 
+    pub fn usb_dev_index(&self, index: usize) -> Option<usize> {
+        self.usb_slot(index)
+    }
+
+    pub fn usb_cdc_idle_view(&self, index: usize) -> Option<(u32, bool)> {
+        let slot = self.usb_slot(index)?;
+        match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            _ => None,
+        }
+    }
+
     pub fn usb_snap(&self, dev_index: u32) -> Option<UsbSnap> {
         match self.devs.get(dev_index as usize) {
             Some(Dev::Usb(usb)) => Some(usb.snapshot()),
@@ -1487,6 +1505,8 @@ impl Engine {
         self.trace_total = 0;
         self.trace.clear();
         self.idle_halted = false;
+        self.cov_unique = 0;
+        self.idle_edges = 0;
         self.exc_entries = 0;
         self.exc_returns = 0;
         self.fault_text.clear();
@@ -2287,13 +2307,15 @@ impl Engine {
 
     pub fn set_idle(&mut self, index: i32, limit: u64, tx_len: u32, quiet: u64) {
         self.idle_halted = false;
+        self.idle_check_edges = false;
+        self.idle_edges = self.cov_unique;
         if index < 0 || limit == 0 {
             self.idle_uart = None;
             self.idle_limit = 0;
             return;
         }
         let index = index as usize;
-        if !matches!(self.devs.get(index), Some(Dev::Usart(_))) {
+        if !matches!(self.devs.get(index), Some(Dev::Usart(_) | Dev::Usb(_))) {
             self.idle_uart = None;
             self.idle_limit = 0;
             return;
@@ -2302,6 +2324,13 @@ impl Engine {
         self.idle_limit = limit;
         self.idle_tx_len = tx_len;
         self.idle_quiet = quiet;
+    }
+
+    /// When enabled alongside `set_idle`, any newly hit edge in the active
+    /// coverage map resets the quiet-instruction counter.
+    pub fn set_idle_check_edges(&mut self, enabled: bool) {
+        self.idle_check_edges = enabled;
+        self.idle_edges = self.cov_unique;
     }
 
     /// How many of ``count`` retired instructions run before the UART idle halt.
@@ -2322,12 +2351,19 @@ impl Engine {
         if tx_len != self.idle_tx_len {
             self.idle_tx_len = tx_len;
             self.idle_quiet = 0;
+            self.idle_edges = self.cov_unique;
             if count == 1 {
                 return 1;
             }
             return 1 + self.idle_take(count - 1);
         }
         if !rx_empty {
+            self.idle_quiet = 0;
+            self.idle_edges = self.cov_unique;
+            return count;
+        }
+        if self.idle_check_edges && self.cov_unique != self.idle_edges {
+            self.idle_edges = self.cov_unique;
             self.idle_quiet = 0;
             return count;
         }
@@ -2348,6 +2384,7 @@ impl Engine {
         let index = self.idle_uart?;
         match self.devs.get(index) {
             Some(Dev::Usart(uart)) => Some((uart.tx.len() as u32, uart.rx.is_empty())),
+            Some(Dev::Usb(usb)) => Some(usb.idle_view()),
             _ => None,
         }
     }
@@ -3301,6 +3338,9 @@ impl Engine {
             self.cov_prev = loc >> 1;
             unsafe {
                 let slot = *map.add(cov_index as usize);
+                if slot == 0 {
+                    self.cov_unique += 1;
+                }
                 if slot != 255 {
                     *map.add(cov_index as usize) = slot.wrapping_add(1);
                 }
@@ -6687,6 +6727,47 @@ mod tests {
         }
         eng.set_idle(index as i32, 4, tx.len() as u32, 0);
         eng
+    }
+
+    #[test]
+    fn idle_check_edges_resets_quiet_until_edges_stop_growing() {
+        let mut eng = usart(&[], &[]);
+        let mut map = [0u8; 256];
+        eng.set_coverage(map.as_mut_ptr() as u64, 255, 0);
+        eng.set_idle_check_edges(true);
+        // First 3 instructions are quiet (under limit 4).
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        assert!(!eng.idle_halted);
+        // Retiring a brand-new PC hits a new edge slot and resets quiet.
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 0);
+        assert!(!eng.idle_halted);
+        // Second hit establishes the self-loop edge (pc -> pc), resetting quiet once more.
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 0);
+        // Repeating the same self-loop hits no new edge slot, so quiet reaches 4 and halts.
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.idle_take(5), 1);
+        assert!(eng.idle_halted);
+    }
+
+    #[test]
+    fn usb_idle_view_tracks_idle_halt() {
+        let mut eng = Engine::new();
+        let dev_idx = eng.add_usb(0x5000_0000, 0x40000, 67, 0).expect("usb");
+        assert_eq!(eng.usb_dev_index(0), Some(dev_idx));
+        assert_eq!(eng.usb_cdc_idle_view(0), Some((0, true)));
+        eng.set_idle(dev_idx as i32, 4, 0, 0);
+        assert_eq!(eng.idle_take(3), 3);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.idle_take(3), 1);
+        assert!(eng.idle_halted);
     }
 
     #[test]

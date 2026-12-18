@@ -174,3 +174,46 @@ fn fuzz_help_documents_the_cmplog_switch() {
     assert!(text.contains("--no-cmplog"), "{text}");
     assert!(text.contains("default"), "{text}");
 }
+
+#[test]
+fn boot_once_fork_runs_multicore_without_reboot() {
+    let _guard = FUZZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (cfg, image, _) = gate_config();
+    let out = out_dir("boot-once-fork");
+    let mut opts = FuzzOptions::single(Some(24), Some(10));
+    opts.cores = 2;
+    opts.cmplog = false;
+    opts.reboot = None;
+    let summary = run_fuzz(&cfg, &image, &out, &opts);
+    assert!(summary.execs >= 24, "{summary:?}");
+    assert!(summary.coverage > 0, "{summary:?}");
+    assert_eq!(summary.hangs, 0, "{summary:?}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn exec_idle_stops_early_and_fuzz_treats_halt_as_ok() {
+    let _guard = FUZZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/rehost/fixtures/data");
+    let cfg = load_config(&root.join("stage4_f1.yaml")).expect("yaml");
+    let image = std::fs::read(root.join("stage4_f1.img")).expect("image");
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    campaign.set_exec_idle(None);
+    let full = campaign.exec_one(b"hi").expect("full");
+    assert_eq!(full.status, "instruction_limit", "{full:?}");
+    assert_eq!(full.tx, b"hi", "{full:?}");
+
+    campaign.set_exec_idle(Some(32));
+    let early = campaign.exec_one(b"hi").expect("early");
+    assert_eq!(early.status, "halted", "{early:?}");
+    assert_eq!(early.tx, b"hi", "{early:?}");
+    assert!(early.instructions < full.instructions, "{early:?} vs {full:?}");
+
+    let out = out_dir("idle-ok");
+    let mut opts = FuzzOptions::single(Some(12), Some(5));
+    opts.cmplog = false;
+    let summary = jig_libafl::fuzz::run(campaign, &[b"hi".to_vec()], &out, &opts).expect("fuzz");
+    assert!(summary.execs >= 12, "{summary:?}");
+    assert_eq!(summary.hangs, 0, "{summary:?}");
+    let _ = std::fs::remove_dir_all(&out);
+}

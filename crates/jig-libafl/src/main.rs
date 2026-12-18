@@ -92,6 +92,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut keep_duplicates = false;
     let mut tui = false;
     let mut protocol = jig_libafl::protocol::ProtocolMode::Auto;
+    let mut idle_instructions: Option<u64> = None;
     let mut verify = false;
     let mut index = 0;
     if let Some(first) = args.first() {
@@ -182,6 +183,14 @@ fn drive(args: &[String]) -> Result<(), String> {
                 protocol = jig_libafl::protocol::parse_protocol(&next()?)?;
                 index += 2;
             }
+            "--idle-instructions" => {
+                idle_instructions = Some(
+                    next()?
+                        .parse()
+                        .map_err(|_| "--idle-instructions must be an integer".to_string())?,
+                );
+                index += 2;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -206,6 +215,9 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("boot_fallbacks: {}", format_list(&boot.boot_fallbacks));
     println!("boot_slow: {}", boot.boot_slow);
     println!("boot_ms: {:.3}", boot.boot_ms);
+    if let Some(idle) = idle_instructions {
+        campaign.set_exec_idle(if idle == 0 { None } else { Some(idle) });
+    }
     let seed_dir = seeds.ok_or("pass --seeds <dir>")?;
     let files = read_seeds(&seed_dir)?;
     if mode == "replay" {

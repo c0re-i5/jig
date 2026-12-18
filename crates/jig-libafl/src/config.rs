@@ -1796,14 +1796,18 @@ fn parse_exec(value: Option<&Value>, mode: &str) -> Result<ExecParts, String> {
     };
     let idle = match raw.get("idle_instructions") {
         Some(item) if !item.is_null() => {
-            if mode != "uart" {
-                return Err("fuzz.exec.idle_instructions requires fuzz.mode uart".into());
+            if !matches!(mode, "uart" | "usb_cdc") {
+                return Err("fuzz.exec.idle_instructions requires fuzz.mode uart or usb_cdc".into());
             }
             let number = parse_i64(item, "fuzz.exec.idle_instructions")?;
-            if number < 1 {
-                return Err("fuzz.exec.idle_instructions must be >= 1".into());
+            if number < 0 {
+                return Err("fuzz.exec.idle_instructions must be >= 0".into());
             }
-            Some(number as u64)
+            if number == 0 {
+                None
+            } else {
+                Some(number as u64)
+            }
         }
         _ => None,
     };
@@ -2941,5 +2945,29 @@ devices:
         ).unwrap())
         .unwrap_err();
         assert!(uart.contains("does not use fuzz.peripheral"), "{uart}");
+    }
+
+    #[test]
+    fn usb_cdc_accepts_exec_idle_instructions_and_zero_disables() {
+        let yaml_on = r#"
+name: usb-idle-on
+arch: cortex-m
+chip: stm32f407
+load: {base: 0x08000000}
+boot: {mode: vector}
+devices:
+  - {name: cdc, kind: usb_cdc, peripheral: otg_fs}
+run: {execution: block, max_instructions: 10000}
+fuzz:
+  mode: usb_cdc
+  peripheral: cdc
+  exec: {max_instructions: 5000, idle_instructions: 7000}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(yaml_on).expect("yaml")).expect("usb_cdc idle");
+        assert_eq!(cfg.fuzz.as_ref().unwrap().exec_idle, Some(7000));
+
+        let yaml_off = yaml_on.replace("idle_instructions: 7000", "idle_instructions: 0");
+        let cfg_off = parse_config(serde_yaml::from_str(&yaml_off).expect("yaml")).expect("usb_cdc idle 0");
+        assert_eq!(cfg_off.fuzz.as_ref().unwrap().exec_idle, None);
     }
 }

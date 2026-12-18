@@ -396,6 +396,16 @@ impl UsbOtg {
         std::mem::take(&mut self.in_drain)
     }
 
+    /// `(tx_len, rx_empty)` view for generic idle-halt detection.
+    pub fn idle_view(&self) -> (u32, bool) {
+        let rx_empty = self.bulk_q.is_empty()
+            && !self.bulk_inflight
+            && self.bulk_hold.is_none()
+            && self.rx_q.is_empty()
+            && self.active.is_none();
+        (self.in_drain.len() as u32, rx_empty)
+    }
+
     /// Advance the host by emulated microseconds.
     pub fn tick(&mut self, us: u64) {
         self.now_us = self.now_us.saturating_add(us);

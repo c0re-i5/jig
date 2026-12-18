@@ -205,9 +205,6 @@ pub fn run(
     if opts.cores == 0 {
         return Err("--cores must be at least 1".to_string());
     }
-    if opts.cores > 1 && opts.reboot.is_none() {
-        return Err("multi-core fuzz needs the campaign image".to_string());
-    }
     arm_signals();
     STOP.store(false, Ordering::Relaxed);
     SUPPRESS_STATS.store(false, Ordering::Relaxed);
@@ -256,6 +253,11 @@ pub fn run(
         cmplog: opts.cmplog,
         protocol,
     };
+    // Flush stdio before forking so buffered parent output is not duplicated
+    // in children. Every child inherits the already-booted Campaign (snapshot
+    // and warm TCG translation cache) via copy-on-write memory.
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     let mut pids = Vec::new();
     for id in 1..opts.cores {
         let pid = unsafe { libc::fork() };
@@ -266,20 +268,16 @@ pub fn run(
             return Err(format!("fork: {}", std::io::Error::last_os_error()));
         }
         if pid == 0 {
-            // The parent's Unicorn handle must not be closed in the child.
-            std::mem::forget(campaign);
-            let code = match opts.reboot.as_ref() {
-                Some((config, image)) => {
-                    match child_worker(id as u64, config, image, &inputs, &shared) {
-                        Ok(()) => 0,
-                        Err(err) => {
-                            eprintln!("jig-libafl: worker {id}: {err}");
-                            1
-                        }
-                    }
+            let code = match worker(id as u64, &mut campaign, &inputs, &shared) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("jig-libafl: worker {id}: {err}");
+                    1
                 }
-                None => 1,
             };
+            // Terminate directly via _exit so CoW pages are reclaimed by the OS
+            // without running parent destructors or flushing shared buffers.
+            std::mem::forget(campaign);
             unsafe { libc::_exit(code) };
         }
         pids.push(pid);
@@ -356,17 +354,6 @@ pub fn run(
         cmplog_entries,
         protocol,
     })
-}
-
-fn child_worker(
-    id: u64,
-    config: &MachineConfig,
-    image: &[u8],
-    inputs: &[Vec<u8>],
-    shared: &Shared,
-) -> Result<(), String> {
-    let mut campaign = Campaign::boot(config, image)?;
-    worker(id, &mut campaign, inputs, shared)
 }
 
 fn reap(pids: &[i32]) -> Vec<String> {
