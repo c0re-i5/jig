@@ -273,7 +273,7 @@ impl Campaign {
         }
         if !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, or stm32f429"
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, kinetis_k64f, or mk64f12"
                     .to_string(),
             );
         }
@@ -347,6 +347,7 @@ impl Campaign {
         eng.cbs.user = host_ptr as *mut c_void;
         eng.hostless = true;
         eng.halt_bkpt = config.run.halt_on_bkpt;
+        eng.set_svc_nop(&config.run.svc_nop.iter().copied().collect::<Vec<_>>());
         eng.bind(&JigBind {
             uc: uc as u64,
             mem_read: fn_addr(unicorn_ffi::uc_mem_read as *const ()),
@@ -1361,6 +1362,17 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     return Err(format!("load_usart rejected {}", region.name));
                 }
                 note(index, DevKind::Usart);
+                if num(&region.config, "rx_on_mask").is_some()
+                    || num(&region.config, "rx_ie_mask").is_some()
+                    || flag(&region.config, "rx_gate")
+                {
+                    eng.tune_usart_rx(
+                        index,
+                        num(&region.config, "rx_on_mask").unwrap_or(0x2004),
+                        num(&region.config, "rx_ie_mask").unwrap_or(0x20),
+                        flag(&region.config, "rx_gate"),
+                    );
+                }
                 let index = index as u32;
                 uarts.push((region.name.clone(), index));
                 if want.as_deref() == Some(region.name.as_str()) {
@@ -1553,6 +1565,32 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
+            }
+            Some(kind) if k64_kind(kind).is_some() => {
+                let kind = k64_kind(kind).unwrap();
+                let (level_set, level_bits) = gpio_levels(&region.config);
+                let uid = [
+                    num(&region.config, "uid0").unwrap_or(0),
+                    num(&region.config, "uid1").unwrap_or(0),
+                    num(&region.config, "uid2").unwrap_or(0),
+                    num(&region.config, "uid3").unwrap_or(0),
+                ];
+                let info = jig_core::K64Info {
+                    kind,
+                    base: region.base,
+                    size: region.size,
+                    level_set,
+                    level_bits,
+                    idcode: num(&region.config, "idcode").unwrap_or(0x1648_0104),
+                    fcfg1: num(&region.config, "fcfg1").unwrap_or(0x0F0F_0F00),
+                    fcfg2: num(&region.config, "fcfg2").unwrap_or(0x7F80_0000),
+                    sopt1: num(&region.config, "sopt1").unwrap_or(0xB000),
+                    uid,
+                };
+                let Some(index) = eng.add_k64(&info) else {
+                    return Err(format!("add_k64 rejected {}", region.name));
+                };
+                note(index, DevKind::Cells);
             }
             _ => {}
         }
@@ -2058,8 +2096,29 @@ fn copy_queue(eng: &Engine, index: u32, tx: bool) -> Vec<u8> {
 fn supported_chip(name: Option<&str>) -> bool {
     matches!(
         name,
-        Some("stm32f103" | "stm32f103c8" | "gd32f103" | "stm32f405" | "stm32f407" | "stm32f429")
+        Some(
+            "stm32f103"
+                | "stm32f103c8"
+                | "gd32f103"
+                | "stm32f405"
+                | "stm32f407"
+                | "stm32f429"
+                | "kinetis_k64f"
+                | "mk64f12",
+        )
     )
+}
+
+fn k64_kind(peripheral: &str) -> Option<u32> {
+    Some(match peripheral {
+        "kinetis_wdog" => jig_core::K64_WDOG,
+        "kinetis_sim" => jig_core::K64_SIM,
+        "kinetis_mcg" => jig_core::K64_MCG,
+        "kinetis_osc" => jig_core::K64_OSC,
+        "kinetis_port" => jig_core::K64_PORT,
+        "kinetis_gpio" => jig_core::K64_GPIO,
+        _ => return None,
+    })
 }
 
 fn f4_chip(config: &MachineConfig) -> bool {
@@ -2096,7 +2155,9 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
     match region.peripheral.as_deref() {
         Some(
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
-            | "dwt" | "stm32_exti" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc",
+            | "dwt" | "stm32_exti" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
+            | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
+            | "kinetis_gpio",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32_gpio" | "stm32_rcc") => {
