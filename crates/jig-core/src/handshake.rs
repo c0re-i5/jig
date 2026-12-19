@@ -21,6 +21,8 @@ const I2C_TXE: u32 = 1 << 7;
 const I2C_AF: u32 = 1 << 10;
 const I2C_START: u32 = 1 << 8;
 const I2C_STOP: u32 = 1 << 9;
+const I2C_ACK: u32 = 1 << 10;
+const I2C_POS: u32 = 1 << 11;
 const I2C_MSL: u32 = 1 << 0;
 const I2C_BUSY: u32 = 1 << 1;
 const I2C_TRA: u32 = 1 << 2;
@@ -75,6 +77,7 @@ struct I2cBody {
     expect_address: bool,
     reading: bool,
     rx_full: bool,
+    shift_full: bool,
     rx_byte: u8,
 }
 
@@ -134,6 +137,7 @@ impl Handshake {
                 expect_address: false,
                 reading: false,
                 rx_full: false,
+                shift_full: false,
                 rx_byte: 0xFF,
             }),
         }
@@ -169,9 +173,10 @@ impl Handshake {
     pub fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
         let word = aligned(offset, size, self.size)?;
         let stored = self.cell(word);
+        let cr1 = self.cell(0x00);
         let shown = match &mut self.body {
             Body::Spi(spi) => spi_read(&self.cells, spi, word, stored),
-            Body::I2c(i2c) => i2c_read(i2c, word, stored),
+            Body::I2c(i2c) => i2c_read(i2c, word, stored, cr1),
             Body::Adc(adc) => adc_read(adc, word, stored),
         };
         Some(extract(shown, offset, size, word))
@@ -381,19 +386,27 @@ fn spi_write(spi: &mut SpiBody, word: u32, new: u32) -> u32 {
     new
 }
 
-fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
+fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32, cr1: u32) -> u32 {
     if word == 0x14 {
         i2c.sr1_read = true;
         let mut value = i2c.sr1 | I2C_TXE;
         if i2c.reading && i2c.rx_full {
             value |= I2C_RXNE;
+            if i2c.shift_full {
+                value |= I2C_BTF;
+            }
         }
         return value;
     }
     if word == 0x18 {
         if i2c.sr1_read {
+            let armed = i2c.sr1 & I2C_ADDR != 0;
             i2c.sr1 &= !I2C_ADDR;
             i2c.sr1_read = false;
+            // Reception starts after ADDR is cleared, once ACK/POS are programmed.
+            if armed && i2c.reading && i2c.master {
+                i2c_rx_start(i2c, cr1);
+            }
         }
         let mut value = 0;
         if i2c.master {
@@ -407,13 +420,25 @@ fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
     if word == 0x10 {
         if i2c.reading && i2c.rx_full {
             let value = u32::from(i2c.rx_byte);
-            // No slave is attached, so the byte is consumed and nothing follows.
-            i2c.rx_full = false;
+            if i2c.shift_full {
+                i2c.rx_byte = 0xFF;
+                // STOP clears master; keep the shifter byte for the second DR read.
+                i2c.shift_full = i2c.master;
+            } else {
+                i2c.rx_full = false;
+            }
             return value;
         }
         return 0xFF;
     }
     stored
+}
+
+fn i2c_rx_start(i2c: &mut I2cBody, cr1: u32) {
+    i2c.rx_byte = 0xFF;
+    i2c.rx_full = true;
+    // ACK, or POS with ACK cleared, clocks a second byte into the shifter (BTF).
+    i2c.shift_full = cr1 & (I2C_ACK | I2C_POS) != 0;
 }
 
 fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
@@ -428,11 +453,15 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
             i2c.sr1 &= !(I2C_SB | I2C_ADDR | I2C_BTF);
             i2c.master = false;
             i2c.tra = false;
+            // DR/shifter stay readable: STOP is often programmed before the last DR read.
         }
         if new & 1 == 0 {
             i2c.sr1 = 0;
             i2c.master = false;
             i2c.tra = false;
+            i2c.reading = false;
+            i2c.rx_full = false;
+            i2c.shift_full = false;
         }
         return new & !(I2C_START | I2C_STOP);
     }
@@ -461,6 +490,7 @@ fn i2c_address(i2c: &mut I2cBody, byte: u8) {
     i2c.reading = read;
     i2c.tra = !read;
     i2c.rx_full = false;
+    i2c.shift_full = false;
     if acked {
         i2c.sr1 = (i2c.sr1 | I2C_ADDR) & !I2C_AF;
     } else {
@@ -529,7 +559,7 @@ fn i2c_state(i2c: &I2cBody) -> JigI2cState {
         sr1_read: u32::from(i2c.sr1_read),
         expect_address: u32::from(i2c.expect_address),
         reading: u32::from(i2c.reading),
-        rx_full: u32::from(i2c.rx_full),
+        rx_full: u32::from(i2c.rx_full) | (u32::from(i2c.shift_full) << 1),
         rx_byte: u32::from(i2c.rx_byte),
     }
 }
@@ -541,7 +571,8 @@ fn load_i2c(i2c: &mut I2cBody, state: &JigI2cState) {
     i2c.sr1_read = state.sr1_read != 0;
     i2c.expect_address = state.expect_address != 0;
     i2c.reading = state.reading != 0;
-    i2c.rx_full = state.rx_full != 0;
+    i2c.rx_full = state.rx_full & 1 != 0;
+    i2c.shift_full = state.rx_full & 2 != 0;
     i2c.rx_byte = (state.rx_byte & 0xFF) as u8;
 }
 
