@@ -754,12 +754,8 @@ static int systick_chunk(SystickSlot *systick, uint32_t cycles, Pend *pends, int
     remaining = cycles;
     while (remaining) {
         if (systick->val == 0) {
+            /* CVR==0 after reset or a CVR write reloads RVR on the next clock. */
             systick->val = systick->load & 0xFFFFFFu;
-            systick->countflag = 1;
-            if (tickint) {
-                systick->irq_pending = 1;
-                fired = 1;
-            }
             remaining--;
             if (systick->val == 0) {
                 break;
@@ -772,6 +768,11 @@ static int systick_chunk(SystickSlot *systick, uint32_t cycles, Pend *pends, int
         }
         remaining -= systick->val;
         systick->val = 0;
+        systick->countflag = 1;
+        if (tickint) {
+            systick->irq_pending = 1;
+            fired = 1;
+        }
     }
     if (fired && *npends < 32) {
         pends[*npends].kind = KIND_EXC;

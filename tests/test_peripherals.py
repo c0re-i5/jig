@@ -400,11 +400,20 @@ def test_systick_poll_reloads_and_sets_countflag():
     tick.write(0x8, 4, 0x99)  # any VAL write clears
     assert tick.val == 0
     assert tick.read(0x8, 4) == 0
-    assert tick.irq_pending is True
-    assert tick.read(0x0, 4) & (1 << 16)
+    assert tick.irq_pending is False
     assert tick.read(0x0, 4) & (1 << 16) == 0
     assert tick.read(0x8, 4) == 5
     assert tick.read(0x8, 4) == 4
+    assert tick.read(0x8, 4) == 3
+    assert tick.read(0x8, 4) == 2
+    assert tick.read(0x8, 4) == 1
+    assert tick.read(0x8, 4) == 0
+    assert tick.irq_pending is True
+    assert tick.read(0x0, 4) & (1 << 16)
+    assert tick.read(0x0, 4) & (1 << 16) == 0
+    tick.countflag = True
+    tick.write(0x8, 4, 0)
+    assert tick.countflag is False
 
 
 def test_register_block_and_unimplemented_defaults():

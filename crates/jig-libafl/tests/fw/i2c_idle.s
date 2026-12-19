@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Generic Cortex-M I2C master-read against an ACK-only device. The idle
-// model returns 0xFF from DR and does not raise RXNE, so this firmware
-// reads DR after ADDR without waiting on RXNE.
+// model returns 0xFF from DR. This firmware reads DR after ADDR.
 
     .thumb_word 0x20020000
     .thumb_word reset
