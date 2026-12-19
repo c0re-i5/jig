@@ -1215,6 +1215,23 @@ impl Engine {
         Some(index)
     }
 
+    /// Point a SPI or I2C handshake at the current testcase. `address` is the
+    /// 7-bit I2C slave that owns the stream; SPI ignores it. Re-arming resets
+    /// the cursor so a snapshot restore starts the next execution at byte 0.
+    pub fn arm_bus_feed(
+        &mut self,
+        index: u32,
+        bytes: &[u8],
+        fallback: u8,
+        address: Option<u32>,
+    ) -> bool {
+        let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) else {
+            return false;
+        };
+        bus.arm_feed(bytes, fallback, address);
+        true
+    }
+
     pub fn add_adc_f4(&mut self, base: u32, size: u32, default_sample: u32, channels: &[(u32, u32)]) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -7768,6 +7785,84 @@ mod tests {
             BusSnap::Spi { state, .. } => *state,
             _ => panic!("spi snap"),
         }
+    }
+
+    const I2C_RXNE: u32 = 1 << 6;
+
+    fn i2c_master_read(eng: &mut Engine, base: u32, address: u8) -> u32 {
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, u32::from((address << 1) | 1)),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        let _ = eng.on_mmio_read(base + 0x18, 4);
+        eng.on_mmio_read(base + 0x10, 4).unwrap()
+    }
+
+    #[test]
+    fn spi_feed_returns_successive_bytes_and_falls_back_when_exhausted() {
+        let mut eng = bus_engine();
+        assert!(eng.arm_bus_feed(0, &[0x11, 0x22], 0x5A, None));
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x01), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x11));
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x02), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x22));
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x03), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x5A));
+        assert!(eng.arm_bus_feed(0, &[0x33], 0x5A, None));
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x04), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x33));
+    }
+
+    #[test]
+    fn i2c_master_read_without_a_feed_still_returns_the_idle_byte() {
+        let mut eng = bus_engine();
+        assert_eq!(i2c_master_read(&mut eng, 0x2000, 0x50), 0xFF);
+        assert_eq!(eng.on_mmio_read(0x2014, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(0x2010, 4), Some(0xFF));
+    }
+
+    #[test]
+    fn i2c_feed_supplies_master_read_bytes_and_resets_on_rearm() {
+        let mut eng = bus_engine();
+        assert!(eng.arm_bus_feed(1, &[0xA1, 0xB2], 0xFF, Some(0x50)));
+        assert!(matches!(
+            eng.on_mmio_write(0x2000, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(0x2010, 4, 0xA1),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(0x2014, 4).unwrap() & I2C_ADDR, 0);
+        let _ = eng.on_mmio_read(0x2018, 4);
+        assert_ne!(eng.on_mmio_read(0x2014, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(0x2010, 4), Some(0xA1));
+        assert_eq!(eng.on_mmio_read(0x2010, 4), Some(0xB2));
+        assert_eq!(eng.on_mmio_read(0x2010, 4), Some(0xFF));
+        assert!(matches!(
+            eng.on_mmio_write(0x2000, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert!(eng.arm_bus_feed(1, &[0xC3], 0xFF, Some(0x50)));
+        assert_eq!(i2c_master_read(&mut eng, 0x2000, 0x50), 0xC3);
+    }
+
+    #[test]
+    fn i2c_feed_leaves_a_different_acked_address_on_the_idle_byte() {
+        let mut eng = Engine::new();
+        eng.add_i2c(0x2000, 0x400, &[0x50, 0x51]).unwrap();
+        assert!(eng.arm_bus_feed(0, &[0x44], 0xFF, Some(0x50)));
+        assert_eq!(i2c_master_read(&mut eng, 0x2000, 0x51), 0xFF);
+        assert!(matches!(
+            eng.on_mmio_write(0x2000, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(i2c_master_read(&mut eng, 0x2000, 0x50), 0x44);
     }
 
     #[test]

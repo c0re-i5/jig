@@ -162,6 +162,11 @@ pub struct Campaign {
     usb_name: String,
     usb_max: usize,
     usb_newline: bool,
+    /// SPI or I2C device index that consumes the testcase. `None` on UART/USB.
+    bus: Option<u32>,
+    bus_max: usize,
+    bus_fallback: u8,
+    bus_address: Option<u32>,
     exec_max: u64,
     exec_timeout_ms: u64,
     exec_idle: Option<u64>,
@@ -377,7 +382,13 @@ impl Campaign {
             .iter()
             .find(|r| r.name == "sram")
             .ok_or("chip map has no sram")?;
-        let Claimed { uart, uarts, kinds, usbs } = claim(&mut eng, config)?;
+        let Claimed {
+            uart,
+            uarts,
+            kinds,
+            usbs,
+            buses,
+        } = claim(&mut eng, config)?;
         let rams = config
             .memory
             .iter()
@@ -480,6 +491,44 @@ impl Campaign {
             }
             _ => (uart, None, String::new(), 0, false),
         };
+        let (bus_index, bus_max, bus_fallback, bus_address) = match mode_name {
+            Some("i2c") | Some("spi") => {
+                let fuzz = fuzz.expect("bus feed mode has a fuzz section");
+                let dev = match crate::config::bus_fuzz_device(fuzz, &config.devices) {
+                    Ok(dev) => dev,
+                    Err(err) => {
+                        unsafe { uc_close(uc) };
+                        return Err(err);
+                    }
+                };
+                let Some((_, index)) = buses.iter().find(|(name, _)| name == &dev.peripheral) else {
+                    unsafe { uc_close(uc) };
+                    return Err(format!(
+                        "fuzz.mode {} device {} is not attached to a modeled {} peripheral",
+                        fuzz.mode, dev.name, fuzz.mode
+                    ));
+                };
+                let fallback = fuzz.bus_fallback.unwrap_or_else(|| {
+                    if fuzz.mode == "spi" {
+                        dev.miso.unwrap_or(0xFF)
+                    } else {
+                        0xFF
+                    }
+                }) as u8;
+                let address = if fuzz.mode == "i2c" {
+                    dev.address
+                } else {
+                    None
+                };
+                (
+                    Some(*index),
+                    fuzz.bus_max.unwrap_or(4096),
+                    fallback,
+                    address,
+                )
+            }
+            _ => (None, 0, 0xFF, None),
+        };
         boot_cpu(uc, config, vector_base)?;
         let vtor = vector_base & 0xFFFF_FF80;
         eng.load_nvic(&clean_nvic(vtor, cpu.cpuid));
@@ -529,6 +578,10 @@ impl Campaign {
             usb_name,
             usb_max,
             usb_newline,
+            bus: bus_index,
+            bus_max,
+            bus_fallback,
+            bus_address,
             exec_max,
             exec_timeout_ms,
             exec_idle,
@@ -807,6 +860,19 @@ impl Campaign {
                     "usb cdc on {} rejected the input; the host is not ready",
                     self.usb_name
                 ));
+            }
+        }
+        if let Some(index) = self.bus {
+            let input = if self.bus_max > 0 && input.len() > self.bus_max {
+                &input[..self.bus_max]
+            } else {
+                input
+            };
+            if !self
+                .eng
+                .arm_bus_feed(index, input, self.bus_fallback, self.bus_address)
+            {
+                return Err("bus feed rejected the seed".to_string());
             }
         }
         let idle = self.exec_idle;
@@ -1332,6 +1398,7 @@ struct Claimed {
     uarts: Vec<(String, u32)>,
     kinds: Vec<DevKind>,
     usbs: Vec<String>,
+    buses: Vec<(String, u32)>,
 }
 
 fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
@@ -1339,6 +1406,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
     let want = config.fuzz.as_ref().and_then(|f| f.uart_name.clone());
     let mut uarts = Vec::new();
     let mut usbs = Vec::new();
+    let mut buses = Vec::new();
     let mut kinds = Vec::new();
     let mut note = |index: usize, kind: DevKind| {
         assert_eq!(index, kinds.len(), "device index drifted");
@@ -1514,6 +1582,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     )
                     .ok_or_else(|| format!("add_spi rejected {}", region.name))?;
                 note(index, DevKind::Spi);
+                buses.push((region.name.clone(), index as u32));
             }
             Some("stm32_i2c") => {
                 let addresses = ack_list(region);
@@ -1521,6 +1590,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     .add_i2c(region.base, region.size, &addresses)
                     .ok_or_else(|| format!("add_i2c rejected {}", region.name))?;
                 note(index, DevKind::I2c);
+                buses.push((region.name.clone(), index as u32));
             }
             Some("stm32_otg") if flag(&region.config, "usb_cdc") => {
                 let irq = num(&region.config, "irq")
@@ -1620,6 +1690,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
         uarts,
         kinds,
         usbs,
+        buses,
     })
 }
 

@@ -76,6 +76,43 @@ struct I2cBody {
     reading: bool,
     rx_full: bool,
     rx_byte: u8,
+    /// Last 7-bit address on the bus. Used only while a fuzz feed is armed.
+    addr: u8,
+}
+
+/// Testcase bytes consumed by SPI transfers or I2C master-reads.
+/// Absent on the default path, so UART and USB campaigns pay nothing.
+struct BusFeed {
+    bytes: Vec<u8>,
+    pos: usize,
+    fallback: u8,
+    /// 7-bit I2C address that owns the stream. `None` feeds every SPI transfer.
+    address: Option<u8>,
+}
+
+impl BusFeed {
+    fn matches(&self, address: u8) -> bool {
+        match self.address {
+            Some(want) => want == address,
+            None => true,
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        self.bytes.get(self.pos).copied().unwrap_or(self.fallback)
+    }
+
+    fn advance(&mut self) {
+        if self.pos < self.bytes.len() {
+            self.pos += 1;
+        }
+    }
+
+    fn take(&mut self) -> u8 {
+        let byte = self.peek();
+        self.advance();
+        byte
+    }
 }
 
 struct AdcBody {
@@ -96,6 +133,7 @@ pub struct Handshake {
     pub size: u32,
     cells: BTreeMap<u32, u32>,
     body: Body,
+    feed: Option<BusFeed>,
 }
 
 impl Handshake {
@@ -113,6 +151,7 @@ impl Handshake {
                 rx_byte: miso,
                 rx_pending: false,
             }),
+            feed: None,
         }
     }
 
@@ -135,7 +174,9 @@ impl Handshake {
                 reading: false,
                 rx_full: false,
                 rx_byte: 0xFF,
+                addr: 0,
             }),
+            feed: None,
         }
     }
 
@@ -155,6 +196,30 @@ impl Handshake {
                 eoc: [false; 3],
                 sample: [default_sample; 3],
             }),
+            feed: None,
+        }
+    }
+
+    /// Arm this bus to consume `bytes` on later SPI transfers or I2C master-reads.
+    /// Reuses the previous buffer. Boot leaves the feed unset.
+    pub fn arm_feed(&mut self, bytes: &[u8], fallback: u8, address: Option<u32>) {
+        let address = address.map(|value| (value & 0x7F) as u8);
+        match &mut self.feed {
+            Some(feed) => {
+                feed.bytes.clear();
+                feed.bytes.extend_from_slice(bytes);
+                feed.pos = 0;
+                feed.fallback = fallback;
+                feed.address = address;
+            }
+            None => {
+                self.feed = Some(BusFeed {
+                    bytes: bytes.to_vec(),
+                    pos: 0,
+                    fallback,
+                    address,
+                });
+            }
         }
     }
 
@@ -171,7 +236,7 @@ impl Handshake {
         let stored = self.cell(word);
         let shown = match &mut self.body {
             Body::Spi(spi) => spi_read(&self.cells, spi, word, stored),
-            Body::I2c(i2c) => i2c_read(i2c, word, stored),
+            Body::I2c(i2c) => i2c_read(i2c, word, stored, self.feed.as_mut()),
             Body::Adc(adc) => adc_read(adc, word, stored),
         };
         Some(extract(shown, offset, size, word))
@@ -191,8 +256,8 @@ impl Handshake {
         let old = self.cell(word);
         let new = insert(old, offset, size, word, value);
         let stored = match &mut self.body {
-            Body::Spi(spi) => spi_write(spi, word, new),
-            Body::I2c(i2c) => i2c_write(i2c, word, old, new),
+            Body::Spi(spi) => spi_write(spi, word, new, self.feed.as_mut()),
+            Body::I2c(i2c) => i2c_write(i2c, word, old, new, self.feed.as_ref()),
             Body::Adc(adc) => adc_write(&self.cells, adc, word, old, new),
         };
         self.cells.insert(word, stored);
@@ -263,6 +328,9 @@ impl Handshake {
     }
 
     pub fn restore(&mut self, snap: &BusSnap) -> bool {
+        if let Some(feed) = &mut self.feed {
+            feed.pos = 0;
+        }
         match snap {
             BusSnap::Spi { state, cells, .. } => {
                 if !matches!(self.body, Body::Spi(_)) {
@@ -317,6 +385,9 @@ impl Handshake {
         };
         spi.rx_byte = (state.rx_byte & 0xFF) as u8;
         spi.rx_pending = state.rx_pending != 0;
+        if let Some(feed) = &mut self.feed {
+            feed.pos = 0;
+        }
         true
     }
 
@@ -332,6 +403,9 @@ impl Handshake {
             return false;
         };
         load_i2c(i2c, state);
+        if let Some(feed) = &mut self.feed {
+            feed.pos = 0;
+        }
         true
     }
 
@@ -372,16 +446,20 @@ fn spi_read(cells: &BTreeMap<u32, u32>, spi: &mut SpiBody, word: u32, stored: u3
     stored
 }
 
-fn spi_write(spi: &mut SpiBody, word: u32, new: u32) -> u32 {
+fn spi_write(spi: &mut SpiBody, word: u32, new: u32, feed: Option<&mut BusFeed>) -> u32 {
     if word == 0x0C {
-        spi.rx_byte = spi.miso;
+        let byte = match feed {
+            Some(feed) => feed.take(),
+            None => spi.miso,
+        };
+        spi.rx_byte = byte;
         spi.rx_pending = true;
-        return u32::from(spi.miso);
+        return u32::from(byte);
     }
     new
 }
 
-fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
+fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32, feed: Option<&mut BusFeed>) -> u32 {
     if word == 0x14 {
         i2c.sr1_read = true;
         let mut value = i2c.sr1 | I2C_TXE;
@@ -407,6 +485,19 @@ fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
     if word == 0x10 {
         if i2c.reading && i2c.rx_full {
             let value = u32::from(i2c.rx_byte);
+            let streaming = i2c.master
+                && feed
+                    .as_ref()
+                    .map(|feed| feed.matches(i2c.addr))
+                    .unwrap_or(false);
+            if streaming {
+                if let Some(feed) = feed {
+                    feed.advance();
+                    i2c.rx_byte = feed.peek();
+                    i2c.rx_full = true;
+                    return value;
+                }
+            }
             // No slave is attached, so the byte is consumed and nothing follows.
             i2c.rx_full = false;
             return value;
@@ -416,7 +507,7 @@ fn i2c_read(i2c: &mut I2cBody, word: u32, stored: u32) -> u32 {
     stored
 }
 
-fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
+fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32, feed: Option<&BusFeed>) -> u32 {
     if word == 0x00 {
         if new & I2C_START != 0 {
             i2c.sr1 = (i2c.sr1 & !(I2C_ADDR | I2C_AF)) | I2C_SB;
@@ -439,7 +530,7 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
     if word == 0x10 {
         let byte = (new & 0xFF) as u8;
         if i2c.expect_address || i2c.sr1 & I2C_SB != 0 {
-            i2c_address(i2c, byte);
+            i2c_address(i2c, byte, feed);
         }
         return u32::from(byte);
     }
@@ -452,17 +543,26 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
     new
 }
 
-fn i2c_address(i2c: &mut I2cBody, byte: u8) {
+fn i2c_address(i2c: &mut I2cBody, byte: u8, feed: Option<&BusFeed>) {
     i2c.sr1 &= !I2C_SB;
     i2c.expect_address = false;
     let address = (byte >> 1) & 0x7F;
     let read = byte & 1 != 0;
     let acked = i2c.ack & (1u128 << address) != 0;
+    i2c.addr = address;
     i2c.reading = read;
     i2c.tra = !read;
     i2c.rx_full = false;
     if acked {
         i2c.sr1 = (i2c.sr1 | I2C_ADDR) & !I2C_AF;
+        if read {
+            if let Some(feed) = feed {
+                if feed.matches(address) {
+                    i2c.rx_byte = feed.peek();
+                    i2c.rx_full = true;
+                }
+            }
+        }
     } else {
         i2c.sr1 = (i2c.sr1 | I2C_AF) & !I2C_ADDR;
     }

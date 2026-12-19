@@ -98,6 +98,8 @@ const FUZZ_KEYS: &[&str] = &[
     "uart",
     "peripheral",
     "usb_cdc",
+    "i2c",
+    "spi",
     "crash_addresses",
     "checkpoint",
     "exec",
@@ -107,6 +109,7 @@ const FUZZ_KEYS: &[&str] = &[
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
 const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline"];
+const BUS_FUZZ_KEYS: &[&str] = &["name", "max_size", "fallback"];
 const CHECKPOINT_KEYS: &[&str] = &[
     "mode",
     "idle_instructions",
@@ -241,6 +244,14 @@ pub struct FuzzConfig {
     /// When set, a `usb_cdc` testcase gains a trailing newline unless it
     /// already ends in `\n` or `\r`. Raw bytes are the default.
     pub usb_newline: bool,
+    /// `i2c` or `spi` target. Matches a device `name` or the peripheral it
+    /// attaches to. `None` is the first `devices` entry of that kind.
+    pub bus_name: Option<String>,
+    /// Clip for `i2c` or `spi`. `None` unless that mode is selected.
+    pub bus_max: Option<usize>,
+    /// Byte returned after the testcase is exhausted. `None` keeps the
+    /// device default (`0xFF` for I2C, the SPI `miso` byte).
+    pub bus_fallback: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -372,6 +383,9 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
     if let Some(fuzz) = &fuzz {
         if fuzz.mode == "usb_cdc" {
             check_usb_cdc(fuzz, &devices)?;
+        }
+        if fuzz.mode == "i2c" || fuzz.mode == "spi" {
+            bus_fuzz_device(fuzz, &devices)?;
         }
     }
     let mut watched_gpio = BTreeSet::new();
@@ -1629,8 +1643,14 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     let raw = mapping(value, "fuzz")?;
     check_keys(&raw, FUZZ_KEYS, "fuzz")?;
     let mode = req_str(&raw, "mode", "fuzz.mode")?;
-    if mode != "buffer" && mode != "mmio" && mode != "uart" && mode != "usb_cdc" {
-        return Err("fuzz.mode must be 'buffer', 'mmio', 'uart', or 'usb_cdc'".into());
+    if mode != "buffer"
+        && mode != "mmio"
+        && mode != "uart"
+        && mode != "usb_cdc"
+        && mode != "i2c"
+        && mode != "spi"
+    {
+        return Err("fuzz.mode must be 'buffer', 'mmio', 'uart', 'usb_cdc', 'i2c', or 'spi'".into());
     }
     if mode != "buffer" && raw.contains_key("buffer") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.buffer"));
@@ -1643,6 +1663,12 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     }
     if mode != "usb_cdc" && raw.contains_key("usb_cdc") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.usb_cdc"));
+    }
+    if mode != "i2c" && raw.contains_key("i2c") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.i2c"));
+    }
+    if mode != "spi" && raw.contains_key("spi") {
+        return Err(format!("fuzz.mode {mode} does not use fuzz.spi"));
     }
     let (uart_name, uart_max) = if mode == "uart" {
         let spec = raw
@@ -1686,6 +1712,13 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     } else {
         (None, false)
     };
+    let bus = if mode == "i2c" {
+        parse_bus_fuzz(raw.get("i2c"), "fuzz.i2c")?
+    } else if mode == "spi" {
+        parse_bus_fuzz(raw.get("spi"), "fuzz.spi")?
+    } else {
+        BusFuzzParts::default()
+    };
     let (buffer_address, buffer_max, buffer_length) = if mode == "buffer" {
         let spec = raw
             .get("buffer")
@@ -1724,7 +1757,7 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         Some(item) if !item.is_null() => bool_val(item, "fuzz.hang_on_limit")?,
         // A command loop runs until the cap. That stop is the end of the
         // case, not a hang, unless the file says otherwise.
-        _ => mode != "uart" && mode != "usb_cdc",
+        _ => mode != "uart" && mode != "usb_cdc" && mode != "i2c" && mode != "spi",
     };
     let protocol = match raw.get("protocol") {
         None | Some(Value::Null) => "auto".to_string(),
@@ -1762,6 +1795,61 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         peripheral,
         usb_max,
         usb_newline,
+        bus_name: bus.name,
+        bus_max: bus.max_size,
+        bus_fallback: bus.fallback,
+    })
+}
+
+#[derive(Default)]
+struct BusFuzzParts {
+    name: Option<String>,
+    max_size: Option<usize>,
+    fallback: Option<u32>,
+}
+
+fn parse_bus_fuzz(value: Option<&Value>, what: &str) -> Result<BusFuzzParts, String> {
+    let Some(value) = value else {
+        return Ok(BusFuzzParts {
+            max_size: Some(4096),
+            ..BusFuzzParts::default()
+        });
+    };
+    if value.is_null() {
+        return Ok(BusFuzzParts {
+            max_size: Some(4096),
+            ..BusFuzzParts::default()
+        });
+    }
+    let spec = mapping(value, what)?;
+    check_keys(&spec, BUS_FUZZ_KEYS, what)?;
+    let name = match spec.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(_) => {
+            return Err(format!(
+                "{what}.name must name a device or the peripheral it attaches to"
+            ));
+        }
+    };
+    let max_size = match spec.get("max_size") {
+        None | Some(Value::Null) => 4096,
+        Some(item) => {
+            let max_size = parse_i64(item, &format!("{what}.max_size"))?;
+            if !(1..=MAX_FUZZ_BUFFER).contains(&max_size) {
+                return Err(format!("{what}.max_size must be between 1 and 16 MiB"));
+            }
+            max_size
+        }
+    };
+    let fallback = match spec.get("fallback") {
+        None | Some(Value::Null) => None,
+        Some(item) => Some(parse_u32(item, &format!("{what}.fallback"))? & 0xFF),
+    };
+    Ok(BusFuzzParts {
+        name,
+        max_size: Some(max_size as usize),
+        fallback,
     })
 }
 
@@ -1814,6 +1902,33 @@ pub fn usb_cdc_device<'a>(fuzz: &FuzzConfig, devices: &'a [Device]) -> Result<&'
 
 fn check_usb_cdc(fuzz: &FuzzConfig, devices: &[Device]) -> Result<(), String> {
     usb_cdc_device(fuzz, devices).map(|_| ())
+}
+
+/// `fuzz.mode: i2c` or `spi` names a configured bus device. The device list
+/// order is the default; `fuzz.i2c.name` / `fuzz.spi.name` picks one.
+pub fn bus_fuzz_device<'a>(fuzz: &FuzzConfig, devices: &'a [Device]) -> Result<&'a Device, String> {
+    let kind = fuzz.mode.as_str();
+    if kind != "i2c" && kind != "spi" {
+        return Err(format!("fuzz.mode {kind} is not a bus feed"));
+    }
+    let matched: Vec<&Device> = devices.iter().filter(|dev| dev.kind == kind).collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "fuzz.mode {kind} requires a devices entry of kind {kind}"
+        ));
+    }
+    let Some(want) = &fuzz.bus_name else {
+        return Ok(matched[0]);
+    };
+    if let Some(dev) = matched.iter().copied().find(|dev| &dev.name == want) {
+        return Ok(dev);
+    }
+    if let Some(dev) = matched.iter().copied().find(|dev| &dev.peripheral == want) {
+        return Ok(dev);
+    }
+    Err(format!(
+        "fuzz.{kind}.name {want} does not match a {kind} device"
+    ))
 }
 
 struct CheckpointParts {
@@ -3182,5 +3297,72 @@ fuzz:
         let yaml_off = yaml_on.replace("idle_instructions: 7000", "idle_instructions: 0");
         let cfg_off = parse_config(serde_yaml::from_str(&yaml_off).expect("yaml")).expect("usb_cdc idle 0");
         assert_eq!(cfg_off.fuzz.as_ref().unwrap().exec_idle, None);
+    }
+
+    #[test]
+    fn i2c_and_spi_fuzz_modes_target_generic_bus_devices() {
+        let i2c = r#"
+name: bus
+arch: cortex-m
+chip: stm32f407
+fuzz:
+  mode: i2c
+  i2c: {name: probe, max_size: 32, fallback: 0x11}
+devices:
+  - {name: other, kind: i2c, peripheral: i2c1, address: 0x50}
+  - {name: probe, kind: i2c, peripheral: i2c1, address: 0x68}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(i2c).unwrap()).unwrap();
+        let fuzz = cfg.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.mode, "i2c");
+        assert_eq!(fuzz.bus_name.as_deref(), Some("probe"));
+        assert_eq!(fuzz.bus_max, Some(32));
+        assert_eq!(fuzz.bus_fallback, Some(0x11));
+        assert!(!fuzz.hang_on_limit);
+        let picked = super::bus_fuzz_device(fuzz, &cfg.devices).unwrap();
+        assert_eq!(picked.address, Some(0x68));
+
+        let spi = r#"
+name: bus
+arch: cortex-m
+chip: stm32f407
+fuzz: {mode: spi}
+devices:
+  - {name: bus, kind: spi, peripheral: spi1, miso: 0x5A}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(spi).unwrap()).unwrap();
+        let fuzz = cfg.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.mode, "spi");
+        assert_eq!(fuzz.bus_max, Some(4096));
+        assert_eq!(fuzz.bus_fallback, None);
+        let picked = super::bus_fuzz_device(fuzz, &cfg.devices).unwrap();
+        assert_eq!(picked.peripheral, "spi1");
+        assert_eq!(picked.miso, Some(0x5A));
+
+        let bare = parse_config(
+            serde_yaml::from_str("name: bare\narch: cortex-m\nchip: stm32f407\nfuzz: {mode: i2c}\n")
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            bare.contains("requires a devices entry of kind i2c"),
+            "{bare}"
+        );
+        let missing = parse_config(
+            serde_yaml::from_str(
+                "name: bus\narch: cortex-m\nchip: stm32f407\nfuzz: {mode: spi, spi: {name: nope}}\ndevices:\n  - {name: bus, kind: spi, peripheral: spi1}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(missing.contains("does not match a spi device"), "{missing}");
+        let uart = parse_config(
+            serde_yaml::from_str(
+                "name: bus\narch: cortex-m\nchip: stm32f103\nfuzz: {mode: uart, uart: {max_size: 4}, i2c: {max_size: 4}}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(uart.contains("does not use fuzz.i2c"), "{uart}");
     }
 }

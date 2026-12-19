@@ -126,6 +126,8 @@ class Campaign:
             self.max_len = fuzz.uart.max_size
         elif fuzz is not None and fuzz.mode == "usb_cdc":
             self.max_len = fuzz.usb_max
+        elif fuzz is not None and fuzz.mode in {"i2c", "spi"}:
+            self.max_len = fuzz.bus_max
         else:
             self.max_len = 4096
         self.machine = machine
