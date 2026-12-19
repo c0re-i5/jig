@@ -168,7 +168,8 @@ struct Gpio {
 struct Rcc {
     base: u32,
     size: u32,
-    f4: bool,
+    /// 0 = F1, 1 = F4, 2 = L1.
+    kind: u32,
     hse: u32,
     hsi: u32,
     cells: Cells,
@@ -842,7 +843,7 @@ impl Engine {
         self.devs.push(Dev::Rcc(Rcc {
             base: info.base,
             size: info.size,
-            f4: info.kind == 1,
+            kind: info.kind,
             hse: info.hse,
             hsi: info.hsi,
             cells: Cells::new(),
@@ -1010,7 +1011,7 @@ impl Engine {
     pub fn mark_rcc_soft_reset(&mut self) {
         for dev in &mut self.devs {
             if let Dev::Rcc(rcc) = dev {
-                let csr_off = if rcc.f4 { 0x74 } else { 0x24 };
+                let csr_off = rcc.csr_off();
                 let cur = rcc.word_value(csr_off);
                 rcc.set_word(csr_off, cur | (1 << 28));
             }
@@ -5846,11 +5847,19 @@ impl Gpio {
 }
 
 impl Rcc {
+    fn csr_off(&self) -> u32 {
+        match self.kind {
+            1 => 0x74,
+            2 => 0x34,
+            _ => 0x24,
+        }
+    }
+
     fn modeled(&self, word: u32) -> bool {
-        if self.f4 {
-            matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74)
-        } else {
-            matches!(word, 0x00 | 0x04 | 0x20 | 0x24)
+        match self.kind {
+            1 => matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74),
+            2 => matches!(word, 0x00 | 0x08 | 0x34),
+            _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24),
         }
     }
 
@@ -5881,7 +5890,7 @@ impl Rcc {
         let Some(word) = word_of(offset, size, self.size) else { return false };
         let old = self.word_value(word);
         let new = insert(old, offset, size, word, value);
-        let csr_off = if self.f4 { 0x74 } else { 0x24 };
+        let csr_off = self.csr_off();
         let final_val = if word == csr_off && (new & (1 << 24)) != 0 {
             new & !0xFF00_0000
         } else {
@@ -5893,30 +5902,38 @@ impl Rcc {
     }
 
     fn transform(&self, word: u32, stored: u32) -> u32 {
-        if self.f4 {
-            if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27)]); }
-            if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
-            if word == 0x70 || word == 0x74 { return follow(stored, &[(0, 1)]); }
-            return stored;
+        match self.kind {
+            1 => {
+                if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27)]); }
+                if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x70 || word == 0x74 { return follow(stored, &[(0, 1)]); }
+                stored
+            }
+            2 => {
+                // RM0038: CR HSIRDY/MSIRDY/HSERDY/PLLRDY, CFGR SWS, CSR LSIRDY/LSERDY.
+                if word == 0 { return follow(stored, &[(0, 1), (8, 9), (16, 17), (24, 25)]); }
+                if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x34 { return follow(stored, &[(0, 1), (8, 9)]); }
+                stored
+            }
+            _ => {
+                if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
+                if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x20 || word == 0x24 { return follow(stored, &[(0, 1)]); }
+                stored
+            }
         }
-        if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
-        if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
-        if word == 0x20 || word == 0x24 { return follow(stored, &[(0, 1)]); }
-        stored
     }
 
     fn recompute(&mut self) {
-        if self.f4 {
-            let clocks = clocks_f4(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi);
-            self.sysclk = clocks.0;
-            self.tim1 = clocks.1;
-            self.tim2 = clocks.2;
-        } else {
-            let clocks = clocks_f1(self.cells.get(0), self.cells.get(4), self.hse, self.hsi);
-            self.sysclk = clocks.0;
-            self.tim1 = clocks.1;
-            self.tim2 = clocks.2;
-        }
+        let clocks = match self.kind {
+            1 => clocks_f4(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
+            2 => clocks_l1(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
+            _ => clocks_f1(self.cells.get(0), self.cells.get(4), self.hse, self.hsi),
+        };
+        self.sysclk = clocks.0;
+        self.tim1 = clocks.1;
+        self.tim2 = clocks.2;
     }
 }
 
@@ -5943,6 +5960,42 @@ fn clocks_f1(cr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u32) {
     let pll = src.saturating_mul(mul);
     let sw = cfgr & 3;
     let sysclk = if sw == 1 { hse } else if sw == 2 { pll } else { hsi };
+    let hclk = sysclk >> AHB[((cfgr >> 4) & 0xF) as usize];
+    let ppre1 = APB[((cfgr >> 8) & 7) as usize];
+    let ppre2 = APB[((cfgr >> 11) & 7) as usize];
+    let pclk1 = hclk >> ppre1;
+    let pclk2 = hclk >> ppre2;
+    let tim1 = if ppre1 == 0 { pclk1 } else { pclk1.saturating_mul(2) };
+    let tim2 = if ppre2 == 0 { pclk2 } else { pclk2.saturating_mul(2) };
+    (sysclk.max(1), tim1.max(1), tim2.max(1))
+}
+
+fn clocks_l1(cr: u32, icscr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u32) {
+    let _ = cr;
+    let hse = if hse > 0 { hse } else { hsi };
+    let hsi = if hsi > 0 { hsi } else { 16_000_000 };
+    let range = ((icscr >> 13) & 7).min(6);
+    let msi = 65_536u32 << range;
+    const MUL: [u32; 9] = [3, 4, 6, 8, 12, 16, 24, 32, 48];
+    let mul = MUL[((cfgr >> 18) & 0xF).min(8) as usize];
+    let src = if cfgr & (1 << 16) != 0 { hse } else { hsi };
+    let vco = src.saturating_mul(mul);
+    let pll = match (cfgr >> 22) & 3 {
+        1 => vco / 2,
+        2 => vco / 3,
+        3 => vco / 4,
+        _ => vco / 2,
+    };
+    let sw = cfgr & 3;
+    let sysclk = if sw == 1 {
+        hsi
+    } else if sw == 2 {
+        hse
+    } else if sw == 3 {
+        if pll == 0 { msi } else { pll }
+    } else {
+        msi
+    };
     let hclk = sysclk >> AHB[((cfgr >> 4) & 0xF) as usize];
     let ppre1 = APB[((cfgr >> 8) & 7) as usize];
     let ppre2 = APB[((cfgr >> 11) & 7) as usize];
@@ -8428,5 +8481,105 @@ mod tests {
         assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
         assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
         assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+    }
+
+    #[test]
+    fn i2c_master_tx_dr_write_sets_btf_then_stop_allows_a_later_read() {
+        let mut eng = bus_engine();
+        let base = 0x2000u32;
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_START),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0xA0),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+        i2c_clear_addr(&mut eng, base);
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0x11),
+            Effect::Done
+        ));
+        let sr1 = eng.on_mmio_read(base + 0x14, 4).unwrap();
+        assert_ne!(sr1 & I2C_TXE, 0);
+        assert_ne!(sr1 & I2C_BTF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0x22),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+
+        i2c_begin_master_read(&mut eng, base);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE),
+            Effect::Done
+        ));
+        i2c_clear_addr(&mut eng, base);
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+    }
+
+    #[test]
+    fn l1_rcc_csr_sets_lsi_and_lse_ready_bits() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_3800,
+            size: 0x400,
+            kind: 2,
+            hse: 8_000_000,
+            hsi: 16_000_000,
+        });
+        eng.set_cells(
+            0,
+            &[
+                JigCell { off: 0, val: 0x300 },
+                JigCell { off: 4, val: 0x0000_B000 },
+            ],
+        );
+        let cr = eng.on_mmio_read(0x4002_3800, 4).unwrap();
+        assert_ne!(cr & (1 << 8), 0);
+        assert_ne!(cr & (1 << 9), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3800, 4, cr | 1 | (1 << 16) | (1 << 24)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x4002_3800, 4).unwrap();
+        assert_ne!(cr & (1 << 1), 0);
+        assert_ne!(cr & (1 << 17), 0);
+        assert_ne!(cr & (1 << 25), 0);
+        assert!(matches!(eng.on_mmio_write(0x4002_3808, 4, 1), Effect::Done));
+        assert_eq!((eng.on_mmio_read(0x4002_3808, 4).unwrap() >> 2) & 3, 1);
+        assert_eq!(eng.on_mmio_read(0x4002_3874, 4).unwrap() & (1 << 1), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3834, 4, 1),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & 3, 3);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3834, 4, 1 | (1 << 8)),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & (0x3 | (0x3 << 8)), 0x3 | (0x3 << 8));
+        eng.mark_rcc_soft_reset();
+        assert_ne!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & (1 << 28), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3834, 4, (1 << 24) | 1 | (1 << 8)),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & (1 << 28), 0);
     }
 }

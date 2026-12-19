@@ -278,7 +278,7 @@ impl Campaign {
         }
         if !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, kinetis_k64f, or mk64f12"
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, kinetis_k64f, or mk64f12"
                     .to_string(),
             );
         }
@@ -1543,7 +1543,8 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 }
             }
             Some("stm32_gpio")
-                if f4_chip(config) && !config.watched_gpio.contains(&region.name) =>
+                if (f4_chip(config) || l1_chip(config))
+                    && !config.watched_gpio.contains(&region.name) =>
             {
                 let (level_set, level_bits) = gpio_levels(&region.config);
                 let index = eng.add_gpio(&JigGpioInfo {
@@ -1554,6 +1555,28 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     level_bits,
                 });
                 note(index, DevKind::Cells);
+            }
+            Some("stm32l1_rcc") if l1_chip(config) => {
+                let index = eng.add_rcc(&JigRccInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 2,
+                    hse: num(&region.config, "hse_hz").unwrap_or(8_000_000),
+                    hsi: num(&region.config, "hsi_hz").unwrap_or(16_000_000),
+                });
+                note(index, DevKind::Cells);
+                let cells = [
+                    JigCell { off: 0, val: 0x300 },
+                    JigCell {
+                        off: 4,
+                        val: 0x0000_B000,
+                    },
+                    JigCell {
+                        off: 0x34,
+                        val: 0x0C00_0000,
+                    },
+                ];
+                eng.set_cells(index as u32, &cells);
             }
             Some("stm32_rcc") if f4_chip(config) => {
                 let index = eng.add_rcc(&JigRccInfo {
@@ -1617,8 +1640,12 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     .ok_or_else(|| format!("add_adc_f4 rejected {}", region.name))?;
                 note(index, DevKind::AdcF4);
             }
-            Some(kind) if f4_chip(config) && f4_kind(kind).is_some() => {
-                let idcode = num(&region.config, "idcode").unwrap_or(0x1007_6413);
+            Some(kind) if (f4_chip(config) || l1_chip(config)) && f4_kind(kind).is_some() => {
+                let idcode = num(&region.config, "idcode").unwrap_or(if l1_chip(config) {
+                    0x1008_6437
+                } else {
+                    0x1007_6413
+                });
                 let Some(index) =
                     eng.add_f4(f4_kind(kind).unwrap(), region.base, region.size, idcode)
                 else {
@@ -1626,7 +1653,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 };
                 note(index, DevKind::Cells);
             }
-            Some("stm32_mmio") if f4_chip(config) => {
+            Some("stm32_mmio") if f4_chip(config) || l1_chip(config) => {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
@@ -2174,6 +2201,8 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "stm32f405"
                 | "stm32f407"
                 | "stm32f429"
+                | "stm32l152"
+                | "stm32l1"
                 | "kinetis_k64f"
                 | "mk64f12",
         )
@@ -2197,6 +2226,10 @@ fn f4_chip(config: &MachineConfig) -> bool {
         config.chip.as_deref(),
         Some("stm32f405" | "stm32f407" | "stm32f429")
     )
+}
+
+fn l1_chip(config: &MachineConfig) -> bool {
+    matches!(config.chip.as_deref(), Some("stm32l152" | "stm32l1"))
 }
 
 fn f4_kind(peripheral: &str) -> Option<u32> {
@@ -2231,11 +2264,13 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
             | "kinetis_gpio",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
-        Some("stm32_gpio" | "stm32_rcc") => {
-            f4_chip(config) && !config.watched_gpio.contains(&region.name)
+        Some("stm32l1_rcc") => l1_chip(config),
+        Some("stm32_gpio") => {
+            (f4_chip(config) || l1_chip(config)) && !config.watched_gpio.contains(&region.name)
         }
-        Some(kind) if f4_chip(config) && f4_kind(kind).is_some() => true,
-        Some("stm32_mmio") if f4_chip(config) => true,
+        Some("stm32_rcc") => f4_chip(config),
+        Some(kind) if (f4_chip(config) || l1_chip(config)) && f4_kind(kind).is_some() => true,
+        Some("stm32_mmio") if f4_chip(config) || l1_chip(config) => true,
         Some("stm32_mmio") => matches!(region.name.as_str(), "dac" | "flash_if" | "afio"),
         _ => false,
     }

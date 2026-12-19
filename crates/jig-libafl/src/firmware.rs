@@ -405,12 +405,14 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
 enum ChipFamily {
     F4,
     F1,
+    L1,
     K64,
 }
 
 fn chip_family(name: Option<&str>) -> ChipFamily {
     match name {
         Some(name) if name.starts_with("stm32f1") || name.starts_with("gd32f1") => ChipFamily::F1,
+        Some(name) if name.starts_with("stm32l1") => ChipFamily::L1,
         Some(name) if name == "kinetis_k64f" || name == "mk64f12" => ChipFamily::K64,
         _ => ChipFamily::F4,
     }
@@ -420,6 +422,7 @@ fn label_for_family(base: u32, family: ChipFamily) -> Option<&'static str> {
     match family {
         ChipFamily::F1 => label_peripheral(base, true),
         ChipFamily::F4 => label_peripheral(base, false),
+        ChipFamily::L1 => label_l1(base),
         ChipFamily::K64 => label_k64(base),
     }
 }
@@ -432,6 +435,7 @@ fn guess_chip(
     let has = |addr: u32| counts.contains_key(&addr);
     let mut f4_score: usize = 0;
     let mut f1_score: usize = 0;
+    let mut l1_score: usize = 0;
     let mut k64_score: usize = 0;
 
     for &addr in &[
@@ -469,6 +473,26 @@ fn guess_chip(
         }
     }
 
+    // L1 shares the F4 RCC/GPIO bases and the F1 USART1/EXTI bases.
+    if has(0x4002_3800) {
+        l1_score += 2;
+    }
+    if has(0x4002_0000) {
+        l1_score += 2;
+    }
+    if has(0x4001_3800) {
+        l1_score += 2;
+    }
+    if has(0x4001_0400) {
+        l1_score += 2;
+    }
+    if has(0x4002_3C00) {
+        l1_score += 1;
+    }
+    if has(0x4001_1000) || has(0x5000_0000) || has(0x4001_3C00) {
+        l1_score = 0;
+    }
+
     for &addr in &[
         0x4006_A000, // UART0
         0x4006_4000, // MCG
@@ -502,8 +526,11 @@ fn guess_chip(
     if (0x1FFF_0000..0x2003_0000).contains(&sp) {
         k64_score += 2;
     }
-    if k64_score >= f4_score && k64_score >= f1_score && k64_score >= 4 {
+    if k64_score >= f4_score && k64_score >= f1_score && k64_score >= l1_score && k64_score >= 4 {
         return Some("kinetis_k64f".to_string());
+    }
+    if l1_score >= 6 && l1_score >= f4_score && l1_score >= f1_score {
+        return Some("stm32l152".to_string());
     }
     if f4_score > f1_score && f4_score >= 2 {
         if (sp > 0x2002_0000 && sp <= 0x2003_0000) || image_len > 1024 * 1024 || has(0x4001_6800) {
@@ -565,6 +592,44 @@ fn label_k64(base: u32) -> Option<&'static str> {
         0x400E_A000 => Some("UART4"),
         0x400E_B000 => Some("UART5"),
         0x400F_F000 => Some("GPIOA"),
+        _ => None,
+    }
+}
+
+fn label_l1(base: u32) -> Option<&'static str> {
+    match base {
+        0x4000_0000 => Some("TIM2"),
+        0x4000_0400 => Some("TIM3"),
+        0x4000_0800 => Some("TIM4"),
+        0x4000_0C00 => Some("TIM5"),
+        0x4000_2800 => Some("RTC"),
+        0x4000_2C00 => Some("WWDG"),
+        0x4000_3000 => Some("IWDG"),
+        0x4000_3800 => Some("SPI2"),
+        0x4000_3C00 => Some("SPI3"),
+        0x4000_4400 => Some("USART2"),
+        0x4000_4800 => Some("USART3"),
+        0x4000_4C00 => Some("UART4"),
+        0x4000_5000 => Some("UART5"),
+        0x4000_5400 => Some("I2C1"),
+        0x4000_5800 => Some("I2C2"),
+        0x4000_7000 => Some("PWR"),
+        0x4001_0000 => Some("SYSCFG"),
+        0x4001_0400 => Some("EXTI"),
+        0x4001_0800 => Some("TIM9"),
+        0x4001_2C00 => Some("TIM1"),
+        0x4001_3000 => Some("SPI1"),
+        0x4001_3800 => Some("USART1"),
+        0x4002_0000 => Some("GPIOA"),
+        0x4002_0400 => Some("GPIOB"),
+        0x4002_0800 => Some("GPIOC"),
+        0x4002_0C00 => Some("GPIOD"),
+        0x4002_1000 => Some("GPIOE"),
+        0x4002_3000 => Some("CRC"),
+        0x4002_3800 => Some("RCC"),
+        0x4002_3C00 => Some("FLASH"),
+        0x4002_6000 => Some("DMA1"),
+        0x4002_6400 => Some("DMA2"),
         _ => None,
     }
 }
@@ -789,15 +854,15 @@ pub fn generate_init_yaml(
     let chip = chip_override
         .or(report.suggested_chip.as_deref())
         .ok_or_else(|| {
-            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, kinetis_k64f)"
+            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, stm32l152, kinetis_k64f)"
                 .to_string()
         })?;
     let cpu = match chip {
         "stm32f405" | "stm32f407" | "stm32f429" | "kinetis_k64f" | "mk64f12" => "cortex-m4f",
-        "stm32f103" | "stm32f103c8" | "gd32f103" => "cortex-m3",
+        "stm32f103" | "stm32f103c8" | "gd32f103" | "stm32l152" | "stm32l1" => "cortex-m3",
         other => {
             return Err(format!(
-                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, kinetis_k64f, mk64f12)"
+                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, stm32l152, stm32l1, kinetis_k64f, mk64f12)"
             ));
         }
     };
@@ -1000,5 +1065,38 @@ mod tests {
         assert_eq!(parsed.load_base, 0);
         assert!(parsed.memory.iter().any(|region| region.name == "uart0"));
         assert!(parsed.memory.iter().any(|region| region.name == "wdog"));
+    }
+
+    #[test]
+    fn inspect_and_init_detect_l1_rcc_gpio_and_usart1() {
+        let mut blob = Vec::new();
+        for w in [
+            0x2001_4000u32,
+            0x0800_0101u32,
+            0x4002_3800u32,
+            0x4002_0000u32,
+            0x4001_3800u32,
+            0x4001_0400u32,
+            0x4002_3C00u32,
+        ] {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        let report = inspect_firmware(&blob, None).expect("inspect");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l152"));
+        assert!(report
+            .peripherals
+            .iter()
+            .any(|hit| hit.base == 0x4002_3800 && hit.label == Some("RCC")));
+        assert!(report
+            .peripherals
+            .iter()
+            .any(|hit| hit.base == 0x4001_3800 && hit.label == Some("USART1")));
+        let yaml = generate_init_yaml(&report, None, "l1", false).expect("init yaml");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.chip.as_deref(), Some("stm32l152"));
+        assert_eq!(parsed.cpu.as_deref(), Some("cortex-m3"));
+        let rcc = parsed.memory.iter().find(|region| region.name == "rcc").unwrap();
+        assert_eq!(rcc.peripheral.as_deref(), Some("stm32l1_rcc"));
+        assert_eq!(rcc.base, 0x4002_3800);
     }
 }

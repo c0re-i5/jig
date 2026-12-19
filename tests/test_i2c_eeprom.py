@@ -232,6 +232,46 @@ def test_current_address_read_continues_from_the_pointer():
     bus.stop()
 
 
+def test_master_tx_sets_btf_after_dr_write_then_stop_allows_a_read():
+    machine = Machine(
+        parse_config(
+            {
+                "name": "i2c",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "cpu": "cortex-m4f",
+                "devices": [
+                    {
+                        "name": "eeprom",
+                        "kind": "i2c_eeprom",
+                        "peripheral": "i2c1",
+                        "address": 0x50,
+                        "size_bytes": 256,
+                    }
+                ],
+            }
+        )
+    )
+    bus = Bus(machine)
+    assert bus.start(0xA0)
+    assert bus.rd(SR1) & TXE
+    bus.put(0x00)
+    assert bus.rd(SR1) & (TXE | BTF) == TXE | BTF
+    bus.put(0x5A)
+    assert bus.rd(SR1) & BTF
+    bus.stop()
+    assert bus.rd(SR1) & BTF == 0
+    assert bus.rd(SR2) & 0x3 == 0
+    assert bus.start(0xA0)
+    bus.put(0x00)
+    bus.stop()
+    assert bus.start(0xA1)
+    assert bus.rd(SR1) & RXNE
+    assert bus.get() == 0x5A
+    bus.stop()
+    assert bus.rd(SR2) == 0
+
+
 def test_a_missing_slave_nacks_the_address_phase():
     bus, _dev = _bus()
     assert bus.start(0xA0)

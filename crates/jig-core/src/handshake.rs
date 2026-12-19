@@ -544,7 +544,7 @@ fn i2c_rx_start(i2c: &mut I2cBody, cr1: u32, feed: Option<&BusFeed>) {
 fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
     if word == 0x00 {
         if new & I2C_START != 0 {
-            i2c.sr1 = (i2c.sr1 & !(I2C_ADDR | I2C_AF)) | I2C_SB;
+            i2c.sr1 = (i2c.sr1 & !(I2C_ADDR | I2C_AF | I2C_BTF)) | I2C_SB;
             i2c.expect_address = true;
             i2c.master = true;
         }
@@ -569,6 +569,9 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
         let byte = (new & 0xFF) as u8;
         if i2c.expect_address || i2c.sr1 & I2C_SB != 0 {
             i2c_address(i2c, byte);
+        } else if i2c.master && i2c.tra && !i2c.reading && i2c.sr1 & I2C_AF == 0 {
+            // The byte leaves at once, so DR and the shifter are both empty.
+            i2c.sr1 |= I2C_BTF;
         }
         return u32::from(byte);
     }
@@ -582,7 +585,7 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
 }
 
 fn i2c_address(i2c: &mut I2cBody, byte: u8) {
-    i2c.sr1 &= !I2C_SB;
+    i2c.sr1 &= !(I2C_SB | I2C_BTF);
     i2c.expect_address = false;
     let address = (byte >> 1) & 0x7F;
     let read = byte & 1 != 0;
