@@ -10,13 +10,14 @@ counter advances on the instruction stream either way. There is no
 ``tick_every_n_instructions`` divider: firmware that never reads ``VAL``
 already observes COUNTFLAG and, with TICKINT, exception 15.
 
-A step that observes 0 reloads from ``LOAD``, sets ``COUNTFLAG``, and, when
-``TICKINT`` is set, reports an interrupt edge. The machine pends exception 15
-for that edge. ``irq_pending`` stays set after the first such edge so existing
-polling tests can observe it. Delivery itself lives in the NVIC pending bit,
-which is cleared when the exception is taken.
+A step that observes 0 reloads from ``LOAD``. That reload is not a wrap:
+``COUNTFLAG`` and the SysTick exception fire only on a 1 to 0 countdown.
+The machine pends exception 15 for that edge. ``irq_pending`` stays set after
+the first such edge so polling tests can observe it. Delivery itself lives in
+the NVIC pending bit, which is cleared when the exception is taken.
 
-A write to ``VAL`` clears it, matching the architecture. ``CALIB`` is read-only.
+A write to ``VAL`` clears it and ``COUNTFLAG``, matching the architecture.
+``CALIB`` is read-only.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ class SysTick(Peripheral):
             return
         if word == VAL:
             self.val = 0
+            self.countflag = False
             return
         # CALIB is read-only.
         return
@@ -112,11 +114,8 @@ class SysTick(Peripheral):
         remaining = cycles
         while remaining:
             if self.val == 0:
+                # CVR==0 after reset or a CVR write reloads RVR on the next clock.
                 self.val = self.load & 0xFFFFFF
-                self.countflag = True
-                if self.ctrl & TICKINT:
-                    self.irq_pending = True
-                    fired = True
                 remaining -= 1
                 if self.val == 0:
                     return fired
@@ -126,17 +125,23 @@ class SysTick(Peripheral):
                 return fired
             remaining -= self.val
             self.val = 0
+            fired = self._wrap() or fired
         return fired
 
     def _step(self) -> bool:
         if self.val == 0:
             self.val = self.load & 0xFFFFFF
-            self.countflag = True
-            if self.ctrl & TICKINT:
-                self.irq_pending = True
-                return True
             return False
         self.val = (self.val - 1) & 0xFFFFFF
+        if self.val == 0:
+            return self._wrap()
+        return False
+
+    def _wrap(self) -> bool:
+        self.countflag = True
+        if self.ctrl & TICKINT:
+            self.irq_pending = True
+            return True
         return False
 
     def snapshot_state(self) -> dict[str, Any]:

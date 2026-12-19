@@ -335,11 +335,13 @@ def test_odd_vector_stack_pointer_enters_systick():
         reset:
             movw r3, #0xe010
             movt r3, #0xe000
-            movs r1, #0xff
+            movs r1, #2
             str r1, [r3, #4]
             movs r1, #7
             str r1, [r3, #0]
         after:
+            nop
+            nop
             nop
             bkpt #0
         systick:
@@ -347,6 +349,10 @@ def test_odd_vector_stack_pointer_enters_systick():
             movw r2, #0
             movt r2, #0x2000
             str r0, [r2, #0]
+            movw r3, #0xe010
+            movt r3, #0xe000
+            movs r1, #0
+            str r1, [r3, #0]
             bx lr
     """
     machine = machine_from_asm(
@@ -426,13 +432,16 @@ def test_systick_tickint_runs_the_handler_and_unstacks():
             movs r0, #0x11
             movw r3, #0xe010
             movt r3, #0xe000
-            movs r1, #0xff
+            movs r1, #2
             str r1, [r3, #4]
             movs r1, #0
             str r1, [r3, #8]
             movs r1, #7
             str r1, [r3, #0]
         after_enable:
+            nop
+            nop
+        wrap_pc:
             nop
             movw r2, #0
             movt r2, #0x2000
@@ -456,6 +465,10 @@ def test_systick_tickint_runs_the_handler_and_unstacks():
             movs r1, #1
             str r1, [r2, #0]
             movs r0, #0x99
+            movw r3, #0xe010
+            movt r3, #0xe000
+            movs r1, #0
+            str r1, [r3, #0]
             bx lr
     """
     machine = machine_from_asm(
@@ -467,7 +480,7 @@ def test_systick_tickint_runs_the_handler_and_unstacks():
     assert result.status == "halted", result.detail
     assert machine.read_u32(0x20000000) == 1
     assert machine.read_u32(0x20000004) == 0x11
-    assert machine.read_u32(0x20000008) == machine.labels["after_enable"]
+    assert machine.read_u32(0x20000008) == machine.labels["wrap_pc"]
     stacked = machine.read_u32(0x2000000C)
     assert stacked & (1 << 24)
     assert (stacked & 0x1FF) == 0
@@ -483,11 +496,13 @@ def test_systick_tickint_does_not_require_a_val_poll():
         reset:
             movw r3, #0xe010
             movt r3, #0xe000
-            movs r1, #0xff
+            movs r1, #2
             str r1, [r3, #4]
             movs r1, #3
             str r1, [r3, #0]
         after:
+            nop
+            nop
             nop
             bkpt #0
         systick:
@@ -495,6 +510,10 @@ def test_systick_tickint_does_not_require_a_val_poll():
             movt r2, #0x2000
             movs r1, #1
             str r1, [r2, #0]
+            movw r3, #0xe010
+            movt r3, #0xe000
+            movs r1, #0
+            str r1, [r3, #0]
             bx lr
     """
     machine = machine_from_asm(
@@ -1178,7 +1197,7 @@ def test_it_block_on_unicorn_does_not_fault_the_return():
             str r0, [r2, #0]
             movw r3, #0xe010
             movt r3, #0xe000
-            movs r1, #30
+            movs r1, #2
             str r1, [r3, #4]
             movs r1, #4
             str r1, [r3, #8]
@@ -1194,6 +1213,10 @@ def test_it_block_on_unicorn_does_not_fault_the_return():
             movt r2, #0x2000
             movs r1, #1
             str r1, [r2, #0]
+            movw r3, #0xe010
+            movt r3, #0xe000
+            movs r1, #0
+            str r1, [r3, #0]
             bx lr
     """
     machine = machine_from_asm(

@@ -3782,12 +3782,8 @@ impl Engine {
         let mut fired = false;
         while remaining > 0 {
             if st.val == 0 {
+                // CVR==0 after reset or a CVR write reloads RVR on the next clock.
                 st.val = st.load & 0xFFFFFF;
-                st.countflag = true;
-                if tickint != 0 {
-                    st.irq_pending = true;
-                    fired = true;
-                }
                 remaining -= 1;
                 if st.val == 0 { break; }
                 continue;
@@ -3798,6 +3794,11 @@ impl Engine {
             }
             remaining -= st.val;
             st.val = 0;
+            st.countflag = true;
+            if tickint != 0 {
+                st.irq_pending = true;
+                fired = true;
+            }
         }
         if fired {
             self.systick_nvic = true;
@@ -6308,7 +6309,10 @@ impl SysTickDev {
                 let merged = insert(self.load, offset, size, 4, value);
                 self.load = merged & 0xFFFFFF;
             }
-            8 => self.val = 0,
+            8 => {
+                self.val = 0;
+                self.countflag = false;
+            }
             12 => {}
             _ => return false,
         }
@@ -8121,5 +8125,210 @@ mod tests {
 
         // Straight-line IT block with no pending IRQ stays on fast path.
         assert!(!eng.consider_block(0x1020, 4), "straight-line IT block should stay on fast path");
+    }
+
+    const SYST_CSR: u32 = 0xE000_E010;
+    const SYST_RVR: u32 = 0xE000_E014;
+    const SYST_CVR: u32 = 0xE000_E018;
+    const SYST_ENABLE: u32 = 1;
+    const SYST_TICKINT: u32 = 2;
+    const SYST_CLKSOURCE: u32 = 4;
+    const SYST_COUNTFLAG: u32 = 1 << 16;
+
+    fn systick_engine() -> Engine {
+        let mut eng = Engine::new();
+        eng.add_systick(&JigTickInfo {
+            base: SYST_CSR,
+            size: 0x10,
+            calib: 0x00FF_FFFF,
+        });
+        eng
+    }
+
+    fn program_systick(eng: &mut Engine, reload: u32) {
+        assert!(eng.guest_write(SYST_RVR, 4, reload));
+        assert!(eng.guest_write(SYST_CVR, 4, 0));
+        assert!(eng.guest_write(
+            SYST_CSR,
+            4,
+            SYST_ENABLE | SYST_TICKINT | SYST_CLKSOURCE
+        ));
+    }
+
+    #[test]
+    fn systick_cvr_write_clears_countflag() {
+        let mut eng = systick_engine();
+        program_systick(&mut eng, 2);
+        // Reload (1) + 1→0 (2) sets COUNTFLAG; the next clock reloads again.
+        eng.clock_chunk(1, 3);
+        let mut state = JigSystickState {
+            ctrl: 0,
+            load: 0,
+            val: 0,
+            countflag: 0,
+            irq_pending: 0,
+        };
+        assert!(eng.store_systick(0, &mut state));
+        assert_eq!(state.countflag, 1);
+        assert!(eng.guest_write(SYST_CVR, 4, 0x55));
+        assert!(eng.store_systick(0, &mut state));
+        assert_eq!(state.countflag, 0);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(0));
+        assert_eq!(eng.on_mmio_read(SYST_CSR, 4).unwrap() & SYST_COUNTFLAG, 0);
+    }
+
+    #[test]
+    fn systick_reload_from_zero_skips_irq_until_one_to_zero() {
+        let mut eng = systick_engine();
+        program_systick(&mut eng, 3);
+        // First clock reloads CVR from RVR. COUNTFLAG and the exception stay clear.
+        eng.clock_chunk(1, 1);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(3));
+        assert_eq!(eng.on_mmio_read(SYST_CSR, 4).unwrap() & SYST_COUNTFLAG, 0);
+        assert!(!eng.systick_nvic);
+        let mut state = JigSystickState {
+            ctrl: 0,
+            load: 0,
+            val: 0,
+            countflag: 0,
+            irq_pending: 0,
+        };
+        assert!(eng.store_systick(0, &mut state));
+        assert_eq!(state.irq_pending, 0);
+
+        // Reload value 3 needs three further clocks for the 1→0 transition.
+        eng.clock_chunk(1, 2);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(1));
+        assert!(!eng.systick_nvic);
+        eng.clock_chunk(1, 1);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(0));
+        assert_ne!(eng.on_mmio_read(SYST_CSR, 4).unwrap() & SYST_COUNTFLAG, 0);
+        assert!(eng.systick_nvic);
+        assert!(eng.store_systick(0, &mut state));
+        assert_eq!(state.irq_pending, 1);
+    }
+
+    #[test]
+    fn systick_virtual_us_chunk_does_not_fire_on_the_initial_reload() {
+        let mut eng = systick_engine();
+        eng.configure(&JigConfig {
+            block_rejoin: 0,
+            virtual_us: 1,
+            hold: 0,
+            fpu: 0,
+            cpi: 1,
+            cpu_hz: 1_000_000,
+            denom: 1_000_000,
+            max_instructions: 0,
+            trace_limit: 0,
+            poll_enabled: 0,
+            poll_threshold: 0,
+        });
+        program_systick(&mut eng, 4);
+        let cycles = eng.take_cycles(1);
+        assert_eq!(cycles, 1);
+        eng.clock_chunk(1, cycles);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(4));
+        assert!(!eng.systick_nvic);
+        eng.clock_chunk(1, 4);
+        assert_eq!(eng.on_mmio_read(SYST_CVR, 4), Some(0));
+        assert!(eng.systick_nvic);
+    }
+
+    const I2C_RXNE: u32 = 1 << 6;
+    const I2C_BTF: u32 = 1 << 2;
+    const I2C_ACK: u32 = 1 << 10;
+    const I2C_POS: u32 = 1 << 11;
+
+    fn i2c_clear_addr(eng: &mut Engine, base: u32) {
+        let _ = eng.on_mmio_read(base + 0x14, 4);
+        let _ = eng.on_mmio_read(base + 0x18, 4);
+    }
+
+    fn i2c_begin_master_read(eng: &mut Engine, base: u32) {
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_ACK),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_ACK | I2C_START),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_SB, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x10, 4, 0xA1),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_ADDR, 0);
+    }
+
+    #[test]
+    fn i2c_master_rx_one_byte_keeps_rxne_after_stop() {
+        let mut eng = bus_engine();
+        let base = 0x2000u32;
+        i2c_begin_master_read(&mut eng, base);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE),
+            Effect::Done
+        ));
+        i2c_clear_addr(&mut eng, base);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+    }
+
+    #[test]
+    fn i2c_master_rx_two_bytes_sets_btf_then_stop() {
+        let mut eng = bus_engine();
+        let base = 0x2000u32;
+        i2c_begin_master_read(&mut eng, base);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_POS),
+            Effect::Done
+        ));
+        i2c_clear_addr(&mut eng, base);
+        let sr1 = eng.on_mmio_read(base + 0x14, 4).unwrap();
+        assert_ne!(sr1 & I2C_BTF, 0);
+        assert_ne!(sr1 & I2C_RXNE, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_POS | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
+    }
+
+    #[test]
+    fn i2c_master_rx_multi_byte_uses_rxne_then_btf() {
+        let mut eng = bus_engine();
+        let base = 0x2000u32;
+        i2c_begin_master_read(&mut eng, base);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_ACK),
+            Effect::Done
+        ));
+        i2c_clear_addr(&mut eng, base);
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0);
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, I2C_PE | I2C_STOP),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4), Some(0));
     }
 }

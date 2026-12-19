@@ -60,7 +60,7 @@ def test_plant_floor_demo_prints_tick_and_modbus():
     assert "status: halted" in out
     assert "usart2 tx: 0103021234b533" in out
     assert "gpioa odr: 0x3" in out
-    assert "systick ctrl: 0x7 load: 0xffff" in out
+    assert "systick ctrl: 0x7 load: 0x400" in out
 
 
 def test_modbus_rtu_demo_prints_a_response(capsys):

@@ -50,7 +50,7 @@ def test_plant_floor_ticks_once_and_answers_one_modbus_read():
     assert machine.read_u32(0x20000000) == 1
     assert machine.peripheral("gpioa").odr == 0x3
     assert machine.peripheral("systick").ctrl == 0x7
-    assert machine.peripheral("systick").load == 0xFFFF
+    assert machine.peripheral("systick").load == 1024
     assert machine.read_mmio(0x40023C00, 4) == 2
     assert machine.read_mmio(0x40023800, 4) & 0x2 == 0x2
     assert machine.backend.pending_irqs == []
