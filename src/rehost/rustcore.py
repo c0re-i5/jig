@@ -770,7 +770,8 @@ class RustEngine:
             info = _RccInfo()
             info.base = plugin.base
             info.size = plugin.size
-            info.kind = 1 if type(plugin).__name__ == "Rcc" else 0
+            name = type(plugin).__name__
+            info.kind = 2 if name == "RccL1" else (1 if name == "Rcc" else 0)
             info.hse = int(plugin.hse_hz) & 0xFFFFFFFF
             info.hsi = int(plugin.hsi_hz) & 0xFFFFFFFF
             return int(self.lib.jig_core_add_rcc(self.handle, ctypes.byref(info)))
@@ -2062,6 +2063,8 @@ def _claim_kind(plugin) -> str | None:
     if name == "RccF1":
         return "rcc"
     if name == "Rcc" and module.endswith("stm32f4"):
+        return "rcc"
+    if name == "RccL1":
         return "rcc"
     if name == "AdcF1":
         return "adc"

@@ -256,7 +256,9 @@ Limits: the bus has no bit timing. A byte written to DR is delivered at once and
 
 ## RS485 and Modbus RTU
 
-A `uart_rs485` entry in `devices:` puts a DE/RE transceiver on a USART of the chip, and `stm32f103` (or `stm32f103c8`, `gd32f103`) is the Cortex-M3 profile for F1-class boards:
+A `uart_rs485` entry in `devices:` puts a DE/RE transceiver on a USART of the chip, and `stm32l152` (or the `stm32l1` alias) is the Cortex-M3 L1 profile: 512 KiB flash, 80 KiB SRAM, RCC at `0x40023800` with `CSR` at `+0x34`, USART1 at `0x40013800`, and F4-style GPIO.
+
+`stm32f103` (or `stm32f103c8`, `gd32f103`) is the Cortex-M3 profile for F1-class boards:
 
 ```yaml
 chip: stm32f103

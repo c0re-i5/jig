@@ -1225,6 +1225,7 @@ class I2c(RegFile):
         # Master-mode state for SR2 (MSL, BUSY, TRA) and the interrupt lines.
         self._master = False
         self._tra = False
+        self._acked = False
         self.ev_irq = self._irq_config("ev_irq")
         self.er_irq = self._irq_config("er_irq")
         self._pend_irq: Any = None
@@ -1255,7 +1256,7 @@ class I2c(RegFile):
         value = self.sr1 | self._TXE
         if self._reading and self._rx_full:
             value |= self._RXNE
-        elif self._slave is not None and not self._reading and self._master:
+        elif self._acked and not self._reading and self._master and not self.sr1 & self._SB:
             value |= self._BTF  # DR and the shift register are both empty: the byte went out at once
         return value
 
@@ -1274,7 +1275,7 @@ class I2c(RegFile):
         return event, error
 
     def _tx_phase(self) -> bool:
-        return self._master and self._tra and self._slave is not None and not self.sr1 & self._SB
+        return self._master and self._tra and self._acked and not self.sr1 & self._SB
 
     def _update_irqs(self) -> None:
         """The lines are level-triggered: while a line is high its IRQ stays pending."""
@@ -1290,7 +1291,7 @@ class I2c(RegFile):
 
     def _start(self) -> None:
         # A repeated START leaves the slaves as they are: a dummy write keeps its address pointer.
-        self.sr1 = (self.sr1 & ~(self._ADDR | self._AF)) | self._SB
+        self.sr1 = (self.sr1 & ~(self._ADDR | self._AF | self._BTF)) | self._SB
         self._expect_address = True
         self._master = True
 
@@ -1299,6 +1300,7 @@ class I2c(RegFile):
             device.stop()
         # A byte already waiting in DR stays readable, as on the STM32: firmware may set STOP before reading the last byte.
         self._slave = None
+        self._acked = False
         self._expect_address = False
         self.sr1 &= ~(self._SB | self._ADDR | self._BTF)
         self._master = False
@@ -1319,9 +1321,11 @@ class I2c(RegFile):
         if slave is None and address7 in self.ack:
             acked = True
         self._slave = slave if acked else None
+        self._acked = acked
         self._reading = read
         self._tra = not read
         self._rx_full = False
+        self.sr1 &= ~self._BTF
         if acked:
             self.sr1 = (self.sr1 | self._ADDR) & ~self._AF
             if read and slave is not None:
@@ -1365,6 +1369,7 @@ class I2c(RegFile):
             if (new & 1) == 0:
                 self.sr1 = 0
                 self._slave = None
+                self._acked = False
                 self._master = False
                 self._tra = False
             # START and STOP are cleared by hardware once the condition is on the bus.
@@ -1375,6 +1380,8 @@ class I2c(RegFile):
                 self._address(byte)
             elif self._slave is not None and not self._reading:
                 self._slave.write_byte(byte)
+            if self._acked and self._master and self._tra and not self._reading:
+                self.sr1 |= self._BTF
             return byte
         if offset == 0x14:
             # Writing 0 to AF clears it. Other flags are not set by software.
@@ -1388,6 +1395,7 @@ class I2c(RegFile):
         state["sr1"] = self.sr1
         state["master"] = self._master
         state["tra"] = self._tra
+        state["acked"] = self._acked
         if self.devices:
             state["devices"] = [device.snapshot_state() for device in self.devices]
             state["slave"] = next((i for i, d in enumerate(self.devices) if d is self._slave), None)
@@ -1402,6 +1410,7 @@ class I2c(RegFile):
         self.sr1 = int(state.get("sr1", 0)) & 0xFFFFFFFF
         self._master = bool(state.get("master", False))
         self._tra = bool(state.get("tra", False))
+        self._acked = bool(state.get("acked", False))
         self._sr1_read = False
         saved = state.get("devices")
         if isinstance(saved, list):

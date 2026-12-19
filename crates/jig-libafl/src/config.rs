@@ -480,12 +480,15 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     if k64_name(&chip_name) {
         return expand_k64(&chip_name, &options, root);
     }
+    if l1_name(&chip_name) {
+        return expand_l1(&chip_name, &options, root);
+    }
     let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
         "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
         "stm32f103c8" => (64, 20, 0x2003_6410, false),
         other => {
             return Err(format!(
-                "chip {other} is not an F1, GD32F103, STM32F4, or Kinetis K64 profile"
+                "chip {other} is not an F1, GD32F103, STM32F4, STM32L1, or Kinetis K64 profile"
             ))
         }
     };
@@ -777,6 +780,89 @@ fn region_is_k64_gpio(regions: &[Region], port: &str) -> bool {
 
 fn k64_name(name: &str) -> bool {
     matches!(name, "kinetis_k64f" | "mk64f12")
+}
+
+fn l1_name(name: &str) -> bool {
+    matches!(name, "stm32l152" | "stm32l1")
+}
+
+fn expand_l1(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(512);
+    let sram_kb = options.sram_kb.unwrap_or(80);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let idcode = options.idcode.unwrap_or(0x1008_6437);
+    let hse = options.hse_hz.unwrap_or(8_000_000);
+    let hsi = options.hsi_hz.unwrap_or(16_000_000);
+    let mut regions = vec![
+        plain("flash", FLASH, flash_kb * 1024, "rx"),
+        plain("eeprom", 0x0808_0000, 16 * 1024, "rw"),
+        plain("system_memory", 0x1FF0_0000, 0x2000, "r"),
+        plain("signature", 0x1FF8_0000, 0x100, "r"),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        periph(
+            "sram_bitband",
+            BITBAND_SRAM,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(SRAM))]),
+        ),
+    ];
+    regions.extend(l1_peripherals(hse, hsi, idcode));
+    regions.push(periph(
+        "peripheral_bitband",
+        BITBAND_PERIPH,
+        0x0200_0000,
+        "rw",
+        "bitband",
+        BTreeMap::from([("target".into(), Value::from(0x4000_0000u32))]),
+    ));
+    regions.push(periph(
+        "dwt",
+        0xE000_1000,
+        0x1000,
+        "rw",
+        "dwt",
+        BTreeMap::new(),
+    ));
+    regions.push(periph(
+        "systick",
+        0xE000_E010,
+        0x10,
+        "rw",
+        "systick",
+        BTreeMap::new(),
+    ));
+    apply_pins(&mut regions, root, chip_name)?;
+    if options.flash_alias {
+        let occupied: Vec<(u32, u32)> = regions
+            .iter()
+            .map(|region| (region.base, region.size))
+            .collect();
+        if let Some((base, size)) =
+            jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
+        {
+            regions.insert(0, plain("flash_alias", base, size, "rx"));
+        }
+    }
+    let uid = options.uid.clone().unwrap_or_else(default_uid);
+    let seeds = vec![
+        (0x1FF8_00D0, uid),
+        (0x1FF8_00CC, (flash_kb as u16).to_le_bytes().to_vec()),
+    ];
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m3".to_string(),
+        flash_base: FLASH,
+        regions,
+        seeds,
+    }))
 }
 
 fn expand_k64(
@@ -1216,6 +1302,76 @@ fn f1_peripherals(hse: u32, hsi: u32, idcode: u32, dma2: bool) -> Vec<Region> {
         "stm32_mmio",
         BTreeMap::new(),
     ));
+    let mut dbg = BTreeMap::new();
+    dbg.insert("idcode".into(), Value::from(idcode));
+    regions.push(periph(
+        "dbgmcu",
+        0xE004_2000,
+        0x400,
+        "rw",
+        "stm32_dbgmcu",
+        dbg,
+    ));
+    regions
+}
+
+fn l1_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
+    let mut regions = Vec::new();
+    let tims = [
+        ("tim2", 0x4000_0000u32, 28i64, 16i64, false),
+        ("tim3", 0x4000_0400, 29, 16, false),
+        ("tim4", 0x4000_0800, 30, 16, false),
+        ("tim5", 0x4000_0C00, 50, 32, false),
+        ("tim6", 0x4000_1000, 54, 16, false),
+        ("tim7", 0x4000_1400, 55, 16, false),
+        ("tim9", 0x4001_0800, 25, 16, true),
+        ("tim10", 0x4001_0C00, 26, 16, true),
+        ("tim11", 0x4001_1000, 27, 16, true),
+        ("tim1", 0x4001_2C00, 25, 16, true),
+    ];
+    for (name, base, irq, bits, apb2) in tims {
+        let mut config = BTreeMap::new();
+        config.insert("irq".into(), Value::from(irq));
+        config.insert("bits".into(), Value::from(bits));
+        config.insert("apb2".into(), Value::from(apb2));
+        regions.push(periph(name, base, 0x400, "rw", "stm32_tim", config));
+    }
+    regions.push(slot("rtc", 0x4000_2800, "stm32_rtc"));
+    regions.push(slot("wwdg", 0x4000_2C00, "stm32_wwdg"));
+    regions.push(slot("iwdg", 0x4000_3000, "stm32_iwdg"));
+    regions.push(slot("spi2", 0x4000_3800, "stm32_spi"));
+    regions.push(slot("spi3", 0x4000_3C00, "stm32_spi"));
+    regions.push(usart("usart2", 0x4000_4400, 38));
+    regions.push(usart("usart3", 0x4000_4800, 39));
+    regions.push(usart("uart4", 0x4000_4C00, 52));
+    regions.push(usart("uart5", 0x4000_5000, 53));
+    regions.push(i2c("i2c1", 0x4000_5400, 31, 32));
+    regions.push(i2c("i2c2", 0x4000_5800, 33, 34));
+    regions.push(slot("usb", 0x4000_5C00, "stm32_mmio"));
+    regions.push(slot("pwr", 0x4000_7000, "stm32_mmio"));
+    regions.push(slot("dac", 0x4000_7400, "stm32_mmio"));
+    regions.push(slot("syscfg", 0x4001_0000, "stm32_mmio"));
+    regions.push(slot("exti", 0x4001_0400, "stm32_exti"));
+    regions.push(slot("spi1", 0x4001_3000, "stm32_spi"));
+    regions.push(usart("usart1", 0x4001_3800, 37));
+    for (index, port) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+        regions.push(periph(
+            &format!("gpio{port}"),
+            0x4002_0000 + index as u32 * 0x400,
+            0x400,
+            "rw",
+            "stm32_gpio",
+            BTreeMap::new(),
+        ));
+    }
+    regions.push(slot("crc", 0x4002_3000, "stm32_crc"));
+    let mut rcc = BTreeMap::new();
+    rcc.insert("hse_hz".into(), Value::from(hse));
+    rcc.insert("hsi_hz".into(), Value::from(hsi));
+    regions.push(periph("rcc", 0x4002_3800, 0x400, "rw", "stm32l1_rcc", rcc));
+    regions.push(slot("flash_if", 0x4002_3C00, "stm32_mmio"));
+    regions.push(dma("dma1", 0x4002_6000, 7, 11));
+    regions.push(dma("dma2", 0x4002_6400, 5, 56));
     let mut dbg = BTreeMap::new();
     dbg.insert("idcode".into(), Value::from(idcode));
     regions.push(periph(
@@ -2981,6 +3137,31 @@ firmware: firmware.img
         )
         .unwrap_err();
         assert!(err.contains("not an F1"), "{err}");
+
+        let l1 = parse_config(
+            serde_yaml::from_str("name: l\narch: cortex-m\nchip: stm32l152\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(l1.chip.as_deref(), Some("stm32l152"));
+        assert_eq!(l1.cpu.as_deref(), Some("cortex-m3"));
+        assert_eq!(region(&l1, "flash").size, 512 * 1024);
+        assert_eq!(region(&l1, "sram").size, 80 * 1024);
+        assert_eq!(region(&l1, "rcc").base, 0x4002_3800);
+        assert_eq!(region(&l1, "rcc").peripheral.as_deref(), Some("stm32l1_rcc"));
+        assert_eq!(region(&l1, "usart1").base, 0x4001_3800);
+        assert_eq!(region(&l1, "usart2").base, 0x4000_4400);
+        assert_eq!(region(&l1, "uart4").base, 0x4000_4C00);
+        assert_eq!(region(&l1, "uart5").base, 0x4000_5000);
+        assert_eq!(region(&l1, "gpioa").peripheral.as_deref(), Some("stm32_gpio"));
+        assert_eq!(region(&l1, "i2c1").peripheral.as_deref(), Some("stm32_i2c"));
+        assert_eq!(region(&l1, "exti").base, 0x4001_0400);
+        assert!(l1.memory.iter().all(|region| region.name != "gpioi"));
+        let alias = parse_config(
+            serde_yaml::from_str("name: l\narch: cortex-m\nchip: stm32l1\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alias.chip.as_deref(), Some("stm32l1"));
+        assert_eq!(region(&alias, "rcc").peripheral.as_deref(), Some("stm32l1_rcc"));
     }
 
     #[test]

@@ -41,7 +41,7 @@ def test_boot_alias_respects_flash_size_and_the_sram_ceiling():
 
 
 def test_chip_profiles_mirror_flash_and_a_flag_or_a_zero_based_map_does_not():
-    for name, flash_kb in (("stm32f103", 256), ("gd32f103", 256), ("stm32f103c8", 64), ("stm32f407", 1024)):
+    for name, flash_kb in (("stm32f103", 256), ("gd32f103", 256), ("stm32f103c8", 64), ("stm32f407", 1024), ("stm32l152", 512)):
         config = _chip(name)
         alias = next(region for region in config.memory if region.name == "flash_alias")
         flash = next(region for region in config.memory if region.name == "flash")

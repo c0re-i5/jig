@@ -3,6 +3,7 @@
 
 from rehost.peripherals import stm32f1 as _stm32f1  # noqa: F401  (plugin registration)
 from rehost.peripherals import stm32f4 as _stm32f4  # noqa: F401  (plugin registration)
+from rehost.peripherals import stm32l1 as _stm32l1  # noqa: F401  (plugin registration)
 from rehost.peripherals.base import Peripheral
 from rehost.peripherals.bitband import Bitband
 from rehost.peripherals.dwt import Dwt  # noqa: F401  (plugin registration)
