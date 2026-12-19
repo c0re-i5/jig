@@ -330,7 +330,7 @@ _IRQ_REDIRECT = """
 reset:
         movw r0, #0xE010
         movt r0, #0xE000
-        movs r1, #12
+        movs r1, #2
         str r1, [r0, #4]
         movs r1, #0
         str r1, [r0, #8]
@@ -349,6 +349,9 @@ reset:
 after:
         .word 0x5000f992  // ldrsb.w r5, [r2, #0]
         movs r6, #3
+        nop
+        nop
+        nop
         bkpt #0
 handler:
         .word 0x8000f3af  // nop.w
@@ -360,6 +363,10 @@ body:
         ldr r5, [r4]
         adds r5, #1
         str r5, [r4]
+        movw r4, #0xE010
+        movt r4, #0xE000
+        movs r5, #0
+        str r5, [r4, #0]
         .word 0x87f0e8bd  // pop.w {r4-r10, pc}
 """
 

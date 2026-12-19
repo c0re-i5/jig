@@ -13,9 +13,9 @@
 ;
 ; Boot polls those ready bits, lights GPIOA bit 0, and enables SysTick with
 ; TICKINT. The main loop does not continue until the tick word at 0x20000000
-; is non-zero, which is the SysTick handler's store. LOAD is 0xFFFF, so the
-; counter fires once (VAL starts at 0) and does not fire again during this
-; program. The handler also sets GPIOA ODR bit 1.
+; is non-zero, which is the SysTick handler's store. LOAD is 1024, so the first
+; wrap is a 1 to 0 countdown after CVR reloads from 0, and the counter does
+; not wrap again during this program. The handler also sets GPIOA ODR bit 1.
 ;
 ; After that tick the reset handler enables IRQ 38. A Modbus RTU frame queued
 ; on USART2 before the run is already pending, so the handler runs before the
@@ -63,8 +63,9 @@ flash_wait:
         str  r1, [r0, #0x14]
         movw r0, #0xe010
         movt r0, #0xe000
-        movw r1, #0xffff
+        movw r1, #1024
         str  r1, [r0, #4]
+        movs r1, #0
         str  r1, [r0, #8]
         movs r1, #7
         str  r1, [r0, #0]
