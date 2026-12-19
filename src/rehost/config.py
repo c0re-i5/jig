@@ -204,6 +204,8 @@ _FUZZ_KEYS = {
     "exec",
     "hang_on_limit",
     "protocol",
+    "dictionary",
+    "auto_dict",
 }
 _PROTOCOLS = {"auto", "none", "fx3u", "modbus-rtu"}
 _BUFFER_KEYS = {"address", "max_size", "length_address"}
@@ -366,10 +368,11 @@ class FuzzCheckpointConfig:
 class FuzzExecConfig:
     """Per-testcase limits. Unset fields keep ``run.*``.
 
-    ``idle_instructions`` is UART-only. After the guest has drained RX, the
-    case stops once TX has been quiet for that many instructions. A guest
-    that never drains RX, or never pauses, still runs until the cap or the
-    wall-clock timeout.
+    ``idle_instructions`` applies to UART, USB CDC, I2C, and SPI. After the
+    guest has drained the input stream, the case stops once coverage has
+    been quiet for that many instructions. A guest that never drains the
+    stream, or never pauses, still runs until the cap or the wall-clock
+    timeout.
     """
 
     max_instructions: int | None = None
@@ -409,6 +412,8 @@ class FuzzConfig:
     bus_max: int = 4096
     # Byte returned after the testcase is exhausted. None keeps the device default.
     bus_fallback: int | None = None
+    dictionary: str | None = None
+    auto_dict: bool = True
 
 
 @dataclass
@@ -1359,6 +1364,12 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
     protocol = raw.get("protocol")
     if protocol is not None and (not isinstance(protocol, str) or protocol not in _PROTOCOLS):
         raise ConfigError("fuzz.protocol must be auto, none, fx3u, or modbus-rtu")
+    dictionary = raw.get("dictionary")
+    if dictionary is not None and (not isinstance(dictionary, str) or not dictionary):
+        raise ConfigError("fuzz.dictionary must be a path")
+    auto_dict = True
+    if "auto_dict" in raw and raw["auto_dict"] is not None:
+        auto_dict = _bool(raw["auto_dict"], "fuzz.auto_dict")
     return FuzzConfig(
         mode=mode,
         buffer=buffer,
@@ -1374,6 +1385,8 @@ def _parse_fuzz(value: Any) -> FuzzConfig:
         bus_name=bus_name,
         bus_max=bus_max,
         bus_fallback=bus_fallback,
+        dictionary=dictionary,
+        auto_dict=auto_dict,
     )
 
 
@@ -1586,11 +1599,15 @@ def _parse_exec(value: Any, *, mode: str) -> FuzzExecConfig:
             raise ConfigError("fuzz.exec.timeout_ms must be >= 0")
     idle = None
     if "idle_instructions" in raw and raw["idle_instructions"] is not None:
-        if mode != "uart":
-            raise ConfigError("fuzz.exec.idle_instructions requires fuzz.mode uart")
+        if mode not in {"uart", "usb_cdc", "i2c", "spi"}:
+            raise ConfigError(
+                "fuzz.exec.idle_instructions requires fuzz.mode uart, usb_cdc, i2c, or spi"
+            )
         idle = parse_int(raw["idle_instructions"], what="fuzz.exec.idle_instructions")
-        if idle < 1:
-            raise ConfigError("fuzz.exec.idle_instructions must be >= 1")
+        if idle < 0:
+            raise ConfigError("fuzz.exec.idle_instructions must be >= 0")
+        if idle == 0:
+            idle = None
     return FuzzExecConfig(
         max_instructions=max_instructions,
         timeout_ms=timeout_ms,

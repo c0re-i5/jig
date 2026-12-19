@@ -1233,6 +1233,14 @@ impl Engine {
         true
     }
 
+    /// `(consumed, drained)` for a SPI or I2C device that can own a fuzz feed.
+    pub fn bus_idle_view(&self, index: u32) -> Option<(u32, bool)> {
+        match self.devs.get(index as usize) {
+            Some(Dev::Bus(bus)) => bus.idle_view(),
+            _ => None,
+        }
+    }
+
     pub fn add_adc_f4(&mut self, base: u32, size: u32, default_sample: u32, channels: &[(u32, u32)]) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -2402,10 +2410,20 @@ impl Engine {
             return;
         }
         let index = index as usize;
-        if !matches!(self.devs.get(index), Some(Dev::Usart(_) | Dev::Usb(_))) {
+        if !matches!(
+            self.devs.get(index),
+            Some(Dev::Usart(_) | Dev::Usb(_) | Dev::Bus(_))
+        ) {
             self.idle_uart = None;
             self.idle_limit = 0;
             return;
+        }
+        if let Some(Dev::Bus(bus)) = self.devs.get(index) {
+            if bus.idle_view().is_none() {
+                self.idle_uart = None;
+                self.idle_limit = 0;
+                return;
+            }
         }
         self.idle_uart = Some(index);
         self.idle_limit = limit;
@@ -2420,11 +2438,12 @@ impl Engine {
         self.idle_edges = self.cov_unique;
     }
 
-    /// How many of ``count`` retired instructions run before the UART idle halt.
+    /// How many of ``count`` retired instructions run before the idle halt.
     ///
-    /// Matches ``_ExecQuiet.consume_span``: a TX-length change consumes one
-    /// instruction and resets quiet time, a non-empty RX clears it, and an
-    /// empty line stops on the instruction that reaches ``idle``.
+    /// Matches ``_ExecQuiet.consume_span``: a TX-length or bus-cursor change
+    /// consumes one instruction and resets quiet time, remaining UART/USB RX
+    /// or an undrained I2C/SPI feed clears it, and a drained channel stops on
+    /// the instruction that reaches ``idle``.
     fn idle_take(&mut self, count: u32) -> u32 {
         if self.idle_halted {
             return 0;
@@ -2472,6 +2491,7 @@ impl Engine {
         match self.devs.get(index) {
             Some(Dev::Usart(uart)) => Some((uart.tx.len() as u32, uart.rx.is_empty())),
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            Some(Dev::Bus(bus)) => bus.idle_view(),
             _ => None,
         }
     }
@@ -6962,6 +6982,60 @@ mod tests {
         assert_eq!(eng.idle_take(8), 8);
         assert!(!eng.idle_halted);
         assert_eq!(eng.on_mmio_read(0x4006_A007, 1), Some(0x41));
+    }
+
+    #[test]
+    fn bus_idle_waits_until_the_feed_drains_then_halts() {
+        let mut eng = bus_engine();
+        assert!(eng.arm_bus_feed(0, &[0x11, 0x22], 0x5A, None));
+        eng.set_idle(0, 4, 0, 0);
+        eng.set_idle_check_edges(true);
+        assert_eq!(eng.idle_take(8), 8);
+        assert!(!eng.idle_halted);
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x01), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x11));
+        assert_eq!(eng.idle_take(8), 8);
+        assert!(!eng.idle_halted);
+        assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x02), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x22));
+        // Cursor change consumes one instruction, matching the UART TX path.
+        assert_eq!(eng.idle_take(1), 1);
+        assert_eq!(eng.idle_quiet, 0);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.idle_take(3), 1);
+        assert!(eng.idle_halted);
+    }
+
+    #[test]
+    fn bus_idle_resets_quiet_when_coverage_grows() {
+        let mut eng = bus_engine();
+        let mut map = [0u8; 256];
+        eng.set_coverage(map.as_mut_ptr() as u64, 255, 0);
+        assert!(eng.arm_bus_feed(1, &[0xA1], 0xFF, Some(0x50)));
+        eng.set_idle(1, 4, 0, 0);
+        eng.set_idle_check_edges(true);
+        assert_eq!(eng.idle_take(8), 8);
+        assert!(!eng.idle_halted);
+        assert_eq!(i2c_master_read(&mut eng, 0x2000, 0x50), 0xA1);
+        assert_eq!(eng.idle_take(1), 1);
+        assert_eq!(eng.idle_quiet, 0);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 0);
+        assert!(!eng.idle_halted);
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 0);
+        eng.note_retired(0x0800_0100);
+        assert_eq!(eng.idle_take(3), 3);
+        assert_eq!(eng.idle_quiet, 3);
+        assert!(!eng.idle_halted);
+        assert_eq!(eng.idle_take(5), 1);
+        assert!(eng.idle_halted);
     }
 
     #[test]

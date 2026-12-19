@@ -51,10 +51,10 @@ jig-libafl init --firmware <image> [--out <yaml>] [--chip <profile>] [--base <he
 ### probe
 
 ```text
-jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <profile>] [--base <hex>] [--max-instructions <N>] [--json]
+jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <profile>] [--base <hex>] [--max-instructions <N>] [--idle-instructions <N>] [--json]
 ```
 
-The instruction cap defaults to 30,000,000. A stall lists hot PCs and polled MMIO. `--out` is written when an active UART or USB CDC channel is found.
+The instruction cap defaults to 30,000,000. A stall lists hot PCs and polled MMIO. `--out` is written when an active UART or USB CDC channel is found. A ready YAML sets `fuzz.exec.idle_instructions` to 10000 unless `--idle-instructions` overrides it (`0` disables the recommendation).
 
 ### fuzz
 
@@ -73,6 +73,8 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
 | `--keep-duplicates` | off | Save every distinct crashing input. The default keeps one file per signature (kind, crash PC, LR). |
 | `--tui` | off | Dashboard on a terminal. `q`, Esc, or Ctrl-C stops and prints the summary. `p` pauses, `d` toggles detail, Tab moves focus. |
 | `--idle-instructions N` | | Per-exec idle limit. `0` clears it. |
+| `--dict PATH` | | AFL/libFuzzer dictionary. Overrides `fuzz.dictionary`. |
+| `--auto-dict` / `--no-auto-dict` | on | Extract tokens from the loaded image and merge them with `--dict`. |
 
 `auto` uses `fuzz.protocol` when the YAML sets it, and otherwise takes framing from the seeds. `none` leaves checksum bytes as the mutator wrote them. The run creates `<out>/corpus`, `<out>/crashes`, and `<out>/hangs`, and loads an existing corpus together with `--seeds`.
 
@@ -121,7 +123,7 @@ Starter files: [examples/stm32f407_generic.yaml](examples/stm32f407_generic.yaml
 - `spi` (`miso`), `i2c` (`address`), and `adc` (`channel`, `value`; default 2048).
 - UART and USART windows come from the chip profile. `fuzz.mode: uart` feeds one of them by name.
 
-`fuzz.mode` is `uart`, `usb_cdc`, `i2c`, `spi`, `buffer`, or `mmio`. `probe --out` fills the block below. Checkpoint `mode` is `boot`, `banner` (UART only; requires `idle_instructions`), or `instructions`.
+`fuzz.mode` is `uart`, `usb_cdc`, `i2c`, `spi`, `buffer`, or `mmio`. `probe --out` fills the block below. Checkpoint `mode` is `boot`, `banner` (UART only; requires `idle_instructions`), or `instructions`. `fuzz.exec.idle_instructions` ends a UART, USB CDC, I2C, or SPI case after the input stream drains and coverage stays quiet. Omit it, or set it to `0`, to keep the previous cap-only stop. `fuzz.dictionary` names an AFL/libFuzzer token file. `fuzz.auto_dict` defaults to true and extracts short tokens from the loaded image.
 
 `fuzz.mode: i2c` feeds master-read bytes from the testcase into a `kind: i2c` device. Boot keeps the idle byte (`0xFF`). Each execution restores the checkpoint and reads the stream from byte 0. After the input is exhausted, further reads return `fallback` (default `0xFF`).
 

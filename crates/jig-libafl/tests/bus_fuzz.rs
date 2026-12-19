@@ -13,6 +13,10 @@ use jig_libafl::config::parse_config;
 
 static FUZZ_LOCK: Mutex<()> = Mutex::new(());
 
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    FUZZ_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn assemble(source: &str) -> Vec<u8> {
     let script = r#"
 import importlib.util, types, sys
@@ -94,6 +98,14 @@ devices:
     .into()
 }
 
+fn with_idle(yaml: String, idle: Option<u64>) -> jig_libafl::config::MachineConfig {
+    let mut cfg = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("yaml");
+    if let Some(fuzz) = cfg.fuzz.as_mut() {
+        fuzz.exec_idle = idle.filter(|&n| n > 0);
+    }
+    cfg
+}
+
 fn idle_i2c_machine() -> String {
     r#"
 name: i2c-idle
@@ -123,7 +135,7 @@ fn sram_u32(campaign: &Campaign, offset: u32) -> u32 {
 
 #[test]
 fn i2c_master_reads_follow_the_fuzz_stream_and_reset_each_execution() {
-    let _guard = FUZZ_LOCK.lock().unwrap();
+    let _guard = lock();
     let image = assemble(include_str!("fw/i2c_read.s"));
     let cfg = parse_config(serde_yaml::from_str(&i2c_machine()).unwrap()).expect("yaml");
     let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
@@ -152,7 +164,7 @@ fn i2c_master_reads_follow_the_fuzz_stream_and_reset_each_execution() {
 
 #[test]
 fn spi_reads_follow_the_fuzz_stream_and_reset_each_execution() {
-    let _guard = FUZZ_LOCK.lock().unwrap();
+    let _guard = lock();
     let image = assemble(include_str!("fw/spi_read.s"));
     let cfg = parse_config(serde_yaml::from_str(&spi_machine()).unwrap()).expect("yaml");
     let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
@@ -181,11 +193,98 @@ fn spi_reads_follow_the_fuzz_stream_and_reset_each_execution() {
 
 #[test]
 fn generic_i2c_device_keeps_the_idle_byte_when_not_fuzz_fed() {
-    let _guard = FUZZ_LOCK.lock().unwrap();
+    let _guard = lock();
     let image = assemble(include_str!("fw/i2c_idle.s"));
     let cfg = parse_config(serde_yaml::from_str(&idle_i2c_machine()).unwrap()).expect("yaml");
     let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
     let report = campaign.exec_one(&[0x11, 0x22]).expect("idle");
     assert_eq!(report.status, "halted", "{report:?}");
     assert_eq!(sram_u32(&campaign, 0), 0xFF);
+}
+
+#[test]
+fn i2c_idle_stops_after_the_stream_drains_and_coverage_goes_quiet() {
+    let _guard = lock();
+    let image = assemble(include_str!("fw/i2c_spin.s"));
+    let full_cfg = with_idle(i2c_machine(), None);
+    let mut full = Campaign::boot(&full_cfg, &image).expect("boot");
+    let capped = full.exec_one(&[0x11, 0x22]).expect("full");
+    assert_eq!(capped.status, "instruction_limit", "{capped:?}");
+    assert_eq!(sram_u32(&full, 0), 0x11);
+    assert_eq!(sram_u32(&full, 4), 0x22);
+
+    let idle_cfg = with_idle(i2c_machine(), Some(64));
+    let mut campaign = Campaign::boot(&idle_cfg, &image).expect("boot");
+    let early = campaign.exec_one(&[0x11, 0x22]).expect("idle");
+    assert_eq!(early.status, "halted", "{early:?}");
+    assert_eq!(sram_u32(&campaign, 0), 0x11);
+    assert_eq!(sram_u32(&campaign, 4), 0x22);
+    assert_eq!(sram_u32(&campaign, 8), 2);
+    assert!(
+        early.instructions < capped.instructions,
+        "{early:?} vs {capped:?}"
+    );
+}
+
+#[test]
+fn i2c_idle_does_not_fire_before_the_stream_drains() {
+    let _guard = lock();
+    let image = assemble(include_str!("fw/i2c_slow.s"));
+    let cfg = with_idle(i2c_machine(), Some(32));
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    let report = campaign.exec_one(&[0x11, 0x22]).expect("slow");
+    assert_eq!(report.status, "halted", "{report:?}");
+    assert_eq!(sram_u32(&campaign, 0), 0x11);
+    assert_eq!(sram_u32(&campaign, 4), 0x22);
+    assert_eq!(sram_u32(&campaign, 8), 2);
+}
+
+#[test]
+fn i2c_idle_resets_quiet_when_a_new_edge_is_hit() {
+    let _guard = lock();
+    let image = assemble(include_str!("fw/i2c_edge.s"));
+    let cfg = with_idle(i2c_machine(), Some(48));
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    let report = campaign.exec_one(&[0x11]).expect("edge");
+    assert_eq!(report.status, "halted", "{report:?}");
+    assert_eq!(sram_u32(&campaign, 0), 0x11);
+    assert_eq!(sram_u32(&campaign, 8), 1);
+    assert_eq!(sram_u32(&campaign, 12), 7);
+}
+
+#[test]
+fn spi_idle_stops_after_the_stream_drains_and_coverage_goes_quiet() {
+    let _guard = lock();
+    let image = assemble(include_str!("fw/spi_spin.s"));
+    let full_cfg = with_idle(spi_machine(), None);
+    let mut full = Campaign::boot(&full_cfg, &image).expect("boot");
+    let capped = full.exec_one(&[0x11, 0x22]).expect("full");
+    assert_eq!(capped.status, "instruction_limit", "{capped:?}");
+    assert_eq!(sram_u32(&full, 0), 0x11);
+    assert_eq!(sram_u32(&full, 4), 0x22);
+
+    let idle_cfg = with_idle(spi_machine(), Some(64));
+    let mut campaign = Campaign::boot(&idle_cfg, &image).expect("boot");
+    let early = campaign.exec_one(&[0x11, 0x22]).expect("idle");
+    assert_eq!(early.status, "halted", "{early:?}");
+    assert_eq!(sram_u32(&campaign, 0), 0x11);
+    assert_eq!(sram_u32(&campaign, 4), 0x22);
+    assert_eq!(sram_u32(&campaign, 8), 2);
+    assert!(
+        early.instructions < capped.instructions,
+        "{early:?} vs {capped:?}"
+    );
+}
+
+#[test]
+fn spi_idle_does_not_fire_before_the_stream_drains() {
+    let _guard = lock();
+    let image = assemble(include_str!("fw/spi_slow.s"));
+    let cfg = with_idle(spi_machine(), Some(32));
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    let report = campaign.exec_one(&[0x11, 0x22]).expect("slow");
+    assert_eq!(report.status, "halted", "{report:?}");
+    assert_eq!(sram_u32(&campaign, 0), 0x11);
+    assert_eq!(sram_u32(&campaign, 4), 0x22);
+    assert_eq!(sram_u32(&campaign, 8), 2);
 }

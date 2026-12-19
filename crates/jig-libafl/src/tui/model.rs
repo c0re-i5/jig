@@ -34,6 +34,7 @@ pub struct TargetMeta {
     pub iters: Option<u64>,
     pub seconds: Option<u64>,
     pub map_size: u64,
+    pub dict_tokens: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -648,6 +649,7 @@ mod tests {
             iters: Some(10_000),
             seconds: Some(100),
             map_size: 65_536,
+            dict_tokens: 0,
         }
     }
 

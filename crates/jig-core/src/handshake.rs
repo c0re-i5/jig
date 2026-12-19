@@ -204,6 +204,24 @@ impl Handshake {
         }
     }
 
+    /// `(consumed, drained)` for SPI/I2C idle-halt. ADC has no feed view.
+    /// An unarmed bus counts as drained so a campaign that never feeds it
+    /// can still go idle after the quiet window.
+    pub fn idle_view(&self) -> Option<(u32, bool)> {
+        match &self.body {
+            Body::Spi(_) | Body::I2c(_) => {
+                let consumed = self.feed.as_ref().map(|feed| feed.pos as u32).unwrap_or(0);
+                let drained = self
+                    .feed
+                    .as_ref()
+                    .map(|feed| feed.pos >= feed.bytes.len())
+                    .unwrap_or(true);
+                Some((consumed, drained))
+            }
+            Body::Adc(_) => None,
+        }
+    }
+
     /// Arm this bus to consume `bytes` on later SPI transfers or I2C master-reads.
     /// Reuses the previous buffer. Boot leaves the feed unset.
     pub fn arm_feed(&mut self, bytes: &[u8], fallback: u8, address: Option<u32>) {

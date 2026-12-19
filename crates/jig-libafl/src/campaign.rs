@@ -1114,8 +1114,17 @@ impl Campaign {
                     .map(|(tx, _)| tx)
                     .unwrap_or(0);
                 self.eng.set_idle(dev_index as i32, limit, tx_len, 0);
+            } else if let Some(index) = self.bus {
+                let consumed = self
+                    .eng
+                    .bus_idle_view(index)
+                    .map(|(consumed, _)| consumed)
+                    .unwrap_or(0);
+                self.eng.set_idle(index as i32, limit, consumed, 0);
             } else {
-                return Err("idle halt needs a fuzz USART or USB CDC channel".to_string());
+                return Err(
+                    "idle halt needs a fuzz USART, USB CDC, I2C, or SPI channel".to_string(),
+                );
             }
             if check_edges {
                 self.eng.set_idle_check_edges(true);
