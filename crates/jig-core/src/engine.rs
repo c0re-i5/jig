@@ -341,16 +341,42 @@ pub struct FpuState {
 
 pub use super::handshake::BusSnap;
 
+struct AdcClock {
+    sr: u32,
+    dr: u32,
+    seq_index: u32,
+    armed: bool,
+    irq_line: bool,
+    sequence: Vec<u8>,
+    saved_sequence: bool,
+}
+
 struct ClockSnap {
     acc: u64,
     tims: Vec<(u64, u32, u32, u32)>,
     systick: Vec<(u32, u32, bool, bool)>,
     dwt: Vec<u32>,
     uart: Vec<(u32, bool, bool, bool, bool, bool, bool, bool, u32, u32)>,
-    adc: Vec<(u32, u32, u32, bool, bool, Vec<u8>)>,
+    adc: Vec<AdcClock>,
     pending: [u8; 256],
     pending_count: u32,
     systick_nvic: bool,
+}
+
+impl ClockSnap {
+    fn empty() -> Self {
+        Self {
+            acc: 0,
+            tims: Vec::new(),
+            systick: Vec::new(),
+            dwt: Vec::new(),
+            uart: Vec::new(),
+            adc: Vec::new(),
+            pending: [0; 256],
+            pending_count: 0,
+            systick_nvic: false,
+        }
+    }
 }
 
 enum Effect {
@@ -478,10 +504,16 @@ pub struct Engine {
     systick_nvic: bool,
     ext_pending_count: u32,
     ext_pending: [u8; 256],
+    /// Compact list of IRQ numbers whose `ext_pending` bit is set.
+    pending_ids: [u8; 256],
+    pending_len: u16,
     ext_enabled: [u8; 256],
     ext_prio: [u8; 256],
     active: [u8; 272],
     shpr: [u8; 16],
+    /// Scratch snapshot reused on the block/step rollback path.
+    clock_snap: ClockSnap,
+    clocks_saved: bool,
     trace_limit: usize,
     pub trace_total: u64,
     pub trace: std::collections::VecDeque<TraceItem>,
@@ -635,10 +667,14 @@ impl Engine {
             systick_nvic: false,
             ext_pending_count: 0,
             ext_pending: [0; 256],
+            pending_ids: [0; 256],
+            pending_len: 0,
             ext_enabled: [0; 256],
             ext_prio: [0; 256],
             active: [0; 272],
             shpr: [0; 16],
+            clock_snap: ClockSnap::empty(),
+            clocks_saved: false,
             trace_limit: 256,
             trace_total: 0,
             trace: std::collections::VecDeque::new(),
@@ -1348,8 +1384,8 @@ impl Engine {
         if self.usb_index.is_empty() {
             return;
         }
-        let slots = self.usb_index.clone();
-        for slot in slots {
+        for i in 0..self.usb_index.len() {
+            let slot = self.usb_index[i];
             if let Dev::Usb(usb) = &mut self.devs[slot] {
                 usb.tick(us);
             }
@@ -1718,8 +1754,8 @@ impl Engine {
     }
 
     fn reset_link_clocks(&mut self) {
-        let indexes = self.uart_index.clone();
-        for index in indexes {
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
             if let Dev::Usart(uart) = &mut self.devs[index] {
                 uart.owed_steps = 0;
                 uart.owed_cycles = 0;
@@ -1782,6 +1818,7 @@ impl Engine {
         self.active = nvic.active;
         self.shpr = nvic.shpr;
         self.ext_pending_count = self.ext_pending.iter().filter(|b| **b != 0).count() as u32;
+        self.rebuild_pending_ids();
         self.in_handler = self.active.iter().any(|b| *b != 0);
     }
 
@@ -2356,12 +2393,12 @@ impl Engine {
         // exception before the rest of a straight-line block retires.
         self.align_stacks();
         self.clear_step();
-        let snap = self.snap_clocks();
+        self.save_clocks_for_rollback();
         let cycles1 = self.take_cycles(1);
         self.clock_chunk(1, cycles1);
         match self.pending_exception() {
             Err(()) => {
-                self.restore_clocks(snap);
+                self.restore_clocks();
                 return true;
             }
             Ok(Some(exc)) => {
@@ -2375,7 +2412,7 @@ impl Engine {
                         self.sync_due_links();
                         return false;
                     }
-                    self.restore_clocks(snap);
+                    self.restore_clocks();
                     return true;
                 }
             }
@@ -2585,7 +2622,7 @@ impl Engine {
         if self.step_policy || self.step_sample {
             self.irq_before(addr);
         }
-        let snap = self.snap_clocks();
+        self.save_clocks_for_rollback();
         let cycles = self.take_cycles(1);
         self.clock_chunk(1, cycles);
         let half = self.read_u16(addr).unwrap_or(0);
@@ -2598,7 +2635,7 @@ impl Engine {
                         self.disarm_step();
                         return;
                     }
-                    self.restore_clocks(snap);
+                    self.restore_clocks();
                     self.disarm_step();
                     self.fault = true;
                     self.fault_text = format!("exception {exc} escalated to lockup");
@@ -2613,7 +2650,7 @@ impl Engine {
                     return;
                 }
                 Err(()) => {
-                    self.restore_clocks(snap);
+                    self.restore_clocks();
                     self.disarm_step();
                     self.fault = true;
                     self.fault_text = "could not read exception state".to_string();
@@ -2626,7 +2663,7 @@ impl Engine {
         if !inside_it {
             match self.pending_exception() {
                 Err(()) => {
-                    self.restore_clocks(snap);
+                    self.restore_clocks();
                     self.disarm_step();
                     if self.hostless {
                         self.fault = true;
@@ -2644,7 +2681,7 @@ impl Engine {
                         self.disarm_step();
                         return;
                     }
-                    self.restore_clocks(snap);
+                    self.restore_clocks();
                     self.disarm_step();
                     if self.hostless {
                         self.fault = true;
@@ -2671,7 +2708,7 @@ impl Engine {
                 return;
             }
             ReturnAction::Fallback => {
-                self.restore_clocks(snap);
+                self.restore_clocks();
                 self.disarm_step();
                 self.call_slow(addr as u64, size);
                 return;
@@ -3624,8 +3661,9 @@ impl Engine {
         }
         self.consider_exc(14, self.pendsv, priority, &mut best_exc, &mut best_group, &mut best_sub);
         self.consider_exc(15, self.systick_nvic, priority, &mut best_exc, &mut best_group, &mut best_sub);
-        for irq in 0..256 {
-            if self.ext_pending[irq] == 0 || self.ext_enabled[irq] == 0 {
+        for i in 0..self.pending_len as usize {
+            let irq = self.pending_ids[i] as usize;
+            if self.ext_enabled[irq] == 0 {
                 continue;
             }
             let number = 16 + irq as i32;
@@ -3669,11 +3707,12 @@ impl Engine {
         if self.systick_nvic && self.active[15] == 0 {
             return true;
         }
-        if self.ext_pending_count == 0 {
+        if self.pending_len == 0 {
             return false;
         }
-        for irq in 0..256 {
-            if self.ext_pending[irq] != 0 && self.ext_enabled[irq] != 0 && self.active[16 + irq] == 0 {
+        for i in 0..self.pending_len as usize {
+            let irq = self.pending_ids[i] as usize;
+            if self.ext_enabled[irq] != 0 && self.active[16 + irq] == 0 {
                 return true;
             }
         }
@@ -3745,12 +3784,12 @@ impl Engine {
         if steps == 0 || (self.hold && self.in_handler) {
             return;
         }
-        let tims = self.tim_index.clone();
-        for index in tims {
+        for i in 0..self.tim_index.len() {
+            let index = self.tim_index[i];
             self.tim_chunk(index, steps, cycles);
         }
-        let adcs = self.adc_index.clone();
-        for index in adcs {
+        for i in 0..self.adc_index.len() {
+            let index = self.adc_index[i];
             self.adc_chunk(index, steps);
         }
         if let Some(index) = self.dwt_index {
@@ -3759,8 +3798,8 @@ impl Engine {
         if let Some(index) = self.systick_index {
             self.systick_chunk(index, cycles);
         }
-        let uarts = self.uart_index.clone();
-        for index in uarts {
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
             self.uart_chunk(index, steps, cycles);
         }
         let us = self.usb_us(cycles);
@@ -3897,26 +3936,82 @@ impl Engine {
         }
     }
 
-    fn snap_clocks(&self) -> ClockSnap {
-        let mut snap = ClockSnap {
-            acc: self.cycle_acc,
-            tims: Vec::new(),
-            systick: Vec::new(),
-            dwt: Vec::new(),
-            uart: Vec::new(),
-            adc: Vec::new(),
-            pending: self.ext_pending,
-            pending_count: self.ext_pending_count,
-            systick_nvic: self.systick_nvic,
-        };
-        for index in &self.tim_index {
-            if let Dev::Tim(tim) = &self.devs[*index] {
-                snap.tims.push((tim.acc, tim.cells.get(0x24), tim.cells.get(0x10), tim.cells.get(0)));
+    /// True when the first instruction clock or a later rollback check can
+    /// still need the pre-clock timer, UART, ADC, SysTick, and pending-IRQ state.
+    fn clocks_rollback_needed(&self) -> bool {
+        if self.any_actionable() {
+            return true;
+        }
+        if self.hold && self.in_handler {
+            return false;
+        }
+        if !self.usb_index.is_empty() {
+            return true;
+        }
+        if let Some(index) = self.systick_index {
+            if let Some(Dev::SysTick(st)) = self.devs.get(index) {
+                if st.ctrl & 1 != 0 && st.ctrl & 2 != 0 {
+                    return true;
+                }
             }
         }
-        for index in &self.uart_index {
-            if let Dev::Usart(uart) = &self.devs[*index] {
-                snap.uart.push((
+        for i in 0..self.tim_index.len() {
+            if let Some(Dev::Tim(tim)) = self.devs.get(self.tim_index[i]) {
+                if tim.cells.get(0) & 1 != 0 && tim.cells.get(0x0C) & 1 != 0 && tim.irq >= 0 {
+                    return true;
+                }
+            }
+        }
+        for i in 0..self.adc_index.len() {
+            if let Some(Dev::Adc(adc)) = self.devs.get(self.adc_index[i]) {
+                if adc.armed || adc.irq_line {
+                    return true;
+                }
+            }
+        }
+        for i in 0..self.uart_index.len() {
+            if let Some(Dev::Usart(uart)) = self.devs.get(self.uart_index[i]) {
+                if uart.paced {
+                    continue;
+                }
+                if uart.edge || !uart.rx.is_empty() || uart.tx_model {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn save_clocks_for_rollback(&mut self) {
+        if self.clocks_rollback_needed() {
+            self.snap_clocks();
+            self.clocks_saved = true;
+        } else {
+            self.clocks_saved = false;
+        }
+    }
+
+    fn snap_clocks(&mut self) {
+        self.clock_snap.acc = self.cycle_acc;
+        self.clock_snap.pending = self.ext_pending;
+        self.clock_snap.pending_count = self.ext_pending_count;
+        self.clock_snap.systick_nvic = self.systick_nvic;
+        self.clock_snap.tims.clear();
+        for i in 0..self.tim_index.len() {
+            let index = self.tim_index[i];
+            let item = match &self.devs[index] {
+                Dev::Tim(tim) => Some((tim.acc, tim.cells.get(0x24), tim.cells.get(0x10), tim.cells.get(0))),
+                _ => None,
+            };
+            if let Some(item) = item {
+                self.clock_snap.tims.push(item);
+            }
+        }
+        self.clock_snap.uart.clear();
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
+            let item = match &self.devs[index] {
+                Dev::Usart(uart) => Some((
                     uart.phase,
                     uart.txe,
                     uart.tc,
@@ -3927,42 +4022,85 @@ impl Engine {
                     uart.edge,
                     uart.owed_steps,
                     uart.owed_cycles,
-                ));
+                )),
+                _ => None,
+            };
+            if let Some(item) = item {
+                self.clock_snap.uart.push(item);
             }
         }
-        for index in &self.adc_index {
-            if let Dev::Adc(adc) = &self.devs[*index] {
-                snap.adc.push((adc.sr, adc.dr, adc.seq_index, adc.armed, adc.irq_line, adc.sequence.clone()));
+        let adc_n = self.adc_index.len();
+        while self.clock_snap.adc.len() < adc_n {
+            self.clock_snap.adc.push(AdcClock {
+                sr: 0,
+                dr: 0,
+                seq_index: 0,
+                armed: false,
+                irq_line: false,
+                sequence: Vec::new(),
+                saved_sequence: false,
+            });
+        }
+        self.clock_snap.adc.truncate(adc_n);
+        for i in 0..adc_n {
+            let index = self.adc_index[i];
+            let (sr, dr, seq_index, armed, irq_line) = match &self.devs[index] {
+                Dev::Adc(adc) => (adc.sr, adc.dr, adc.seq_index, adc.armed, adc.irq_line),
+                _ => continue,
+            };
+            self.clock_snap.adc[i].sr = sr;
+            self.clock_snap.adc[i].dr = dr;
+            self.clock_snap.adc[i].seq_index = seq_index;
+            self.clock_snap.adc[i].armed = armed;
+            self.clock_snap.adc[i].irq_line = irq_line;
+            self.clock_snap.adc[i].saved_sequence = armed;
+            if armed {
+                let Engine { devs, clock_snap, adc_index, .. } = self;
+                if let Dev::Adc(adc) = &devs[adc_index[i]] {
+                    clock_snap.adc[i].sequence.clear();
+                    clock_snap.adc[i].sequence.extend_from_slice(&adc.sequence);
+                }
             }
         }
+        self.clock_snap.systick.clear();
         if let Some(index) = self.systick_index {
             if let Dev::SysTick(st) = &self.devs[index] {
-                snap.systick.push((st.ctrl, st.val, st.countflag, st.irq_pending));
+                self.clock_snap.systick.push((st.ctrl, st.val, st.countflag, st.irq_pending));
             }
         }
+        self.clock_snap.dwt.clear();
         if let Some(index) = self.dwt_index {
             if let Dev::Dwt(dwt) = &self.devs[index] {
-                snap.dwt.push(dwt.cyccnt);
+                self.clock_snap.dwt.push(dwt.cyccnt);
             }
         }
-        snap
     }
 
-    fn restore_clocks(&mut self, snap: ClockSnap) {
-        self.cycle_acc = snap.acc;
-        self.ext_pending = snap.pending;
-        self.ext_pending_count = snap.pending_count;
-        self.systick_nvic = snap.systick_nvic;
-        for (index, (acc, cnt, sr, _cr)) in self.tim_index.iter().copied().zip(snap.tims) {
+    fn restore_clocks(&mut self) {
+        if !self.clocks_saved {
+            return;
+        }
+        self.clocks_saved = false;
+        self.cycle_acc = self.clock_snap.acc;
+        self.ext_pending = self.clock_snap.pending;
+        self.ext_pending_count = self.clock_snap.pending_count;
+        self.systick_nvic = self.clock_snap.systick_nvic;
+        self.rebuild_pending_ids();
+        let tim_n = self.tim_index.len().min(self.clock_snap.tims.len());
+        for i in 0..tim_n {
+            let index = self.tim_index[i];
+            let (acc, cnt, sr, _cr) = self.clock_snap.tims[i];
             if let Dev::Tim(tim) = &mut self.devs[index] {
                 tim.acc = acc;
                 tim.cells.set(0x24, cnt);
                 tim.cells.set(0x10, sr);
             }
         }
-        for (index, (phase, txe, tc, txe_line, tc_line, quiet, armed, edge, owed_steps, owed_cycles)) in
-            self.uart_index.iter().copied().zip(snap.uart)
-        {
+        let uart_n = self.uart_index.len().min(self.clock_snap.uart.len());
+        for i in 0..uart_n {
+            let index = self.uart_index[i];
+            let (phase, txe, tc, txe_line, tc_line, quiet, armed, edge, owed_steps, owed_cycles) =
+                self.clock_snap.uart[i];
             if let Dev::Usart(uart) = &mut self.devs[index] {
                 uart.phase = phase;
                 uart.txe = txe;
@@ -3976,7 +4114,15 @@ impl Engine {
                 uart.owed_cycles = owed_cycles;
             }
         }
-        for (index, (sr, dr, seq_index, armed, irq_line, sequence)) in self.adc_index.iter().copied().zip(snap.adc) {
+        let adc_n = self.adc_index.len().min(self.clock_snap.adc.len());
+        for i in 0..adc_n {
+            let index = self.adc_index[i];
+            let sr = self.clock_snap.adc[i].sr;
+            let dr = self.clock_snap.adc[i].dr;
+            let seq_index = self.clock_snap.adc[i].seq_index;
+            let armed = self.clock_snap.adc[i].armed;
+            let irq_line = self.clock_snap.adc[i].irq_line;
+            let saved_sequence = self.clock_snap.adc[i].saved_sequence;
             if let Dev::Adc(adc) = &mut self.devs[index] {
                 adc.sr = sr;
                 adc.cells.set(0, sr);
@@ -3984,21 +4130,25 @@ impl Engine {
                 adc.seq_index = seq_index;
                 adc.armed = armed;
                 adc.irq_line = irq_line;
-                adc.sequence = sequence;
+                if saved_sequence {
+                    adc.sequence.clone_from(&self.clock_snap.adc[i].sequence);
+                }
             }
         }
-        if let (Some(index), Some((ctrl, val, countflag, irq_pending))) = (self.systick_index, snap.systick.first()) {
+        if let (Some(index), Some((ctrl, val, countflag, irq_pending))) =
+            (self.systick_index, self.clock_snap.systick.first().copied())
+        {
             if let Dev::SysTick(st) = &mut self.devs[index] {
-                st.ctrl = *ctrl;
-                st.val = *val;
-                st.countflag = *countflag;
-                st.irq_pending = *irq_pending;
+                st.ctrl = ctrl;
+                st.val = val;
+                st.countflag = countflag;
+                st.irq_pending = irq_pending;
             }
         }
-        if let (Some(index), Some(cyccnt)) = (self.dwt_index, snap.dwt.first()) {
+        if let (Some(index), Some(cyccnt)) = (self.dwt_index, self.clock_snap.dwt.first().copied()) {
             if let Dev::Dwt(dwt) = &mut self.devs[index] {
-                dwt.cyccnt = *cyccnt;
-                dwt.cells.set(4, *cyccnt);
+                dwt.cyccnt = cyccnt;
+                dwt.cells.set(4, cyccnt);
             }
         }
     }
@@ -4022,8 +4172,8 @@ impl Engine {
     }
 
     fn sync_due_links(&mut self) {
-        let indexes = self.uart_index.clone();
-        for index in indexes {
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
             if self.link_ready(index) {
                 self.sync_link(index);
             }
@@ -4088,9 +4238,39 @@ impl Engine {
         self.ext_pending[irq] = value as u8;
         if value {
             self.ext_pending_count += 1;
-        } else if self.ext_pending_count > 0 {
-            self.ext_pending_count -= 1;
+            if (self.pending_len as usize) < self.pending_ids.len() {
+                self.pending_ids[self.pending_len as usize] = irq as u8;
+                self.pending_len += 1;
+            }
+        } else {
+            if self.ext_pending_count > 0 {
+                self.ext_pending_count -= 1;
+            }
+            self.drop_pending_id(irq as u8);
         }
+    }
+
+    fn drop_pending_id(&mut self, irq: u8) {
+        let mut i = 0usize;
+        while i < self.pending_len as usize {
+            if self.pending_ids[i] == irq {
+                self.pending_len -= 1;
+                self.pending_ids[i] = self.pending_ids[self.pending_len as usize];
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn rebuild_pending_ids(&mut self) {
+        let mut n = 0usize;
+        for irq in 0..256 {
+            if self.ext_pending[irq] != 0 {
+                self.pending_ids[n] = irq as u8;
+                n += 1;
+            }
+        }
+        self.pending_len = n as u16;
     }
 
     fn dev_read(&mut self, addr: u32, size: u32) -> Option<u32> {
@@ -8655,5 +8835,324 @@ mod tests {
             Effect::Done
         ));
         assert_eq!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & (1 << 28), 0);
+    }
+
+    fn bind_fake(eng: &mut Engine, fake: &mut FakeCore) {
+        eng.bind(&JigBind {
+            uc: fake as *mut FakeCore as u64,
+            mem_read: fake_read as *const () as usize as u64,
+            mem_write: fake_write as *const () as usize as u64,
+            reg_read: fake_reg_read as *const () as usize as u64,
+            reg_write: fake_reg_write as *const () as usize as u64,
+            hook_add: 0,
+            emu_stop: 0,
+            reg_sp: 1,
+            reg_msp: 2,
+            reg_psp: 3,
+            reg_xpsr: 4,
+            reg_primask: 5,
+            reg_basepri: 6,
+            reg_faultmask: 7,
+            reg_pc: 8,
+            gate: 0,
+            step_gate: 0,
+            reg_lr: 9,
+            reg_control: 10,
+            reg_r0: 11,
+        });
+    }
+
+    fn clock_fixture() -> Engine {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32: 0,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.add_adc(
+            &JigAdcInfo {
+                base: 0x4001_2400,
+                size: 0x400,
+                irq: 18,
+                default_sample: 0x123,
+                nchan: 0,
+            },
+            &[],
+        );
+        eng.add_usart(&JigUsartInfo {
+            base: 0x4001_3800,
+            size: 0x400,
+            data_off: 4,
+            status_off: 0,
+            tx_empty: 0x80,
+            tx_complete: 0x40,
+            rx_ready: 0x20,
+            rx_irq: 37,
+            rx_level: 1,
+            cr1_off: 0x0C,
+            txeie: 0x80,
+            tcie: 0x40,
+            tx_irq: 37,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        });
+        eng.add_systick(&JigTickInfo {
+            base: SYST_CSR,
+            size: 0x10,
+            calib: 0x00FF_FFFF,
+        });
+        eng.add_dwt(&JigTickInfo {
+            base: 0xE000_1000,
+            size: 0x10,
+            calib: 0,
+        });
+        eng
+    }
+
+    fn arm_clock_fixture(eng: &mut Engine) {
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, 3));
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_000C, 4, 1));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        assert!(eng.guest_write(0x4001_2404, 4, 1 << 8));
+        assert!(eng.guest_write(0x4001_242C, 4, 1 << 20));
+        assert!(eng.guest_write(0x4001_2408, 4, 1 | 2 | (1 << 22)));
+        if let Dev::Usart(uart) = &mut eng.devs[eng.uart_index[0]] {
+            uart.rx.push(0x5A);
+            uart.phase = PHASE_STAGED;
+            uart.txe = false;
+            uart.tc = false;
+            uart.quiet = false;
+        }
+        program_systick(eng, 4);
+        assert!(eng.guest_write(0xE000_1000, 4, 1));
+        // Drop the EOC latch so the next clock can advance the conversion.
+        let _ = eng.on_mmio_read(0x4001_244C, 4);
+        eng.ext_enabled[28] = 1;
+        eng.ext_enabled[18] = 1;
+        eng.ext_enabled[37] = 1;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClockView {
+        cycle_acc: u64,
+        tim_acc: u64,
+        tim_cnt: u32,
+        tim_sr: u32,
+        adc_sr: u32,
+        adc_dr: u32,
+        adc_seq: u32,
+        adc_armed: bool,
+        uart_phase: u32,
+        uart_armed: bool,
+        systick_val: u32,
+        systick_flag: bool,
+        systick_irq: bool,
+        systick_nvic: bool,
+        dwt: u32,
+        pending_tim: u8,
+        pending_uart: u8,
+        pending_count: u32,
+        pending_len: u16,
+    }
+
+    fn capture_clock_view(eng: &Engine) -> ClockView {
+        let (tim_acc, tim_cnt, tim_sr) = match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => (tim.acc, tim.cells.get(0x24), tim.cells.get(0x10)),
+            _ => panic!("timer"),
+        };
+        let (adc_sr, adc_dr, adc_seq, adc_armed) = match &eng.devs[eng.adc_index[0]] {
+            Dev::Adc(adc) => (adc.sr, adc.dr, adc.seq_index, adc.armed),
+            _ => panic!("adc"),
+        };
+        let (uart_phase, uart_armed) = match &eng.devs[eng.uart_index[0]] {
+            Dev::Usart(uart) => (uart.phase, uart.armed),
+            _ => panic!("uart"),
+        };
+        let (systick_val, systick_flag, systick_irq) = match &eng.devs[eng.systick_index.unwrap()] {
+            Dev::SysTick(st) => (st.val, st.countflag, st.irq_pending),
+            _ => panic!("systick"),
+        };
+        let dwt = match &eng.devs[eng.dwt_index.unwrap()] {
+            Dev::Dwt(dwt) => dwt.cyccnt,
+            _ => panic!("dwt"),
+        };
+        ClockView {
+            cycle_acc: eng.cycle_acc,
+            tim_acc,
+            tim_cnt,
+            tim_sr,
+            adc_sr,
+            adc_dr,
+            adc_seq,
+            adc_armed,
+            uart_phase,
+            uart_armed,
+            systick_val,
+            systick_flag,
+            systick_irq,
+            systick_nvic: eng.systick_nvic,
+            dwt,
+            pending_tim: eng.ext_pending[28],
+            pending_uart: eng.ext_pending[37],
+            pending_count: eng.ext_pending_count,
+            pending_len: eng.pending_len,
+        }
+    }
+
+    #[test]
+    fn clock_snapshot_rollback_restores_timer_systick_adc_uart_and_pending() {
+        let mut eng = clock_fixture();
+        arm_clock_fixture(&mut eng);
+        let before = capture_clock_view(&eng);
+        let adc_seq_before = match &eng.devs[eng.adc_index[0]] {
+            Dev::Adc(adc) => adc.sequence.clone(),
+            _ => panic!("adc"),
+        };
+        eng.snap_clocks();
+        eng.clocks_saved = true;
+        eng.cycle_acc = eng.cycle_acc.wrapping_add(9);
+        eng.clock_chunk(4, 8);
+        eng.pend_irq(28);
+        assert_ne!(capture_clock_view(&eng), before);
+        eng.restore_clocks();
+        assert_eq!(capture_clock_view(&eng), before);
+        match &eng.devs[eng.adc_index[0]] {
+            Dev::Adc(adc) => assert_eq!(adc.sequence, adc_seq_before),
+            _ => panic!("adc"),
+        }
+        // A second reused snapshot still restores after another mutation.
+        eng.snap_clocks();
+        eng.clocks_saved = true;
+        eng.clock_chunk(2, 4);
+        eng.restore_clocks();
+        assert_eq!(capture_clock_view(&eng), before);
+    }
+
+    #[test]
+    fn clock_chunk_advances_timer_adc_uart_systick_and_dwt() {
+        let mut eng = clock_fixture();
+        arm_clock_fixture(&mut eng);
+        let before = capture_clock_view(&eng);
+        let _ = eng.on_mmio_read(0x4001_244C, 4);
+        eng.clock_chunk(2, 4);
+        let after = capture_clock_view(&eng);
+        assert_ne!(after.tim_sr, before.tim_sr, "timer update flag");
+        assert_eq!(eng.ext_pending[28], 1, "timer irq");
+        assert_ne!(after.uart_phase, before.uart_phase, "uart phase");
+        assert_ne!(after.dwt, before.dwt, "dwt cyccnt");
+        assert_ne!(after.adc_seq, before.adc_seq, "adc sequence index");
+        assert_eq!(eng.ext_pending[37], 1, "uart rx irq");
+        eng.clock_chunk(1, 8);
+        assert!(eng.systick_nvic);
+        match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => assert!(tim.cells.get(0x24) <= 3),
+            _ => panic!("timer"),
+        }
+    }
+
+    #[test]
+    fn pending_exception_fast_path_matches_masked_and_unmasked_cases() {
+        let mut eng = Engine::new();
+        assert_eq!(eng.pending_exception(), Ok(None));
+
+        eng.ext_enabled[3] = 1;
+        eng.pend_irq(3);
+        assert_eq!(eng.pending_exception(), Err(()));
+
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        fake.regs[4] = 1 << 24;
+        bind_fake(&mut eng, &mut fake);
+        assert_eq!(eng.pending_exception(), Ok(Some(19)));
+
+        fake.regs[5] = 1;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        fake.regs[5] = 0;
+
+        eng.ext_prio[3] = 0x80;
+        fake.regs[6] = 0x20;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        fake.regs[6] = 0;
+        assert_eq!(eng.pending_exception(), Ok(Some(19)));
+
+        fake.regs[7] = 1;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        fake.regs[7] = 0;
+
+        eng.ext_enabled[3] = 0;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        eng.ext_enabled[3] = 1;
+        eng.active[19] = 1;
+        eng.in_handler = true;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        eng.active[19] = 0;
+        eng.in_handler = false;
+
+        eng.systick_nvic = true;
+        assert_eq!(eng.pending_exception(), Ok(Some(15)));
+        fake.regs[5] = 1;
+        // SysTick priority defaults to 0, so PRIMASK still masks it.
+        assert_eq!(eng.pending_exception(), Ok(None));
+    }
+
+    #[test]
+    fn consider_block_rollback_restores_clocks_when_entry_fails() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        put_half(&mut fake, 0x1000, 0xBF00);
+        put_half(&mut fake, 0x1002, 0xBF00);
+        fake.regs[1] = 0x2000_1000;
+        fake.regs[2] = 0x2000_1000;
+        fake.regs[3] = 0x2000_1000;
+        fake.regs[4] = 1 << 24;
+        fake.regs[9] = 0xFFFF_FFFF;
+        fake.regs[11] = 0x10;
+
+        let mut eng = clock_fixture();
+        bind_fake(&mut eng, &mut fake);
+        eng.armed = true;
+        eng.hostless = true;
+        assert!(eng.add_rx_range(0x1000, 0x1100));
+        arm_clock_fixture(&mut eng);
+        eng.ext_enabled[3] = 1;
+        eng.pend_irq(3);
+        let before = capture_clock_view(&eng);
+        // Leave the vector table empty so exception entry fails and rolls back.
+        let slow = eng.consider_block(0x1000, 4);
+        assert!(slow);
+        assert_eq!(eng.exc_entries, 0);
+        assert_eq!(capture_clock_view(&eng), before);
+        assert_eq!(eng.ext_pending[3], 1);
+        assert_eq!(before.systick_val, 0);
+
+        // A successful entry keeps the first-instruction clock instead of rolling back.
+        let vector = 0x201u32.to_le_bytes();
+        for (index, byte) in vector.iter().enumerate() {
+            fake.mem.insert(19 * 4 + index as u32, *byte);
+        }
+        let slow = eng.consider_block(0x1000, 4);
+        assert!(!slow);
+        assert_eq!(eng.exc_entries, 1);
+        assert_ne!(capture_clock_view(&eng).systick_val, before.systick_val);
+    }
+
+    #[test]
+    fn idle_clocks_skip_snapshot_when_rollback_cannot_run() {
+        let mut eng = Engine::new();
+        assert!(!eng.clocks_rollback_needed());
+        eng.save_clocks_for_rollback();
+        assert!(!eng.clocks_saved);
+        eng.systick_nvic = true;
+        assert!(eng.clocks_rollback_needed());
     }
 }
