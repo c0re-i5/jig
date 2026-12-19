@@ -247,6 +247,11 @@ class FuzzHarness:
                 "fuzz.mode usb_cdc delivers bulk OUT from the Rust runner; "
                 "this harness has no USB CDC transport"
             )
+        elif self.config.mode in {"i2c", "spi"}:
+            raise ConfigError(
+                f"fuzz.mode {self.config.mode} delivers bus reads from the Rust runner; "
+                "this harness has no I2C or SPI fuzz transport"
+            )
         else:
             raise ConfigError(f"unknown fuzz mode {self.config.mode!r}")
         # The same testcase feeds data-class MMIO reads. Each data register

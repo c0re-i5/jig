@@ -76,7 +76,7 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
 
 `auto` uses `fuzz.protocol` when the YAML sets it, and otherwise takes framing from the seeds. `none` leaves checksum bytes as the mutator wrote them. The run creates `<out>/corpus`, `<out>/crashes`, and `<out>/hangs`, and loads an existing corpus together with `--seeds`.
 
-`--cores` forks one process per worker. Each worker restores the checkpoint, feeds the UART, USB CDC, or RAM buffer, and retires the block in `jig-core`. The CmpLog hook is installed only for the tracing pass.
+`--cores` forks one process per worker. Each worker restores the checkpoint, feeds the UART, USB CDC, I2C, SPI, or RAM buffer, and retires the block in `jig-core`. The CmpLog hook is installed only for the tracing pass.
 
 ### triage
 
@@ -121,7 +121,27 @@ Starter files: [examples/stm32f407_generic.yaml](examples/stm32f407_generic.yaml
 - `spi` (`miso`), `i2c` (`address`), and `adc` (`channel`, `value`; default 2048).
 - UART and USART windows come from the chip profile. `fuzz.mode: uart` feeds one of them by name.
 
-`fuzz.mode` is `uart`, `usb_cdc`, `buffer`, or `mmio`. `probe --out` fills the block below. Checkpoint `mode` is `boot`, `banner` (UART only; requires `idle_instructions`), or `instructions`.
+`fuzz.mode` is `uart`, `usb_cdc`, `i2c`, `spi`, `buffer`, or `mmio`. `probe --out` fills the block below. Checkpoint `mode` is `boot`, `banner` (UART only; requires `idle_instructions`), or `instructions`.
+
+`fuzz.mode: i2c` feeds master-read bytes from the testcase into a `kind: i2c` device. Boot keeps the idle byte (`0xFF`). Each execution restores the checkpoint and reads the stream from byte 0. After the input is exhausted, further reads return `fallback` (default `0xFF`).
+
+```yaml
+devices:
+  - {name: probe, kind: i2c, peripheral: i2c1, address: 0x68}
+fuzz:
+  mode: i2c
+  i2c: {name: probe, max_size: 256}
+```
+
+`fuzz.mode: spi` feeds the byte shifted in on each SPI data-register write. Boot keeps the configured `miso` byte. Exhausted input returns `fallback`, or `miso` when `fallback` is omitted.
+
+```yaml
+devices:
+  - {name: bus, kind: spi, peripheral: spi1, miso: 0xFF}
+fuzz:
+  mode: spi
+  spi: {name: bus, max_size: 256}
+```
 
 ```yaml
 fuzz:

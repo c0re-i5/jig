@@ -361,3 +361,79 @@ def test_usb_cdc_fuzz_mode_names_a_device():
                 ],
             }
         )
+
+
+def test_i2c_and_spi_fuzz_modes_target_generic_bus_devices():
+    i2c = parse_config(
+        {
+            "name": "bus",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "fuzz": {
+                "mode": "i2c",
+                "i2c": {"name": "probe", "max_size": 32, "fallback": 0x11},
+            },
+            "devices": [
+                {"name": "other", "kind": "i2c", "peripheral": "i2c1", "address": 0x50},
+                {"name": "probe", "kind": "i2c", "peripheral": "i2c1", "address": 0x68},
+            ],
+        }
+    )
+    assert i2c.fuzz is not None
+    assert i2c.fuzz.mode == "i2c"
+    assert i2c.fuzz.bus_name == "probe"
+    assert i2c.fuzz.bus_max == 32
+    assert i2c.fuzz.bus_fallback == 0x11
+    assert i2c.fuzz.hang_on_limit is False
+
+    spi = parse_config(
+        {
+            "name": "bus",
+            "arch": "cortex-m",
+            "chip": "stm32f407",
+            "fuzz": {"mode": "spi"},
+            "devices": [
+                {"name": "bus", "kind": "spi", "peripheral": "spi1", "miso": 0x5A},
+            ],
+        }
+    )
+    assert spi.fuzz is not None
+    assert spi.fuzz.mode == "spi"
+    assert spi.fuzz.bus_max == 4096
+    assert spi.fuzz.bus_fallback is None
+    assert spi.fuzz.hang_on_limit is False
+
+    with pytest.raises(ConfigError, match="kind i2c"):
+        parse_config(
+            {
+                "name": "bare",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "fuzz": {"mode": "i2c"},
+            }
+        )
+    with pytest.raises(ConfigError, match="does not match a spi device"):
+        parse_config(
+            {
+                "name": "bus",
+                "arch": "cortex-m",
+                "chip": "stm32f407",
+                "fuzz": {"mode": "spi", "spi": {"name": "nope"}},
+                "devices": [
+                    {"name": "bus", "kind": "spi", "peripheral": "spi1"},
+                ],
+            }
+        )
+    with pytest.raises(ConfigError, match="does not use fuzz.i2c"):
+        parse_config(
+            {
+                "name": "bus",
+                "arch": "cortex-m",
+                "chip": "stm32f103",
+                "fuzz": {
+                    "mode": "uart",
+                    "uart": {"max_size": 4},
+                    "i2c": {"max_size": 4},
+                },
+            }
+        )
