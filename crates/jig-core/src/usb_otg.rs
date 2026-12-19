@@ -425,6 +425,31 @@ impl UsbOtg {
         self.poll();
     }
 
+    /// Keep the frame timer moving while the core is disconnected and idle.
+    pub fn advance_us(&mut self, us: u64) {
+        self.now_us = self.now_us.saturating_add(us);
+    }
+
+    /// True when a clock tick can still change link, FIFO, or IRQ state.
+    pub fn clock_live(&self) -> bool {
+        !matches!(self.link, Link::Wait) || self.running() || self.irq_asserted()
+    }
+
+    /// True when this many microseconds can still raise the NVIC line.
+    pub fn may_irq_within(&self, us: u64) -> bool {
+        if self.irq_asserted() {
+            return true;
+        }
+        match self.link {
+            Link::Wait => false,
+            Link::Debounce(since) => {
+                self.running()
+                    && self.now_us.saturating_add(us).saturating_sub(since) >= self.connect_after_us
+            }
+            Link::Reset | Link::Enum | Link::Run => true,
+        }
+    }
+
     pub fn irq_asserted(&self) -> bool {
         self.gahbcfg & GINT != 0 && self.gintsts_view() & self.gintmsk != 0
     }

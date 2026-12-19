@@ -87,6 +87,7 @@ const FLAG_FP: u16 = 2;
 const FLAG_HALT: u16 = 4;
 const FLAG_IT: u16 = 8;
 const FLAG_RET: u16 = 16;
+const FLAG_SP: u16 = 32;
 
 #[derive(Clone)]
 struct Cells {
@@ -341,7 +342,29 @@ pub struct FpuState {
 
 pub use super::handshake::BusSnap;
 
+struct TimClock {
+    index: usize,
+    acc: u64,
+    cnt: u32,
+    sr: u32,
+}
+
+struct UartClock {
+    index: usize,
+    phase: u32,
+    txe: bool,
+    tc: bool,
+    txe_line: bool,
+    tc_line: bool,
+    quiet: bool,
+    armed: bool,
+    edge: bool,
+    owed_steps: u32,
+    owed_cycles: u32,
+}
+
 struct AdcClock {
+    index: usize,
     sr: u32,
     dr: u32,
     seq_index: u32,
@@ -353,12 +376,14 @@ struct AdcClock {
 
 struct ClockSnap {
     acc: u64,
-    tims: Vec<(u64, u32, u32, u32)>,
+    usb_frac: u64,
+    tims: Vec<TimClock>,
     systick: Vec<(u32, u32, bool, bool)>,
     dwt: Vec<u32>,
-    uart: Vec<(u32, bool, bool, bool, bool, bool, bool, bool, u32, u32)>,
+    uart: Vec<UartClock>,
     adc: Vec<AdcClock>,
-    pending: [u8; 256],
+    pending_ids: [u8; 256],
+    pending_len: u16,
     pending_count: u32,
     systick_nvic: bool,
 }
@@ -367,12 +392,14 @@ impl ClockSnap {
     fn empty() -> Self {
         Self {
             acc: 0,
+            usb_frac: 0,
             tims: Vec::new(),
             systick: Vec::new(),
             dwt: Vec::new(),
             uart: Vec::new(),
             adc: Vec::new(),
-            pending: [0; 256],
+            pending_ids: [0; 256],
+            pending_len: 0,
             pending_count: 0,
             systick_nvic: false,
         }
@@ -483,6 +510,12 @@ pub struct Engine {
     rcc_index: Option<usize>,
     usb_index: Vec<usize>,
     usb_frac: u64,
+    /// Device indices whose clocks still have work on the next chunk.
+    tim_live: Vec<usize>,
+    adc_live: Vec<usize>,
+    uart_live: Vec<usize>,
+    /// Unicorn SP/MSP/PSP may have become unaligned since the last check.
+    stacks_need_align: bool,
     cache: Vec<CacheEnt>,
     block_n: u32,
     block_pc: [u32; MAX_INSNS],
@@ -646,6 +679,10 @@ impl Engine {
             rcc_index: None,
             usb_index: Vec::new(),
             usb_frac: 0,
+            tim_live: Vec::new(),
+            adc_live: Vec::new(),
+            uart_live: Vec::new(),
+            stacks_need_align: true,
             cache: (0..2048).map(|_| CacheEnt::empty()).collect(),
             block_n: 0,
             block_pc: [0; MAX_INSNS],
@@ -735,6 +772,7 @@ impl Engine {
         self.reg_lr = bind.reg_lr;
         self.reg_control = bind.reg_control;
         self.reg_r0 = bind.reg_r0;
+        self.stacks_need_align = true;
     }
 
     pub fn configure(&mut self, cfg: &JigConfig) {
@@ -835,6 +873,7 @@ impl Engine {
             gate_rx: false,
         }));
         self.uart_index.push(index);
+        self.refresh_clock_live();
         index
     }
 
@@ -851,6 +890,7 @@ impl Engine {
             uart.rx_ie = rx_ie;
         }
         uart.gate_rx = gate;
+        self.refresh_uart_live();
         true
     }
 
@@ -1041,6 +1081,7 @@ impl Engine {
         self.flash_skip_erase_pc = None;
         self.flash_open_page = None;
         self.flash_close_pending = false;
+        self.stacks_need_align = true;
     }
 
     /// Set RCC_CSR.SFTRSTF (bit 28) on all RCC instances after a Cortex-M SYSRESETREQ.
@@ -1168,6 +1209,7 @@ impl Engine {
             irq_line: false,
         }));
         self.adc_index.push(index);
+        self.refresh_clock_live();
         index
     }
 
@@ -1198,6 +1240,7 @@ impl Engine {
             extra: std::collections::BTreeMap::new(),
         }));
         self.tim_index.push(index);
+        self.refresh_clock_live();
         index
     }
 
@@ -1296,6 +1339,7 @@ impl Engine {
         let index = self.devs.len();
         self.devs.push(Dev::Usb(UsbOtg::new(base, size, irq, connect_after_us)));
         self.usb_index.push(index);
+        self.refresh_clock_live();
         Some(index)
     }
 
@@ -1386,10 +1430,17 @@ impl Engine {
         }
         for i in 0..self.usb_index.len() {
             let slot = self.usb_index[i];
+            let live = matches!(&self.devs[slot], Dev::Usb(usb) if usb.clock_live());
             if let Dev::Usb(usb) = &mut self.devs[slot] {
-                usb.tick(us);
+                if live {
+                    usb.tick(us);
+                } else {
+                    usb.advance_us(us);
+                }
             }
-            self.sync_usb_irq(slot);
+            if live {
+                self.sync_usb_irq(slot);
+            }
         }
     }
 
@@ -1633,6 +1684,8 @@ impl Engine {
         self.redirect_restart = None;
         self.disarm_step();
         self.reset_link_clocks();
+        self.stacks_need_align = true;
+        self.refresh_clock_live();
     }
 
     pub fn install_hook_user(
@@ -1854,6 +1907,7 @@ impl Engine {
         uart.tx = tx.to_vec();
         uart.rx = rx.to_vec();
         uart.edge = false;
+        self.refresh_clock_live();
         true
     }
 
@@ -1978,6 +2032,7 @@ impl Engine {
             Dev::Bus(d) => d.replace_cells(&filtered),
             _ => return false,
         }
+        self.refresh_clock_live();
         true
     }
 
@@ -2052,6 +2107,7 @@ impl Engine {
         adc.seq_index = state.seq_index;
         adc.armed = state.armed != 0;
         adc.sync_irq();
+        self.refresh_clock_live();
         true
     }
 
@@ -2096,6 +2152,7 @@ impl Engine {
         st.val = state.val & 0xFFFFFF;
         st.countflag = state.countflag != 0;
         st.irq_pending = state.irq_pending != 0;
+        self.refresh_clock_live();
         true
     }
 
@@ -2115,6 +2172,7 @@ impl Engine {
         dwt.cyccnt = state.cyccnt;
         dwt.cells.set(0, state.ctrl);
         dwt.cells.set(4, state.cyccnt);
+        self.refresh_clock_live();
         true
     }
 
@@ -2391,9 +2449,15 @@ impl Engine {
         }
         // Python aligns, clocks one instruction, then takes a pending
         // exception before the rest of a straight-line block retires.
-        self.align_stacks();
+        // Guest SP writes skip the register hook, so realign only after a
+        // block or transition that can leave SP[1:0] set.
+        if self.stacks_need_align {
+            self.align_stacks();
+            self.stacks_need_align = false;
+        }
         self.clear_step();
-        self.save_clocks_for_rollback();
+        let budget = self.peek_cycles(n);
+        self.save_clocks_for_rollback(n, budget);
         let cycles1 = self.take_cycles(1);
         self.clock_chunk(1, cycles1);
         match self.pending_exception() {
@@ -2429,6 +2493,9 @@ impl Engine {
         }
         if self.idle_halted || taken < n {
             self.emu_stop();
+        }
+        if flags & FLAG_SP != 0 {
+            self.stacks_need_align = true;
         }
         false
     }
@@ -2582,7 +2649,10 @@ impl Engine {
             self.emu_stop();
             return;
         }
-        self.align_stacks();
+        if self.stacks_need_align {
+            self.align_stacks();
+            self.stacks_need_align = false;
+        }
         if self.max_instructions != 0 && self.instructions >= self.max_instructions {
             self.disarm_step();
             self.emu_stop();
@@ -2622,10 +2692,16 @@ impl Engine {
         if self.step_policy || self.step_sample {
             self.irq_before(addr);
         }
-        self.save_clocks_for_rollback();
+        let cycles_budget = self.peek_cycles(1);
+        self.save_clocks_for_rollback(1, cycles_budget);
         let cycles = self.take_cycles(1);
         self.clock_chunk(1, cycles);
         let half = self.read_u16(addr).unwrap_or(0);
+        let wide = (half >> 11) >= 0x1D;
+        let second = if wide { self.read_u16(addr.wrapping_add(2)).unwrap_or(0) } else { 0 };
+        if insn_writes_sp(half, wide, second) {
+            self.stacks_need_align = true;
+        }
         if self.hostless && !inside_it && (half == 0xBF20 || half == 0xBF30) {
             match self.pending_exception() {
                 Ok(Some(exc)) => {
@@ -2764,6 +2840,7 @@ impl Engine {
         if !(0..272).contains(&exc) || self.active[exc as usize] != 0 {
             return false;
         }
+        self.stacks_need_align = true;
         let Some(xpsr) = self.r32(self.reg_xpsr) else { return false };
         let Some(control) = self.r32(self.reg_control) else { return false };
         let Some(r0) = self.gpr(0) else { return false };
@@ -2839,6 +2916,7 @@ impl Engine {
         self.it_end = 0;
         self.shadow_live = true;
         self.exc_entries += 1;
+        self.stacks_need_align = true;
         self.redirect_to(vector & !1);
         true
     }
@@ -3087,6 +3165,7 @@ impl Engine {
         self.refresh_handler();
         self.shadow_live = true;
         self.exc_returns += 1;
+        self.stacks_need_align = true;
         self.redirect_to(words[6] & !1);
         true
     }
@@ -3451,6 +3530,9 @@ impl Engine {
             }
             effect = self.run_dma(index, channel, ccr);
         }
+        if !matches!(effect, Effect::Fallback) {
+            self.refresh_clock_live();
+        }
         effect
     }
 
@@ -3784,12 +3866,12 @@ impl Engine {
         if steps == 0 || (self.hold && self.in_handler) {
             return;
         }
-        for i in 0..self.tim_index.len() {
-            let index = self.tim_index[i];
+        for i in 0..self.tim_live.len() {
+            let index = self.tim_live[i];
             self.tim_chunk(index, steps, cycles);
         }
-        for i in 0..self.adc_index.len() {
-            let index = self.adc_index[i];
+        for i in 0..self.adc_live.len() {
+            let index = self.adc_live[i];
             self.adc_chunk(index, steps);
         }
         if let Some(index) = self.dwt_index {
@@ -3798,12 +3880,14 @@ impl Engine {
         if let Some(index) = self.systick_index {
             self.systick_chunk(index, cycles);
         }
-        for i in 0..self.uart_index.len() {
-            let index = self.uart_index[i];
+        for i in 0..self.uart_live.len() {
+            let index = self.uart_live[i];
             self.uart_chunk(index, steps, cycles);
         }
         let us = self.usb_us(cycles);
         self.usb_chunk(us);
+        self.refresh_adc_live();
+        self.refresh_uart_live();
     }
 
     fn tim_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
@@ -3938,52 +4022,35 @@ impl Engine {
 
     /// True when the first instruction clock or a later rollback check can
     /// still need the pre-clock timer, UART, ADC, SysTick, and pending-IRQ state.
-    fn clocks_rollback_needed(&self) -> bool {
+    fn clocks_rollback_needed(&self, steps: u32, cycles: u32) -> bool {
         if self.any_actionable() {
             return true;
         }
         if self.hold && self.in_handler {
             return false;
         }
-        if !self.usb_index.is_empty() {
+        if self.usb_may_irq(cycles) {
             return true;
         }
-        if let Some(index) = self.systick_index {
-            if let Some(Dev::SysTick(st)) = self.devs.get(index) {
-                if st.ctrl & 1 != 0 && st.ctrl & 2 != 0 {
-                    return true;
-                }
+        if self.systick_may_irq(cycles) {
+            return true;
+        }
+        for i in 0..self.tim_live.len() {
+            if self.tim_may_irq(self.tim_live[i], cycles) {
+                return true;
             }
         }
-        for i in 0..self.tim_index.len() {
-            if let Some(Dev::Tim(tim)) = self.devs.get(self.tim_index[i]) {
-                if tim.cells.get(0) & 1 != 0 && tim.cells.get(0x0C) & 1 != 0 && tim.irq >= 0 {
-                    return true;
-                }
-            }
+        if !self.adc_live.is_empty() && steps > 0 {
+            return true;
         }
-        for i in 0..self.adc_index.len() {
-            if let Some(Dev::Adc(adc)) = self.devs.get(self.adc_index[i]) {
-                if adc.armed || adc.irq_line {
-                    return true;
-                }
-            }
-        }
-        for i in 0..self.uart_index.len() {
-            if let Some(Dev::Usart(uart)) = self.devs.get(self.uart_index[i]) {
-                if uart.paced {
-                    continue;
-                }
-                if uart.edge || !uart.rx.is_empty() || uart.tx_model {
-                    return true;
-                }
-            }
+        if !self.uart_live.is_empty() && steps > 0 {
+            return true;
         }
         false
     }
 
-    fn save_clocks_for_rollback(&mut self) {
-        if self.clocks_rollback_needed() {
+    fn save_clocks_for_rollback(&mut self, steps: u32, cycles: u32) {
+        if self.clocks_rollback_needed(steps, cycles) {
             self.snap_clocks();
             self.clocks_saved = true;
         } else {
@@ -3993,85 +4060,80 @@ impl Engine {
 
     fn snap_clocks(&mut self) {
         self.clock_snap.acc = self.cycle_acc;
-        self.clock_snap.pending = self.ext_pending;
+        self.clock_snap.usb_frac = self.usb_frac;
+        self.clock_snap.pending_ids = self.pending_ids;
+        self.clock_snap.pending_len = self.pending_len;
         self.clock_snap.pending_count = self.ext_pending_count;
         self.clock_snap.systick_nvic = self.systick_nvic;
         self.clock_snap.tims.clear();
-        for i in 0..self.tim_index.len() {
-            let index = self.tim_index[i];
-            let item = match &self.devs[index] {
-                Dev::Tim(tim) => Some((tim.acc, tim.cells.get(0x24), tim.cells.get(0x10), tim.cells.get(0))),
-                _ => None,
-            };
-            if let Some(item) = item {
-                self.clock_snap.tims.push(item);
+        for i in 0..self.tim_live.len() {
+            let index = self.tim_live[i];
+            if let Dev::Tim(tim) = &self.devs[index] {
+                self.clock_snap.tims.push(TimClock {
+                    index,
+                    acc: tim.acc,
+                    cnt: tim.cells.get(0x24),
+                    sr: tim.cells.get(0x10),
+                });
             }
         }
         self.clock_snap.uart.clear();
-        for i in 0..self.uart_index.len() {
-            let index = self.uart_index[i];
-            let item = match &self.devs[index] {
-                Dev::Usart(uart) => Some((
-                    uart.phase,
-                    uart.txe,
-                    uart.tc,
-                    uart.txe_line,
-                    uart.tc_line,
-                    uart.quiet,
-                    uart.armed,
-                    uart.edge,
-                    uart.owed_steps,
-                    uart.owed_cycles,
-                )),
-                _ => None,
-            };
-            if let Some(item) = item {
-                self.clock_snap.uart.push(item);
+        for i in 0..self.uart_live.len() {
+            let index = self.uart_live[i];
+            if let Dev::Usart(uart) = &self.devs[index] {
+                self.clock_snap.uart.push(UartClock {
+                    index,
+                    phase: uart.phase,
+                    txe: uart.txe,
+                    tc: uart.tc,
+                    txe_line: uart.txe_line,
+                    tc_line: uart.tc_line,
+                    quiet: uart.quiet,
+                    armed: uart.armed,
+                    edge: uart.edge,
+                    owed_steps: uart.owed_steps,
+                    owed_cycles: uart.owed_cycles,
+                });
             }
         }
-        let adc_n = self.adc_index.len();
-        while self.clock_snap.adc.len() < adc_n {
-            self.clock_snap.adc.push(AdcClock {
-                sr: 0,
-                dr: 0,
-                seq_index: 0,
-                armed: false,
-                irq_line: false,
-                sequence: Vec::new(),
-                saved_sequence: false,
-            });
-        }
-        self.clock_snap.adc.truncate(adc_n);
-        for i in 0..adc_n {
-            let index = self.adc_index[i];
+        self.clock_snap.adc.clear();
+        for i in 0..self.adc_live.len() {
+            let index = self.adc_live[i];
             let (sr, dr, seq_index, armed, irq_line) = match &self.devs[index] {
                 Dev::Adc(adc) => (adc.sr, adc.dr, adc.seq_index, adc.armed, adc.irq_line),
                 _ => continue,
             };
-            self.clock_snap.adc[i].sr = sr;
-            self.clock_snap.adc[i].dr = dr;
-            self.clock_snap.adc[i].seq_index = seq_index;
-            self.clock_snap.adc[i].armed = armed;
-            self.clock_snap.adc[i].irq_line = irq_line;
-            self.clock_snap.adc[i].saved_sequence = armed;
+            let mut sequence = Vec::new();
             if armed {
-                let Engine { devs, clock_snap, adc_index, .. } = self;
-                if let Dev::Adc(adc) = &devs[adc_index[i]] {
-                    clock_snap.adc[i].sequence.clear();
-                    clock_snap.adc[i].sequence.extend_from_slice(&adc.sequence);
+                if let Dev::Adc(adc) = &self.devs[index] {
+                    sequence.extend_from_slice(&adc.sequence);
                 }
             }
+            self.clock_snap.adc.push(AdcClock {
+                index,
+                sr,
+                dr,
+                seq_index,
+                armed,
+                irq_line,
+                sequence,
+                saved_sequence: armed,
+            });
         }
         self.clock_snap.systick.clear();
         if let Some(index) = self.systick_index {
             if let Dev::SysTick(st) = &self.devs[index] {
-                self.clock_snap.systick.push((st.ctrl, st.val, st.countflag, st.irq_pending));
+                if st.ctrl & 1 != 0 {
+                    self.clock_snap.systick.push((st.ctrl, st.val, st.countflag, st.irq_pending));
+                }
             }
         }
         self.clock_snap.dwt.clear();
         if let Some(index) = self.dwt_index {
             if let Dev::Dwt(dwt) = &self.devs[index] {
-                self.clock_snap.dwt.push(dwt.cyccnt);
+                if dwt.ctrl & 1 != 0 {
+                    self.clock_snap.dwt.push(dwt.cyccnt);
+                }
             }
         }
     }
@@ -4082,41 +4144,42 @@ impl Engine {
         }
         self.clocks_saved = false;
         self.cycle_acc = self.clock_snap.acc;
-        self.ext_pending = self.clock_snap.pending;
-        self.ext_pending_count = self.clock_snap.pending_count;
+        self.usb_frac = self.clock_snap.usb_frac;
+        self.restore_pending_ids();
         self.systick_nvic = self.clock_snap.systick_nvic;
-        self.rebuild_pending_ids();
-        let tim_n = self.tim_index.len().min(self.clock_snap.tims.len());
+        let tim_n = self.clock_snap.tims.len();
         for i in 0..tim_n {
-            let index = self.tim_index[i];
-            let (acc, cnt, sr, _cr) = self.clock_snap.tims[i];
+            let snap = &self.clock_snap.tims[i];
+            let index = snap.index;
+            let acc = snap.acc;
+            let cnt = snap.cnt;
+            let sr = snap.sr;
             if let Dev::Tim(tim) = &mut self.devs[index] {
                 tim.acc = acc;
                 tim.cells.set(0x24, cnt);
                 tim.cells.set(0x10, sr);
             }
         }
-        let uart_n = self.uart_index.len().min(self.clock_snap.uart.len());
+        let uart_n = self.clock_snap.uart.len();
         for i in 0..uart_n {
-            let index = self.uart_index[i];
-            let (phase, txe, tc, txe_line, tc_line, quiet, armed, edge, owed_steps, owed_cycles) =
-                self.clock_snap.uart[i];
+            let snap = &self.clock_snap.uart[i];
+            let index = snap.index;
             if let Dev::Usart(uart) = &mut self.devs[index] {
-                uart.phase = phase;
-                uart.txe = txe;
-                uart.tc = tc;
-                uart.txe_line = txe_line;
-                uart.tc_line = tc_line;
-                uart.quiet = quiet;
-                uart.armed = armed;
-                uart.edge = edge;
-                uart.owed_steps = owed_steps;
-                uart.owed_cycles = owed_cycles;
+                uart.phase = snap.phase;
+                uart.txe = snap.txe;
+                uart.tc = snap.tc;
+                uart.txe_line = snap.txe_line;
+                uart.tc_line = snap.tc_line;
+                uart.quiet = snap.quiet;
+                uart.armed = snap.armed;
+                uart.edge = snap.edge;
+                uart.owed_steps = snap.owed_steps;
+                uart.owed_cycles = snap.owed_cycles;
             }
         }
-        let adc_n = self.adc_index.len().min(self.clock_snap.adc.len());
+        let adc_n = self.clock_snap.adc.len();
         for i in 0..adc_n {
-            let index = self.adc_index[i];
+            let index = self.clock_snap.adc[i].index;
             let sr = self.clock_snap.adc[i].sr;
             let dr = self.clock_snap.adc[i].dr;
             let seq_index = self.clock_snap.adc[i].seq_index;
@@ -4151,6 +4214,125 @@ impl Engine {
                 dwt.cells.set(4, cyccnt);
             }
         }
+        self.refresh_clock_live();
+    }
+
+    fn restore_pending_ids(&mut self) {
+        let saved_len = self.clock_snap.pending_len as usize;
+        let mut saved = [0u8; 256];
+        saved[..saved_len].copy_from_slice(&self.clock_snap.pending_ids[..saved_len]);
+        while self.pending_len > 0 {
+            let irq = self.pending_ids[self.pending_len as usize - 1];
+            self.set_ext_pending(irq as usize, false);
+        }
+        for irq in saved.iter().take(saved_len) {
+            self.set_ext_pending(*irq as usize, true);
+        }
+        self.ext_pending_count = self.clock_snap.pending_count;
+    }
+
+    fn refresh_clock_live(&mut self) {
+        self.refresh_tim_live();
+        self.refresh_adc_live();
+        self.refresh_uart_live();
+    }
+
+    fn refresh_tim_live(&mut self) {
+        self.tim_live.clear();
+        for i in 0..self.tim_index.len() {
+            let index = self.tim_index[i];
+            if let Dev::Tim(tim) = &self.devs[index] {
+                if tim.cells.get(0) & 1 != 0 {
+                    self.tim_live.push(index);
+                }
+            }
+        }
+    }
+
+    fn refresh_adc_live(&mut self) {
+        self.adc_live.clear();
+        for i in 0..self.adc_index.len() {
+            let index = self.adc_index[i];
+            if let Dev::Adc(adc) = &self.devs[index] {
+                if adc.armed || adc.irq_line {
+                    self.adc_live.push(index);
+                }
+            }
+        }
+    }
+
+    fn refresh_uart_live(&mut self) {
+        self.uart_live.clear();
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
+            if let Dev::Usart(uart) = &self.devs[index] {
+                if uart_clock_live(uart) {
+                    self.uart_live.push(index);
+                }
+            }
+        }
+    }
+
+    fn systick_may_irq(&self, cycles: u32) -> bool {
+        let Some(index) = self.systick_index else { return false };
+        let Some(Dev::SysTick(st)) = self.devs.get(index) else { return false };
+        if cycles == 0 || st.ctrl & 1 == 0 || st.ctrl & 2 == 0 {
+            return false;
+        }
+        st.val == 0 || st.val <= cycles
+    }
+
+    fn tim_may_irq(&self, index: usize, cycles: u32) -> bool {
+        let Dev::Tim(tim) = &self.devs[index] else { return false };
+        if tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 || tim.irq < 0 {
+            return false;
+        }
+        if tim.cells.get(0x10) & 1 != 0 {
+            return false;
+        }
+        let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
+        let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
+        let mut quantum = cpu_hz as u64 * div as u64;
+        if quantum == 0 {
+            quantum = 1;
+        }
+        let acc = tim.acc + cycles as u64 * tim_hz as u64;
+        let ticks = acc / quantum;
+        if ticks == 0 {
+            return false;
+        }
+        let mask = if tim.bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let arr = tim.cells.get(0x2C) & mask;
+        let period = arr as u64 + 1;
+        let mut pos = (tim.cells.get(0x24) & mask) as u64;
+        if pos > arr as u64 {
+            pos = 0;
+        }
+        pos + ticks >= period
+    }
+
+    fn usb_may_irq(&self, cycles: u32) -> bool {
+        if self.usb_index.is_empty() {
+            return false;
+        }
+        let us = self.peek_usb_us(cycles);
+        for i in 0..self.usb_index.len() {
+            if let Dev::Usb(usb) = &self.devs[self.usb_index[i]] {
+                if usb.may_irq_within(us) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn peek_usb_us(&self, cycles: u32) -> u64 {
+        if cycles == 0 {
+            return 0;
+        }
+        let hz = u64::from(self.cpu_hz().max(1));
+        let frac = self.usb_frac.saturating_add(u64::from(cycles).saturating_mul(1_000_000));
+        frac / hz
     }
 
     fn link_ready(&self, index: usize) -> bool {
@@ -4216,6 +4398,7 @@ impl Engine {
         if let Some(irq) = tx {
             self.pend_irq(irq);
         }
+        self.refresh_uart_live();
     }
 
     fn call_link(&self, index: u32, steps: u32, cycles: u32) -> u64 {
@@ -4465,6 +4648,11 @@ impl Engine {
             if shrunk {
                 self.pending_uart_note = Some(index as u32);
             }
+        }
+        match self.devs.get(index) {
+            Some(Dev::Usart(_)) => self.refresh_uart_live(),
+            Some(Dev::Adc(_)) => self.refresh_adc_live(),
+            _ => {}
         }
         value
     }
@@ -5602,6 +5790,7 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
         if is_always_sensitive(first) { ent.flags |= FLAG_SENS; }
         if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { ent.flags |= FLAG_IT; }
         if is_return_candidate(first, has_second, second) { ent.flags |= FLAG_RET; }
+        if insn_writes_sp(first, has_second, second) { ent.flags |= FLAG_SP; }
         if length == 4 && first & 0xFC00 == 0xEC00 { ent.flags |= FLAG_FP; }
         let n = ent.n as usize;
         ent.off[n] = offset as u16;
@@ -5726,6 +5915,57 @@ fn it_span(addr: u32, first: u16, mut read: impl FnMut(u32) -> Option<u16>) -> O
         cursor = cursor.wrapping_add(step);
     }
     Some(cursor)
+}
+
+fn uart_clock_live(uart: &Usart) -> bool {
+    if uart.linked {
+        return true;
+    }
+    if uart.paced {
+        return false;
+    }
+    uart.edge
+        || uart.armed
+        || !uart.rx.is_empty()
+        || (uart.tx_model && !uart.quiet)
+}
+
+/// True when a guest instruction can leave MSP, PSP, or SP unaligned.
+///
+/// Unicorn lets MSR, MOV, PUSH, and arithmetic write SP[1:0]. Hardware
+/// treats those bits as RAZ/WI, so the next block realigns after any of
+/// these encodings. A false positive only costs one extra align.
+fn insn_writes_sp(first: u16, has_second: bool, second: u16) -> bool {
+    if first & 0xFF80 == 0xB000 || first & 0xFF80 == 0xB080 {
+        return true;
+    }
+    if first & 0xFE00 == 0xB400 || first & 0xFE00 == 0xBC00 {
+        return true;
+    }
+    if first & 0xFC00 == 0x4400 {
+        let op = (first >> 8) & 3;
+        if op == 0 || op == 2 {
+            let rd = (first & 7) | ((first >> 4) & 8);
+            return rd == 13;
+        }
+        return false;
+    }
+    if !has_second || first >> 11 < 0x1D {
+        return false;
+    }
+    if first & 0xFFF0 == 0xF380 && second & 0xFF00 == 0x8800 {
+        return matches!(second & 0xFF, 8 | 9 | 10 | 11 | 20);
+    }
+    if first == 0xE92D || first == 0xE8BD {
+        return true;
+    }
+    if first & 0xFE40 == 0xE800 && first & 0xF == 13 {
+        return true;
+    }
+    if (second >> 8) & 0xF == 13 || (second >> 12) & 0xF == 13 {
+        return true;
+    }
+    first & 0xF == 13
 }
 
 fn is_always_sensitive(first: u16) -> bool {
@@ -8936,6 +9176,7 @@ mod tests {
         eng.ext_enabled[28] = 1;
         eng.ext_enabled[18] = 1;
         eng.ext_enabled[37] = 1;
+        eng.refresh_clock_live();
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -9149,10 +9390,151 @@ mod tests {
     #[test]
     fn idle_clocks_skip_snapshot_when_rollback_cannot_run() {
         let mut eng = Engine::new();
-        assert!(!eng.clocks_rollback_needed());
-        eng.save_clocks_for_rollback();
+        assert!(!eng.clocks_rollback_needed(1, 1));
+        eng.save_clocks_for_rollback(1, 1);
         assert!(!eng.clocks_saved);
         eng.systick_nvic = true;
-        assert!(eng.clocks_rollback_needed());
+        assert!(eng.clocks_rollback_needed(1, 1));
+    }
+
+    #[test]
+    fn clock_live_tracks_mmio_enable_disable_and_restore() {
+        let mut eng = clock_fixture();
+        assert!(eng.tim_live.is_empty());
+        assert!(eng.adc_live.is_empty());
+        assert!(eng.uart_live.is_empty() || eng.uart_live.len() == 1);
+
+        arm_clock_fixture(&mut eng);
+        assert_eq!(eng.tim_live, eng.tim_index);
+        assert_eq!(eng.adc_live, eng.adc_index);
+        assert_eq!(eng.uart_live, eng.uart_index);
+
+        let stopped_cnt = match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => tim.cells.get(0x24),
+            _ => panic!("timer"),
+        };
+        assert!(eng.guest_write(0x4000_0000, 4, 0));
+        assert!(eng.tim_live.is_empty());
+        eng.clock_chunk(4, 8);
+        match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => assert_eq!(tim.cells.get(0x24), stopped_cnt),
+            _ => panic!("timer"),
+        }
+
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        assert_eq!(eng.tim_live, eng.tim_index);
+        let before = capture_clock_view(&eng);
+        eng.clock_chunk(2, 4);
+        let after = capture_clock_view(&eng);
+        assert_ne!((after.tim_cnt, after.tim_sr, after.tim_acc), (before.tim_cnt, before.tim_sr, before.tim_acc));
+
+        assert!(eng.guest_write(0x4001_2408, 4, 0));
+        let _ = eng.on_mmio_read(0x4001_244C, 4);
+        eng.refresh_clock_live();
+        assert!(eng.adc_live.is_empty() || matches!(&eng.devs[eng.adc_index[0]], Dev::Adc(adc) if !adc.armed));
+
+        let snap_cells = [
+            JigCell { off: 0, val: 1 },
+            JigCell { off: 0x0C, val: 1 },
+            JigCell { off: 0x24, val: 0 },
+            JigCell { off: 0x28, val: 0 },
+            JigCell { off: 0x2C, val: 3 },
+        ];
+        assert!(eng.set_cells(eng.tim_index[0] as u32, &snap_cells));
+        assert_eq!(eng.tim_live, eng.tim_index);
+        eng.clock_chunk(1, 2);
+        match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => assert!(tim.cells.get(0x24) != 0 || tim.cells.get(0x10) & 1 != 0),
+            _ => panic!("timer"),
+        }
+    }
+
+    #[test]
+    fn clocks_rollback_needed_uses_block_budget() {
+        let mut eng = systick_engine();
+        program_systick(&mut eng, 1_000);
+        eng.clock_chunk(1, 1);
+        match &eng.devs[eng.systick_index.unwrap()] {
+            Dev::SysTick(st) => assert!(st.val > 8, "reload leaves a long countdown"),
+            _ => panic!("systick"),
+        }
+        assert!(!eng.clocks_rollback_needed(4, 4));
+        eng.save_clocks_for_rollback(4, 4);
+        assert!(!eng.clocks_saved);
+
+        if let Dev::SysTick(st) = &mut eng.devs[eng.systick_index.unwrap()] {
+            st.val = 3;
+        }
+        assert!(eng.clocks_rollback_needed(4, 4));
+        eng.save_clocks_for_rollback(4, 4);
+        assert!(eng.clocks_saved);
+        let before = match &eng.devs[eng.systick_index.unwrap()] {
+            Dev::SysTick(st) => st.val,
+            _ => panic!("systick"),
+        };
+        eng.clock_chunk(1, 4);
+        eng.restore_clocks();
+        match &eng.devs[eng.systick_index.unwrap()] {
+            Dev::SysTick(st) => assert_eq!(st.val, before),
+            _ => panic!("systick"),
+        }
+
+        eng.pend_irq(3);
+        eng.ext_enabled[3] = 1;
+        assert!(eng.clocks_rollback_needed(4, 4));
+    }
+
+    #[test]
+    fn consider_block_realigns_stack_after_reset_and_sp_write() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        put_half(&mut fake, 0x1000, 0xBF00);
+        put_half(&mut fake, 0x1002, 0xBF00);
+        put_half(&mut fake, 0x1100, 0xB500);
+        fake.regs[1] = 0x2000_1003;
+        fake.regs[2] = 0x2000_1003;
+        fake.regs[3] = 0x2000_1003;
+        fake.regs[4] = 1 << 24;
+        fake.regs[9] = 0xFFFF_FFFF;
+        fake.regs[11] = 0x10;
+
+        let mut eng = Engine::new();
+        bind_fake(&mut eng, &mut fake);
+        eng.armed = true;
+        eng.hostless = true;
+        assert!(eng.add_rx_range(0x1000, 0x1200));
+        assert!(!eng.consider_block(0x1000, 4));
+        assert_eq!(fake.regs[1] & 3, 0);
+        assert_eq!(fake.regs[2] & 3, 0);
+        assert_eq!(fake.regs[3] & 3, 0);
+
+        fake.regs[1] = 0x2000_1003;
+        fake.regs[2] = 0x2000_1003;
+        fake.regs[3] = 0x2000_1003;
+        eng.stacks_need_align = true;
+        assert!(!eng.consider_block(0x1100, 2));
+        assert_eq!(fake.regs[1] & 3, 0);
+        assert!(eng.stacks_need_align, "PUSH can leave SP unaligned");
+
+        fake.regs[1] = 0x2000_1003;
+        fake.regs[2] = 0x2000_1003;
+        fake.regs[3] = 0x2000_1003;
+        assert!(!eng.consider_block(0x1000, 4));
+        assert_eq!(fake.regs[1] & 3, 0, "the block after PUSH realigns SP");
+        assert!(!eng.stacks_need_align);
+    }
+
+    #[test]
+    fn insn_writes_sp_covers_push_msr_and_add_sp() {
+        assert!(insn_writes_sp(0xB500, false, 0));
+        assert!(insn_writes_sp(0xB080, false, 0));
+        assert!(insn_writes_sp(0x4685, false, 0));
+        assert!(insn_writes_sp(0xF380, true, 0x8808));
+        assert!(insn_writes_sp(0xF380, true, 0x8814));
+        assert!(!insn_writes_sp(0xF380, true, 0x8810));
+        assert!(!insn_writes_sp(0xBF00, false, 0));
+        assert!(!insn_writes_sp(0x4601, false, 0));
     }
 }
