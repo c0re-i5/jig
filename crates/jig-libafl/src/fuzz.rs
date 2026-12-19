@@ -36,15 +36,16 @@ use libafl::inputs::{BytesInput, HasTargetBytes, Input};
 use libafl::monitors::SimpleMonitor;
 use libafl::mutators::havoc_mutations;
 use libafl::mutators::scheduled::HavocScheduledMutator;
-use libafl::mutators::I2SRandReplace;
+use libafl::mutators::{tokens_mutations, I2SRandReplace, Tokens};
 use libafl::observers::{StdCmpObserver, StdMapObserver};
 use libafl::schedulers::QueueScheduler;
 use libafl::stages::{StdMutationalStage, TracingStage};
 use libafl::state::{HasCorpus, StdState};
 use libafl::Evaluator;
+use libafl::HasMetadata;
 use libafl_bolts::ownedref::OwnedRefMut;
 use libafl_bolts::rands::StdRand;
-use libafl_bolts::tuples::tuple_list;
+use libafl_bolts::tuples::{tuple_list, Merge};
 use libafl_bolts::AsSlice;
 
 use crate::campaign::Campaign;
@@ -113,6 +114,9 @@ pub struct FuzzOptions {
     pub machine_name: String,
     pub chip_name: String,
     pub flash_alias: bool,
+    /// Dictionary tokens registered on each worker. Empty leaves havoc unchanged
+    /// apart from the token mutators, which skip when no tokens are present.
+    pub tokens: Vec<Vec<u8>>,
 }
 
 impl FuzzOptions {
@@ -131,6 +135,7 @@ impl FuzzOptions {
             machine_name: String::new(),
             chip_name: String::new(),
             flash_alias: false,
+            tokens: Vec::new(),
         }
     }
 }
@@ -171,6 +176,7 @@ struct Shared {
     stats_every: Duration,
     cmplog: bool,
     protocol: ProtocolMode,
+    tokens: Vec<Vec<u8>>,
 }
 
 fn map_counts() -> Result<*mut SharedMem, String> {
@@ -230,6 +236,7 @@ pub fn run(
     let protocol = resolve_protocol(opts.protocol, yaml, &inputs);
     println!("protocol: {}", protocol.as_str());
     println!("cmplog: {}", if opts.cmplog { "on" } else { "off" });
+    println!("dict_tokens: {}", opts.tokens.len());
     let started = Instant::now();
     let limit = opts
         .iters
@@ -252,6 +259,7 @@ pub fn run(
         stats_every: opts.stats_every,
         cmplog: opts.cmplog,
         protocol,
+        tokens: opts.tokens.clone(),
     };
     // Flush stdio before forking so buffered parent output is not duplicated
     // in children. Every child inherits the already-booted Campaign (snapshot
@@ -400,6 +408,13 @@ fn worker(
         &mut objective,
     )
     .map_err(|err| err.to_string())?;
+    if !shared.tokens.is_empty() {
+        let mut tokens = Tokens::new();
+        for token in &shared.tokens {
+            tokens.add_token(token);
+        }
+        state.add_metadata(tokens);
+    }
     let mut mgr = SimpleEventManager::new(SimpleMonitor::new(|line| {
         if std::env::var_os("JIG_LIBAFL_VERBOSE").is_some() {
             println!("{line}");
@@ -457,7 +472,7 @@ fn worker(
                 TracingStage::new(tracer),
                 StdMutationalStage::new(RepairingMutator::new(I2SRandReplace::new(), protocol)),
                 StdMutationalStage::new(RepairingMutator::new(
-                    HavocScheduledMutator::new(havoc_mutations()),
+                    HavocScheduledMutator::new(havoc_mutations().merge(tokens_mutations())),
                     protocol,
                 )),
                 StdMutationalStage::new(ProtocolMutator::new(protocol)),
@@ -480,7 +495,9 @@ fn worker(
             let mut stages = tuple_list!(
                 TracingStage::new(tracer),
                 StdMutationalStage::new(I2SRandReplace::new()),
-                StdMutationalStage::new(HavocScheduledMutator::new(havoc_mutations()))
+                StdMutationalStage::new(HavocScheduledMutator::new(
+                    havoc_mutations().merge(tokens_mutations()),
+                ))
             );
             Round {
                 id,
@@ -501,7 +518,7 @@ fn worker(
         let protocol = shared.protocol;
         let mut stages = tuple_list!(
             StdMutationalStage::new(RepairingMutator::new(
-                HavocScheduledMutator::new(havoc_mutations()),
+                HavocScheduledMutator::new(havoc_mutations().merge(tokens_mutations())),
                 protocol,
             )),
             StdMutationalStage::new(ProtocolMutator::new(protocol)),
@@ -522,7 +539,7 @@ fn worker(
         .run(&mut stages)?;
     } else {
         let mut stages = tuple_list!(StdMutationalStage::new(HavocScheduledMutator::new(
-            havoc_mutations(),
+            havoc_mutations().merge(tokens_mutations()),
         )));
         Round {
             id,
@@ -1247,6 +1264,7 @@ fn target_meta(
         iters: opts.iters,
         seconds: opts.seconds,
         map_size: MAP_SIZE as u64,
+        dict_tokens: opts.tokens.len(),
     }
 }
 
@@ -1260,6 +1278,59 @@ fn edge_count(map: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_register_and_mutators_run_cleanly() {
+        use libafl::corpus::InMemoryCorpus;
+        use libafl::feedbacks::{CrashFeedback, MaxMapFeedback};
+        use libafl::inputs::BytesInput;
+        use libafl::mutators::{MutationResult, Mutator, TokenInsert, TokenReplace};
+        use libafl::observers::StdMapObserver;
+        use libafl::state::StdState;
+        use libafl::HasMetadata;
+        use libafl_bolts::rands::StdRand;
+
+        let mut map = [0u8; 64];
+        let observer = unsafe { StdMapObserver::from_mut_ptr("edges", map.as_mut_ptr(), 64) };
+        let mut feedback = MaxMapFeedback::new(&observer);
+        let mut objective = CrashFeedback::new();
+        let mut state = StdState::new(
+            StdRand::with_seed(7),
+            InMemoryCorpus::<BytesInput>::new(),
+            InMemoryCorpus::new(),
+            &mut feedback,
+            &mut objective,
+        )
+        .expect("state");
+        let mut tokens = Tokens::new();
+        tokens.add_token(&b"PING".to_vec());
+        tokens.add_token(&b"PONG".to_vec());
+        state.add_metadata(tokens);
+        let stored = state.metadata_map().get::<Tokens>().expect("tokens");
+        assert_eq!(stored.len(), 2);
+        assert!(stored.tokens().iter().any(|token| token == b"PING"));
+
+        let mut insert = TokenInsert::new();
+        let mut replace = TokenReplace::new();
+        let mut saw_token = false;
+        for _ in 0..32 {
+            let mut input = BytesInput::new(b"xxxx".to_vec());
+            let inserted = insert.mutate(&mut state, &mut input).expect("insert");
+            assert_eq!(inserted, MutationResult::Mutated);
+            let replaced = replace.mutate(&mut state, &mut input).expect("replace");
+            assert_eq!(replaced, MutationResult::Mutated);
+            let bytes = input.target_bytes();
+            let slice = bytes.as_slice();
+            if slice
+                .windows(4)
+                .any(|window| window == b"PING" || window == b"PONG")
+            {
+                saw_token = true;
+                break;
+            }
+        }
+        assert!(saw_token, "token mutators never wrote a registered token");
+    }
 
     #[test]
     fn merge_map_slice_gates_on_global_growth() {
@@ -1295,16 +1366,20 @@ mod tests {
         let mut sync = SyncState::new(0);
         let t0 = sync.last_sync;
 
-        collect_fresh_paths(&dir, &mut seen, &mut sync, 1, t0 + Duration::from_millis(100))
-            .expect("sync");
+        collect_fresh_paths(
+            &dir,
+            &mut seen,
+            &mut sync,
+            1,
+            t0 + Duration::from_millis(100),
+        )
+        .expect("sync");
         assert!(sync.pending.is_empty());
 
-        collect_fresh_paths(&dir, &mut seen, &mut sync, 0, t0 + SYNC_INTERVAL)
-            .expect("sync");
+        collect_fresh_paths(&dir, &mut seen, &mut sync, 0, t0 + SYNC_INTERVAL).expect("sync");
         assert!(sync.pending.is_empty());
 
-        collect_fresh_paths(&dir, &mut seen, &mut sync, 1, t0 + SYNC_INTERVAL * 2)
-            .expect("sync");
+        collect_fresh_paths(&dir, &mut seen, &mut sync, 1, t0 + SYNC_INTERVAL * 2).expect("sync");
         assert_eq!(sync.pending.len(), 1);
         assert_eq!(sync.last_gen, 1);
         assert!(seen.contains(&name1));

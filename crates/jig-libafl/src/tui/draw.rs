@@ -104,8 +104,13 @@ fn draw_boot(frame: &mut Frame, area: Rect, view: &View, boxed: bool) {
     let meta = &view.meta;
     let alias = if meta.flash_alias { "on" } else { "off" };
     let cmplog = if meta.cmplog { "on" } else { "off" };
+    let dict = if meta.dict_tokens == 0 {
+        String::new()
+    } else {
+        format!("  dict {}", meta.dict_tokens)
+    };
     let text = format!(
-        "{}  {}  pc {:08x}  alias {alias}  boot {:.1}ms  {} insns  fb {}  slow {}  {}  cmplog {cmplog}  {}",
+        "{}  {}  pc {:08x}  alias {alias}  boot {:.1}ms  {} insns  fb {}  slow {}  {}  cmplog {cmplog}{dict}  {}",
         meta.protocol,
         if meta.chip.is_empty() { "cortex-m" } else { meta.chip.as_str() },
         meta.checkpoint_pc,
@@ -954,6 +959,7 @@ mod tests {
                 iters: Some(50_000),
                 seconds: Some(600),
                 map_size: 65_536,
+                dict_tokens: 0,
             },
             elapsed: Duration::from_secs(62),
             execs: 125_000,

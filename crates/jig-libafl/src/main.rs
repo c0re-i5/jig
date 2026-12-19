@@ -17,7 +17,12 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let which = args
             .iter()
-            .find(|arg| matches!(arg.as_str(), "replay" | "fuzz" | "frontier" | "triage" | "inspect" | "init" | "probe"))
+            .find(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "replay" | "fuzz" | "frontier" | "triage" | "inspect" | "init" | "probe"
+                )
+            })
             .map(|arg| arg.as_str());
         print!("{}", usage(which));
         return ExitCode::SUCCESS;
@@ -93,6 +98,8 @@ fn drive(args: &[String]) -> Result<(), String> {
     let mut tui = false;
     let mut protocol = jig_libafl::protocol::ProtocolMode::Auto;
     let mut idle_instructions: Option<u64> = None;
+    let mut dict: Option<PathBuf> = None;
+    let mut auto_dict: Option<bool> = None;
     let mut verify = false;
     let mut index = 0;
     if let Some(first) = args.first() {
@@ -191,6 +198,18 @@ fn drive(args: &[String]) -> Result<(), String> {
                 );
                 index += 2;
             }
+            "--dict" => {
+                dict = Some(PathBuf::from(next()?));
+                index += 2;
+            }
+            "--auto-dict" => {
+                auto_dict = Some(true);
+                index += 1;
+            }
+            "--no-auto-dict" => {
+                auto_dict = Some(false);
+                index += 1;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -255,6 +274,25 @@ fn drive(args: &[String]) -> Result<(), String> {
     options.machine_name = cfg.name.clone();
     options.chip_name = cfg.chip.clone().unwrap_or_default();
     options.flash_alias = cfg.memory.iter().any(|region| region.name == "flash_alias");
+    let yaml_auto = cfg.fuzz.as_ref().map(|fuzz| fuzz.auto_dict).unwrap_or(true);
+    let auto = auto_dict.unwrap_or(yaml_auto);
+    let dict_path = if let Some(path) = dict {
+        Some(path)
+    } else {
+        cfg.fuzz
+            .as_ref()
+            .and_then(|fuzz| fuzz.dictionary.as_ref())
+            .map(|raw| {
+                let path = PathBuf::from(raw);
+                if path.is_absolute() {
+                    path
+                } else {
+                    config_path.parent().unwrap_or(Path::new(".")).join(path)
+                }
+            })
+    };
+    options.tokens =
+        jig_libafl::dict::collect_tokens(&image, cfg.load_base, dict_path.as_deref(), auto)?;
     options.reboot = Some((cfg, image));
     let summary = jig_libafl::fuzz::run(campaign, &bodies, &out, &options)?;
     println!("execs: {}", summary.execs);
@@ -269,6 +307,7 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("protocol: {}", summary.protocol.as_str());
     println!("cmplog: {}", if summary.cmplog { "on" } else { "off" });
     println!("cmplog_entries: {}", summary.cmplog_entries);
+    println!("dict_tokens: {}", options.tokens.len());
     Ok(())
 }
 
@@ -444,10 +483,15 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 fn parse_hex_u32(text: &str, flag: &str) -> Result<u32, String> {
     let trimmed = text.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u32::from_str_radix(hex, 16).map_err(|_| format!("{flag} must be a valid hex u32"))
     } else {
-        trimmed.parse::<u32>().map_err(|_| format!("{flag} must be a valid integer or 0x... hex"))
+        trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("{flag} must be a valid integer or 0x... hex"))
     }
 }
 
@@ -548,6 +592,7 @@ fn probe_cli(args: &[String]) -> Result<(), String> {
     let mut chip: Option<String> = None;
     let mut base: Option<u32> = None;
     let mut max_instructions = jig_libafl::probe::DEFAULT_MAX_INSTRUCTIONS;
+    let mut idle_instructions: Option<u64> = None;
     let mut json = false;
     let mut index = 0;
     while index < args.len() {
@@ -584,6 +629,14 @@ fn probe_cli(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "--max-instructions must be an integer".to_string())?;
                 index += 2;
             }
+            "--idle-instructions" => {
+                idle_instructions = Some(
+                    next()?
+                        .parse()
+                        .map_err(|_| "--idle-instructions must be an integer".to_string())?,
+                );
+                index += 2;
+            }
             "--json" => {
                 json = true;
                 index += 1;
@@ -601,6 +654,7 @@ fn probe_cli(args: &[String]) -> Result<(), String> {
         max_instructions,
         chip_override: chip,
         base_override: base,
+        idle_instructions,
         ..Default::default()
     };
     let report = jig_libafl::probe::run_probe(&raw, cfg.as_ref(), &opts)?;
@@ -656,6 +710,11 @@ jig-libafl fuzz --config <yaml> --firmware <image> --seeds <dir> --out <dir> [op
                       ctrl-c stops the run and prints the usual summary.
                       When stdout is not a terminal, fuzzing continues with
                       the --stats-secs lines
+  --dict <path>       AFL/libFuzzer dictionary. Overrides fuzz.dictionary
+  --auto-dict         extract tokens from the loaded image (default)
+  --no-auto-dict      skip automatic token extraction
+  --idle-instructions <N>
+                      per-exec idle limit. 0 clears it
 ";
     let frontier = "\
 jig-libafl frontier --config <yaml> [--firmware <image>] --corpus <dir> [--top N]
@@ -691,10 +750,13 @@ jig-libafl init --firmware <image> [--out <yaml>] [--chip <profile>] [--base <he
   Generate a starter YAML config from static firmware inspection.
 ";
     let probe = "\
-jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <profile>] [--max-instructions <N>] [--json]
+jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <profile>] [--max-instructions <N>] [--idle-instructions <N>] [--json]
 
   Boot on 1 core, watch all UARTs and USB OTG CDC enumeration, select the
   active input channel and checkpoint, or print stall diagnostics.
+  --idle-instructions <N>
+                  idle window written into a ready YAML config (default 10000).
+                  0 disables the recommendation
 ";
     match which {
         Some("replay") => format!("Usage:\n{replay}"),
@@ -704,7 +766,9 @@ jig-libafl probe --firmware <image> [--config <yaml>] [--out <yaml>] [--chip <pr
         Some("inspect") => format!("Usage:\n{inspect}"),
         Some("init") => format!("Usage:\n{init}"),
         Some("probe") => format!("Usage:\n{probe}"),
-        _ => format!("Usage:\n{smoke}\n{inspect}\n{init}\n{probe}\n{replay}\n{fuzz}\n{frontier}\n{triage}"),
+        _ => format!(
+            "Usage:\n{smoke}\n{inspect}\n{init}\n{probe}\n{replay}\n{fuzz}\n{frontier}\n{triage}"
+        ),
     }
 }
 

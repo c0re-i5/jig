@@ -105,6 +105,8 @@ const FUZZ_KEYS: &[&str] = &[
     "exec",
     "hang_on_limit",
     "protocol",
+    "dictionary",
+    "auto_dict",
 ];
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
@@ -252,6 +254,10 @@ pub struct FuzzConfig {
     /// Byte returned after the testcase is exhausted. `None` keeps the
     /// device default (`0xFF` for I2C, the SPI `miso` byte).
     pub bus_fallback: Option<u32>,
+    /// Optional AFL/libFuzzer dictionary path. CLI `--dict` overrides this.
+    pub dictionary: Option<String>,
+    /// Extract tokens from the loaded image. Defaults to true.
+    pub auto_dict: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1925,6 +1931,12 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
             return Err("fuzz.protocol must be auto, none, fx3u, or modbus-rtu".into());
         }
     };
+    let dictionary = match raw.get("dictionary") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(_) => return Err("fuzz.dictionary must be a path".into()),
+    };
+    let auto_dict = bool_key(&raw, "auto_dict", true, "fuzz.auto_dict")?;
     let timeout_ms = exec.timeout_ms.unwrap_or(run.timeout_ms);
     let max_instructions = exec.max_instructions.unwrap_or(run.max_instructions);
     if timeout_ms == 0 && max_instructions == 0 {
@@ -1954,6 +1966,8 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         bus_name: bus.name,
         bus_max: bus.max_size,
         bus_fallback: bus.fallback,
+        dictionary,
+        auto_dict,
     })
 }
 
@@ -2236,8 +2250,11 @@ fn parse_exec(value: Option<&Value>, mode: &str) -> Result<ExecParts, String> {
     };
     let idle = match raw.get("idle_instructions") {
         Some(item) if !item.is_null() => {
-            if !matches!(mode, "uart" | "usb_cdc") {
-                return Err("fuzz.exec.idle_instructions requires fuzz.mode uart or usb_cdc".into());
+            if !matches!(mode, "uart" | "usb_cdc" | "i2c" | "spi") {
+                return Err(
+                    "fuzz.exec.idle_instructions requires fuzz.mode uart, usb_cdc, i2c, or spi"
+                        .into(),
+                );
             }
             let number = parse_i64(item, "fuzz.exec.idle_instructions")?;
             if number < 0 {
@@ -3478,6 +3495,61 @@ fuzz:
         let yaml_off = yaml_on.replace("idle_instructions: 7000", "idle_instructions: 0");
         let cfg_off = parse_config(serde_yaml::from_str(&yaml_off).expect("yaml")).expect("usb_cdc idle 0");
         assert_eq!(cfg_off.fuzz.as_ref().unwrap().exec_idle, None);
+    }
+
+    #[test]
+    fn i2c_and_spi_accept_exec_idle_instructions_and_zero_disables() {
+        let yaml_on = r#"
+name: bus-idle
+arch: cortex-m
+chip: stm32f407
+fuzz:
+  mode: i2c
+  exec: {max_instructions: 5000, idle_instructions: 7000}
+devices:
+  - {name: sensor, kind: i2c, peripheral: i2c1, address: 0x50}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(yaml_on).expect("yaml")).expect("i2c idle");
+        assert_eq!(cfg.fuzz.as_ref().unwrap().exec_idle, Some(7000));
+        let yaml_off = yaml_on.replace("idle_instructions: 7000", "idle_instructions: 0");
+        let cfg_off = parse_config(serde_yaml::from_str(&yaml_off).expect("yaml")).expect("i2c idle 0");
+        assert_eq!(cfg_off.fuzz.as_ref().unwrap().exec_idle, None);
+
+        let spi = r#"
+name: bus-idle
+arch: cortex-m
+chip: stm32f407
+fuzz:
+  mode: spi
+  exec: {max_instructions: 5000, idle_instructions: 7000}
+devices:
+  - {name: bus, kind: spi, peripheral: spi1, miso: 0xFF}
+"#;
+        let cfg = parse_config(serde_yaml::from_str(spi).expect("yaml")).expect("spi idle");
+        assert_eq!(cfg.fuzz.as_ref().unwrap().exec_idle, Some(7000));
+        assert!(cfg.fuzz.as_ref().unwrap().auto_dict);
+        let omitted = spi.replace(", idle_instructions: 7000", "");
+        let cfg_omit = parse_config(serde_yaml::from_str(&omitted).expect("yaml")).expect("omit idle");
+        assert_eq!(cfg_omit.fuzz.as_ref().unwrap().exec_idle, None);
+    }
+
+    #[test]
+    fn fuzz_dictionary_and_auto_dict_parse_from_yaml() {
+        let yaml = r#"
+name: dict
+arch: cortex-m
+chip: stm32f407
+fuzz:
+  mode: uart
+  uart: {max_size: 16}
+  dictionary: tokens.dict
+  auto_dict: false
+"#;
+        let cfg = parse_config(serde_yaml::from_str(yaml).expect("yaml")).expect("dict yaml");
+        let fuzz = cfg.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.dictionary.as_deref(), Some("tokens.dict"));
+        assert!(!fuzz.auto_dict);
+        assert_eq!(fuzz.exec_idle, None);
     }
 
     #[test]

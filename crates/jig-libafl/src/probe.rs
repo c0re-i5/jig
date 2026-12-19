@@ -12,6 +12,8 @@ use crate::config::{parse_config, MachineConfig};
 use crate::firmware::{generate_init_yaml, inspect_firmware, label_peripheral, InspectReport};
 
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 30_000_000;
+/// Idle window written into a ready probe YAML. Override with `--idle-instructions`.
+pub const DEFAULT_IDLE_INSTRUCTIONS: u64 = 10_000;
 const CHUNK_INSTRUCTIONS: u64 = 250_000;
 const UART_QUIET_SETTLE: u64 = 1_500_000;
 const UART_RX_QUIET_SETTLE: u64 = 2_000_000;
@@ -24,6 +26,8 @@ pub struct ProbeOptions {
     pub timeout_ms: u64,
     pub chip_override: Option<String>,
     pub base_override: Option<u32>,
+    /// `None` writes [`DEFAULT_IDLE_INSTRUCTIONS`]. `Some(0)` disables idle.
+    pub idle_instructions: Option<u64>,
 }
 
 impl Default for ProbeOptions {
@@ -33,6 +37,7 @@ impl Default for ProbeOptions {
             timeout_ms: 5_000,
             chip_override: None,
             base_override: None,
+            idle_instructions: None,
         }
     }
 }
@@ -77,6 +82,7 @@ pub struct ProbeReport {
     pub active_channel: Option<ActiveChannel>,
     pub uart_activity: Vec<UartActivity>,
     pub recommended_checkpoint: Option<u64>,
+    pub recommended_idle: u64,
     pub fault_detail: Option<String>,
     pub fault_pc: Option<u32>,
     pub fallbacks: Vec<u32>,
@@ -280,6 +286,9 @@ pub fn run_probe(
         active_channel,
         uart_activity,
         recommended_checkpoint,
+        recommended_idle: opts
+            .idle_instructions
+            .unwrap_or(DEFAULT_IDLE_INSTRUCTIONS),
         fault_detail,
         fault_pc,
         fallbacks,
@@ -320,6 +329,7 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let _ = writeln!(yaml, "    instructions: {ckpt}");
     let _ = writeln!(yaml, "  exec:");
     let _ = writeln!(yaml, "    max_instructions: 200000");
+    let _ = writeln!(yaml, "    idle_instructions: {}", report.recommended_idle);
     let _ = writeln!(yaml, "  hang_on_limit: false");
     Ok(yaml)
 }
@@ -696,6 +706,16 @@ mod tests {
             parsed.fuzz.as_ref().unwrap().uart_name.as_deref(),
             Some("usart1")
         );
+        assert_eq!(
+            parsed.fuzz.as_ref().unwrap().exec_idle,
+            Some(DEFAULT_IDLE_INSTRUCTIONS)
+        );
+        let mut disabled = report.clone();
+        disabled.recommended_idle = 0;
+        let yaml_off = generate_probe_yaml(&disabled, "synth-uart").expect("probe yaml off");
+        let parsed_off =
+            parse_config(serde_yaml::from_str(&yaml_off).unwrap()).expect("parse probe yaml off");
+        assert_eq!(parsed_off.fuzz.as_ref().unwrap().exec_idle, None);
     }
 
     #[test]
@@ -880,6 +900,10 @@ mod tests {
         assert_eq!(
             parsed.fuzz.as_ref().unwrap().uart_name.as_deref(),
             Some("usart2")
+        );
+        assert_eq!(
+            parsed.fuzz.as_ref().unwrap().exec_idle,
+            Some(DEFAULT_IDLE_INSTRUCTIONS)
         );
     }
 }
