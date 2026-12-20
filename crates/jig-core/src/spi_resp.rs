@@ -11,6 +11,8 @@
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpiResponderSpec {
     /// `(cmd & read_mask) == read_mask` starts a register read. `0` disables.
+    /// When both masks are set, the mask with more bits is checked first so a
+    /// write mask that is a superset of the read mask is not classified as a read.
     pub read_mask: u8,
     /// `(cmd & write_mask) == write_mask` starts a register write. `0` means
     /// "not a read" when `read_mask` is set, otherwise writes are off.
@@ -124,8 +126,7 @@ impl SpiResponder {
             }
             return Some(first);
         }
-        let read = self.is_read(mosi);
-        let write = self.is_write(mosi, read);
+        let (read, write) = self.classify(mosi);
         if !read && !write {
             return self.spec.fallback;
         }
@@ -175,6 +176,35 @@ impl SpiResponder {
             }
         };
         Some(miso)
+    }
+
+    fn classify(&self, cmd: u8) -> (bool, bool) {
+        let read_mask = self.spec.read_mask;
+        let write_mask = self.spec.write_mask;
+        if read_mask != 0 && write_mask != 0 {
+            let read_hit = cmd & read_mask == read_mask;
+            let write_hit = cmd & write_mask == write_mask;
+            // A write mask with more bits is the more specific opcode. Checking
+            // it first keeps `read_mask: 0x80` from swallowing `write_mask: 0xC0`.
+            if write_mask.count_ones() > read_mask.count_ones() {
+                if write_hit {
+                    return (false, true);
+                }
+                if read_hit {
+                    return (true, false);
+                }
+            } else {
+                if read_hit {
+                    return (true, false);
+                }
+                if write_hit {
+                    return (false, true);
+                }
+            }
+            return (false, false);
+        }
+        let read = self.is_read(cmd);
+        (read, self.is_write(cmd, read))
     }
 
     fn is_read(&self, cmd: u8) -> bool {
@@ -343,6 +373,65 @@ mod tests {
         resp.reset();
         assert_eq!(resp.transfer(0x8F), Some(0));
         assert_eq!(resp.transfer(0x00), Some(0x11));
+    }
+
+    #[test]
+    fn overlapping_write_mask_wins_over_read_mask() {
+        let mut resp = SpiResponder::new(SpiResponderSpec {
+            read_mask: 0x80,
+            write_mask: 0xC0,
+            addr_mask: 0x3F,
+            frame: 2,
+            echo: false,
+            regs: Vec::new(),
+            forward: vec![(0x02, 0x01)],
+            map: Vec::new(),
+            fallback: None,
+        });
+        assert_eq!(resp.transfer(0xC2), Some(0), "write command");
+        assert_eq!(resp.transfer(0x08), Some(0), "write payload");
+        assert_eq!(resp.regs[0x02], 0x08, "stored at the addressed register");
+        assert_eq!(resp.regs[0x01], 0x08, "forwarded into the sibling register");
+        assert_eq!(resp.transfer(0x81), Some(0), "read command");
+        assert_eq!(resp.transfer(0x00), Some(0x08), "forwarded value");
+    }
+
+    #[test]
+    fn single_mask_and_zero_mask_keep_legacy_classification() {
+        let mut read_only = SpiResponder::new(regs_spec());
+        assert_eq!(read_only.transfer(0x0F), Some(0), "non-read is a write");
+        assert_eq!(read_only.transfer(0x5A), Some(0x5A));
+        assert_eq!(read_only.transfer(0x8F), Some(0));
+        assert_eq!(read_only.transfer(0x00), Some(0x5A));
+
+        let mut write_only = SpiResponder::new(SpiResponderSpec {
+            read_mask: 0,
+            write_mask: 0xC0,
+            addr_mask: 0x3F,
+            frame: 2,
+            echo: true,
+            regs: Vec::new(),
+            forward: Vec::new(),
+            map: Vec::new(),
+            fallback: None,
+        });
+        assert_eq!(write_only.transfer(0xC2), Some(0));
+        assert_eq!(write_only.transfer(0x11), Some(0x11));
+        assert_eq!(write_only.transfer(0x81), None, "read_mask clear, unmatched");
+
+        let mut neither = SpiResponder::new(SpiResponderSpec {
+            read_mask: 0,
+            write_mask: 0,
+            addr_mask: 0x3F,
+            frame: 2,
+            echo: false,
+            regs: vec![(0x02, 0x44)],
+            forward: Vec::new(),
+            map: Vec::new(),
+            fallback: Some(0xA5),
+        });
+        assert_eq!(neither.transfer(0xC2), Some(0xA5));
+        assert_eq!(neither.transfer(0x81), Some(0xA5));
     }
 
     #[test]
