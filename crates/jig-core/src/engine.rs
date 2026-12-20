@@ -610,6 +610,12 @@ pub struct Engine {
     pub reset_request: u32,
     fault: bool,
     it_end: u32,
+    /// Address of the `IT` that opened the active span. Zero when none is tracked.
+    it_start: u32,
+    /// `IT` `firstcond` (xPSR condition code) for the active span.
+    it_firstcond: u8,
+    /// `IT` `mask` nibble for the active span.
+    it_mask: u8,
     cycle_acc: u64,
     edge_prev: u32,
     pub cov: Option<*mut u8>,
@@ -783,6 +789,9 @@ impl Engine {
             reset_request: 0,
             fault: false,
             it_end: 0,
+            it_start: 0,
+            it_firstcond: 0,
+            it_mask: 0,
             cycle_acc: 0,
             edge_prev: 0,
             cov: None,
@@ -1274,7 +1283,7 @@ impl Engine {
     /// Clear transient CPU execution state for a Cortex-M soft reset.
     pub fn reset_soft_cpu_state(&mut self) {
         self.reset_request = 0;
-        self.it_end = 0;
+        self.clear_it_block();
         self.in_handler = false;
         self.fault = false;
         self.fault_text.clear();
@@ -1360,6 +1369,11 @@ impl Engine {
 
     fn svc_nopped(&self, imm: u32) -> bool {
         imm < 256 && self.svc_nop[(imm / 64) as usize] & (1u64 << (imm % 64)) != 0
+    }
+
+    fn thread_mode(&self) -> bool {
+        let ipsr = self.r32(self.reg_xpsr).unwrap_or(0) & 0x1FF;
+        ipsr == 0 && !self.in_handler
     }
 
 
@@ -1948,6 +1962,9 @@ impl Engine {
         self.reset_request = cpu.reset_request;
         self.fault = cpu.fault != 0;
         self.it_end = cpu.it_end;
+        self.it_start = 0;
+        self.it_firstcond = 0;
+        self.it_mask = 0;
     }
 
     pub fn set_uart_notify(&mut self, enabled: bool) {
@@ -2054,7 +2071,7 @@ impl Engine {
         }
         let it_expired = self.it_end != 0 && addr >= self.it_end;
         if it_expired {
-            self.it_end = 0;
+            self.clear_it_block();
         }
         if self.reset_request != 0 {
             if self.reset_request == 1 && self.soft_resets_used < self.soft_reset_limit {
@@ -2100,14 +2117,10 @@ impl Engine {
                     return;
                 }
             }
-            if half == Some(0xDF3F) {
-                if let Some(handler) = self.read_u32(self.vtor.wrapping_add(11 * 4)) {
-                    if self.read_u16(handler & !1) == Some(0xE7FE) {
-                        let _ = self.w_gpr(0, 0);
-                        self.disarm_step();
-                        return;
-                    }
-                }
+            if half == Some(0xDF3F) && self.thread_mode() {
+                let _ = self.w_gpr(0, 0);
+                self.disarm_step();
+                return;
             }
             if self.try_enter(11, pc) || self.try_enter(3, pc) {
                 self.disarm_step();
@@ -3028,7 +3041,7 @@ impl Engine {
             return;
         }
         if self.hostless && self.it_end != 0 && addr >= self.it_end {
-            self.it_end = 0;
+            self.clear_it_block();
         }
         let inside_it = self.hostless && self.it_end != 0 && addr < self.it_end;
         if self.reset_request != 0 || (self.it_end != 0 && !self.hostless) {
@@ -3176,12 +3189,15 @@ impl Engine {
         }
         if self.hostless && !inside_it {
             if let Some(end) = it_span(addr, half, |pc| self.read_u16(pc)) {
-                self.it_end = end;
+                self.arm_it_block(addr, half, end);
             }
         }
         self.sync_due_links();
         match self.consume_return(addr) {
             ReturnAction::Taken => {
+                if self.it_end != 0 {
+                    self.clear_it_block();
+                }
                 self.disarm_step();
                 return;
             }
@@ -3317,7 +3333,7 @@ impl Engine {
         self.active[exc as usize] = 1;
         self.clear_exc_pending(exc);
         self.refresh_handler();
-        self.it_end = 0;
+        self.clear_it_block();
         self.shadow_live = true;
         self.exc_entries += 1;
         self.stacks_need_align = true;
@@ -3326,6 +3342,12 @@ impl Engine {
     }
 
     fn consume_return(&mut self, addr: u32) -> ReturnAction {
+        // A failed IT predicate must not intercept EXC_RETURN: Unicorn skips
+        // the instruction, and treating it as a return would clobber LR/PC.
+        let predicated = self.it_predicate_at(addr);
+        if predicated == Some(false) {
+            return ReturnAction::None;
+        }
         let Some(first) = self.read_u16(addr) else { return ReturnAction::None };
         let wide = first & 0xFFD0 == 0xE890;
         let second = if wide {
@@ -3370,6 +3392,11 @@ impl Engine {
         if let Some(reason) = exc_return_error(peek.value, self.fpu) {
             self.fail_return(&reason);
             return ReturnAction::Taken;
+        }
+        if predicated == Some(true) {
+            // Drop the handler ITSTATE before the return redirect so Unicorn
+            // does not keep predicating instructions after the restored PC.
+            self.clear_itstate();
         }
         if !self.exception_return(peek.value, peek.pop.as_ref()) {
             return ReturnAction::Fallback;
@@ -3939,17 +3966,6 @@ impl Engine {
         )
     }
 
-    fn counter_timer_alarm_write(&self, addr: u32) -> bool {
-        let Some(index) = self.find_dev(addr) else {
-            return false;
-        };
-        let Dev::Tim(tim) = &self.devs[index] else {
-            return false;
-        };
-        let offset = addr.wrapping_sub(tim.base);
-        offset == 0x0C || (0x34..=0x40).contains(&offset)
-    }
-
     fn counter_poll_key(&self, addr: u32) -> Option<u32> {
         if addr == 0xE000_E010 || addr == 0xE000_E018 {
             return Some(0xE000_E010);
@@ -3985,16 +4001,21 @@ impl Engine {
             let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
             let mut ticks = ticks;
             let dier = tim.cells.get(0x0C);
-            let cnt = tim.cells.get(0x24);
+            let mask = tim_width_mask(tim.bits32);
+            let arr = tim.cells.get(0x2C) & mask;
+            let mut cnt = tim.cells.get(0x24) & mask;
+            if cnt > arr {
+                cnt = 0;
+            }
             for channel in 0..4 {
                 if dier & (1 << (channel + 1)) == 0 {
                     continue;
                 }
-                let ccr = tim.ccr[channel];
-                if ccr > cnt {
-                    ticks = ticks.min(ccr - cnt);
-                } else {
-                    ticks = 0;
+                let ccr = tim.ccr[channel] & mask;
+                if let Some(need) = ticks_until_ccr(cnt as u64, ccr as u64, arr as u64) {
+                    if need < ticks as u64 {
+                        ticks = need as u32;
+                    }
                 }
             }
             (cpu_hz.max(1), tim_hz.max(1), div.max(1), ticks)
@@ -4020,7 +4041,7 @@ impl Engine {
         if self.delegate {
             return Effect::Fallback;
         }
-        if self.counter_io_addr(addr) || self.counter_timer_alarm_write(addr) {
+        if self.counter_io_addr(addr) {
             self.counter_polls = 0;
             self.counter_poll_addr = 0;
         }
@@ -4105,7 +4126,7 @@ impl Engine {
     fn expire_it(&mut self, addr: u32) {
         let addr = addr & !1;
         if self.it_end != 0 && addr >= self.it_end {
-            self.it_end = 0;
+            self.clear_it_block();
         }
     }
 
@@ -4122,9 +4143,73 @@ impl Engine {
         if self.it_end == 0 {
             if let Some(end) = enclosing_it_end(addr, |pc| self.read_u16(pc)) {
                 self.it_end = end;
+                self.recover_it_block(addr);
             }
         }
         self.it_end != 0 && addr < self.it_end
+    }
+
+    fn clear_it_block(&mut self) {
+        self.it_end = 0;
+        self.it_start = 0;
+        self.it_firstcond = 0;
+        self.it_mask = 0;
+    }
+
+    fn arm_it_block(&mut self, addr: u32, first: u16, end: u32) {
+        self.it_end = end;
+        self.it_start = addr & !1;
+        self.it_firstcond = ((first >> 4) & 0xF) as u8;
+        self.it_mask = (first & 0xF) as u8;
+    }
+
+    fn recover_it_block(&mut self, addr: u32) {
+        let addr = addr & !1;
+        let mut back = 2u32;
+        while back <= 18 && back <= addr {
+            let it_addr = addr - back;
+            back += 2;
+            let Some(half) = self.read_u16(it_addr) else { continue };
+            if it_addr >= 2 && self.read_u16(it_addr - 2).is_some_and(|prev| (prev >> 11) >= 0x1D) {
+                continue;
+            }
+            if half & 0xFF00 != 0xBF00 || half & 0xF == 0 {
+                continue;
+            }
+            if it_covers(it_addr, addr, |pc| self.read_u16(pc)).is_some() {
+                if let Some(end) = it_span(it_addr, half, |pc| self.read_u16(pc)) {
+                    self.arm_it_block(it_addr, half, end);
+                }
+                return;
+            }
+        }
+    }
+
+    /// `Some(false)` when `addr` sits in an active `IT` block and NZCV fails
+    /// that slot's predicate. `Some(true)` when the predicate holds. `None`
+    /// when `addr` is not a predicated instruction.
+    fn it_predicate_at(&mut self, addr: u32) -> Option<bool> {
+        let addr = addr & !1;
+        if self.it_end != 0 && addr >= self.it_end {
+            self.clear_it_block();
+        }
+        let inside = (self.it_end != 0 && addr < self.it_end)
+            || enclosing_it_end(addr, |pc| self.read_u16(pc)).is_some();
+        if !inside {
+            return None;
+        }
+        if self.it_mask == 0 || self.it_start == 0 {
+            self.recover_it_block(addr);
+        }
+        let xpsr = self.r32(self.reg_xpsr)?;
+        it_predicate_holds(
+            addr,
+            xpsr,
+            self.it_start,
+            self.it_firstcond,
+            self.it_mask,
+            |pc| self.read_u16(pc),
+        )
     }
 
     fn clear_step(&mut self) {
@@ -6873,6 +6958,99 @@ fn enclosing_it_end(addr: u32, mut read: impl FnMut(u32) -> Option<u16>) -> Opti
     None
 }
 
+fn it_cond_for_slot(firstcond: u8, mask: u8, slot: u8) -> u8 {
+    if slot == 0 || slot > 3 {
+        firstcond
+    } else {
+        let then_bit = (mask >> (3 - slot)) & 1;
+        if then_bit == (firstcond & 1) {
+            firstcond
+        } else {
+            firstcond ^ 1
+        }
+    }
+}
+
+fn cond_holds(cond: u8, xpsr: u32) -> bool {
+    let n = xpsr & (1 << 31) != 0;
+    let z = xpsr & (1 << 30) != 0;
+    let c = xpsr & (1 << 29) != 0;
+    let v = xpsr & (1 << 28) != 0;
+    match cond {
+        0 => z,
+        1 => !z,
+        2 => c,
+        3 => !c,
+        4 => n,
+        5 => !n,
+        6 => v,
+        7 => !v,
+        8 => c && !z,
+        9 => !c || z,
+        10 => n == v,
+        11 => n != v,
+        12 => !z && n == v,
+        13 => z || n != v,
+        _ => true,
+    }
+}
+
+/// Evaluate the `IT` predicate for `addr`. Uses the tracked `firstcond`/`mask`
+/// when they describe the covering block, otherwise looks the `IT` up in memory.
+fn it_predicate_holds(
+    addr: u32,
+    xpsr: u32,
+    it_start: u32,
+    firstcond: u8,
+    mask: u8,
+    mut read: impl FnMut(u32) -> Option<u16>,
+) -> Option<bool> {
+    let addr = addr & !1;
+    if mask != 0 && it_start != 0 && it_covers(it_start, addr, &mut read).is_some() {
+        let slot = it_slot_index(it_start, addr, &mut read)?;
+        return Some(cond_holds(it_cond_for_slot(firstcond, mask, slot), xpsr));
+    }
+    let mut back = 2u32;
+    while back <= 18 && back <= addr {
+        let it_addr = addr - back;
+        back += 2;
+        let Some(half) = read(it_addr) else { continue };
+        if it_addr >= 2 && read(it_addr - 2).is_some_and(|prev| (prev >> 11) >= 0x1D) {
+            continue;
+        }
+        if half & 0xFF00 != 0xBF00 || half & 0xF == 0 {
+            continue;
+        }
+        if it_covers(it_addr, addr, &mut read).is_none() {
+            continue;
+        }
+        let firstcond = ((half >> 4) & 0xF) as u8;
+        let mask = (half & 0xF) as u8;
+        let slot = it_slot_index(it_addr, addr, &mut read)?;
+        return Some(cond_holds(it_cond_for_slot(firstcond, mask, slot), xpsr));
+    }
+    None
+}
+
+fn it_slot_index(it_addr: u32, addr: u32, mut read: impl FnMut(u32) -> Option<u16>) -> Option<u8> {
+    let mut cursor = it_addr.wrapping_add(2);
+    let mut slot = 0u8;
+    while cursor < addr {
+        let half = read(cursor)?;
+        let step = if (half >> 11) >= 0x1D { 4 } else { 2 };
+        cursor = cursor.wrapping_add(step);
+        slot = slot.saturating_add(1);
+        if slot > 3 {
+            return None;
+        }
+    }
+    if cursor == addr {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
 /// Address of the first instruction after an IT block, or `None` when `first` is not IT.
 fn it_span(addr: u32, first: u16, mut read: impl FnMut(u32) -> Option<u16>) -> Option<u32> {
     if first & 0xFF00 != 0xBF00 {
@@ -8020,7 +8198,7 @@ impl Rcc {
             1 => matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74),
             2 => matches!(word, 0x00 | 0x08 | 0x34),
             3 => matches!(word, 0x00 | 0x08 | 0x94),
-            4 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x108),
+            4 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x98 | 0x108),
             _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24),
         }
     }
@@ -8092,12 +8270,15 @@ impl Rcc {
                 stored
             }
             4 => {
-                // 0x58000000 RCC: CR ready bits, CFGR SWS, BDCR LSERDY, EXTCFGR flags.
+                // 0x58000000 RCC: CR ready bits, CFGR SWS, BDCR LSERDY,
+                // CSR LSI1RDY/LSI2RDY, CRRCR HSI48RDY, EXTCFGR flags.
                 if word == 0 {
-                    return follow(stored, &[(0, 1), (8, 10), (16, 17), (24, 25)]);
+                    return follow(stored, &[(0, 1), (8, 10), (16, 17), (24, 25), (26, 27)]);
                 }
                 if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
                 if word == 0x90 { return follow(stored, &[(0, 1)]); }
+                if word == 0x94 { return follow(stored, &[(0, 1), (2, 3)]); }
+                if word == 0x98 { return follow(stored, &[(0, 1)]); }
                 if word == 0x108 {
                     let mut value = stored | (1 << 16) | (1 << 17);
                     if stored & 0xF == 0 {
@@ -11097,6 +11278,106 @@ mod tests {
         );
     }
 
+    fn put_word(fake: &mut FakeCore, addr: u32, word: u32) {
+        for (index, byte) in word.to_le_bytes().iter().enumerate() {
+            fake.mem.insert(addr + index as u32, *byte);
+        }
+    }
+
+    fn predicated_exc_return_engine(
+        fake: &mut FakeCore,
+        exc_return: u32,
+        z_set: bool,
+    ) -> Engine {
+        // it eq ; bxeq lr ; movs r0, #1
+        put_half(fake, 0x1000, 0xBF08);
+        put_half(fake, 0x1002, 0x4770);
+        put_half(fake, 0x1004, 0x2001);
+        let frame = 0x2000_0FE0u32;
+        let stacked_pc = 0x0800_1234u32;
+        for (slot, word) in [0u32, 0, 0, 0, 0, 0xFFFF_FFF9, stacked_pc, 1 << 24]
+            .into_iter()
+            .enumerate()
+        {
+            put_word(fake, frame + (slot as u32) * 4, word);
+        }
+        let sp = frame as u64;
+        fake.regs[1] = sp;
+        fake.regs[2] = sp;
+        fake.regs[3] = sp;
+        let mut xpsr = (1 << 24) | 11;
+        if z_set {
+            xpsr |= 1 << 30;
+        }
+        // IT EQ leaves ITSTATE in xPSR while the predicated BX is current.
+        xpsr |= 0x0800;
+        fake.regs[4] = xpsr;
+        fake.regs[8] = 0x1001;
+        fake.regs[9] = exc_return as u64;
+        fake.regs[10] = 0;
+        fake.regs[11] = 0;
+
+        let mut eng = Engine::new();
+        bind_fake(&mut eng, fake);
+        eng.hostless = true;
+        eng.armed = true;
+        eng.stepping = true;
+        eng.in_handler = true;
+        eng.active[11] = 1;
+        eng
+    }
+
+    #[test]
+    fn predicated_bxeq_lr_takes_exc_return_when_z_is_set() {
+        for exc_return in [0xFFFF_FFFDu32, 0xFFFF_FFF9] {
+            let mut fake = FakeCore {
+                mem: std::collections::BTreeMap::new(),
+                regs: [0; 32],
+            };
+            let mut eng = predicated_exc_return_engine(&mut fake, exc_return, true);
+            if exc_return == 0xFFFF_FFFD {
+                fake.regs[10] = 2;
+                fake.regs[3] = 0x2000_0FE0;
+            }
+            eng.on_native_insn(0x1000, 2);
+            assert_eq!(eng.it_end, 0x1004, "IT EQ opens a one-instruction span");
+            eng.on_native_insn(0x1002, 2);
+            assert!(!eng.fault, "{}", eng.fault_text);
+            assert_eq!(eng.exc_returns, 1, "Z=1 must take EXC_RETURN {exc_return:#x}");
+            assert_eq!(eng.it_end, 0, "taken return leaves the IT span");
+            assert_eq!(fake.regs[8] & !1, 0x0800_1234);
+            assert_eq!(fake.regs[4] & ITSTATE, 0, "redirect clears ITSTATE");
+        }
+    }
+
+    #[test]
+    fn predicated_bxeq_lr_skips_exc_return_when_z_is_clear() {
+        for exc_return in [0xFFFF_FFFDu32, 0xFFFF_FFF9] {
+            let mut fake = FakeCore {
+                mem: std::collections::BTreeMap::new(),
+                regs: [0; 32],
+            };
+            let mut eng = predicated_exc_return_engine(&mut fake, exc_return, false);
+            if exc_return == 0xFFFF_FFFD {
+                fake.regs[10] = 2;
+                fake.regs[3] = 0x2000_0FE0;
+            }
+            let lr_before = fake.regs[9];
+            let pc_before = fake.regs[8];
+            eng.on_native_insn(0x1000, 2);
+            eng.on_native_insn(0x1002, 2);
+            assert!(!eng.fault, "{}", eng.fault_text);
+            assert_eq!(eng.exc_returns, 0, "Z=0 must skip EXC_RETURN {exc_return:#x}");
+            assert_eq!(fake.regs[9], lr_before, "skipped return must not clobber LR");
+            assert_eq!(fake.regs[8], pc_before, "skipped return must not clobber PC");
+            assert_eq!(eng.it_end, 0x1004);
+            eng.on_native_insn(0x1004, 2);
+            assert!(!eng.fault, "{}", eng.fault_text);
+            assert_eq!(eng.exc_returns, 0);
+            assert_eq!(fake.regs[9], lr_before);
+        }
+    }
+
     #[test]
     fn hostless_redirect_miss_records_the_resume_pc() {
         let mut eng = Engine::new();
@@ -12207,6 +12488,84 @@ mod tests {
     }
 
     #[test]
+    fn rcc_5800_csr_follows_lsi1_and_lsi2_ready_bits() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x5800_0000,
+            size: 0x400,
+            kind: 4,
+            hse: 32_000_000,
+            hsi: 16_000_000,
+        });
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0094, 4, 1),
+            Effect::Done
+        ));
+        let csr = eng.on_mmio_read(0x5800_0094, 4).unwrap();
+        assert_ne!(csr & (1 << 1), 0, "LSI1RDY follows LSI1ON");
+        assert_eq!(csr & (1 << 3), 0, "LSI2RDY stays clear while LSI2ON is clear");
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0094, 4, 1 | (1 << 2)),
+            Effect::Done
+        ));
+        let csr = eng.on_mmio_read(0x5800_0094, 4).unwrap();
+        assert_ne!(csr & (1 << 1), 0, "LSI1RDY stays set");
+        assert_ne!(csr & (1 << 3), 0, "LSI2RDY follows LSI2ON");
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0094, 4, 1 << 2),
+            Effect::Done
+        ));
+        let csr = eng.on_mmio_read(0x5800_0094, 4).unwrap();
+        assert_eq!(csr & (1 << 1), 0, "LSI1RDY drops with LSI1ON");
+        assert_ne!(csr & (1 << 3), 0, "LSI2RDY stays set");
+        assert!(matches!(eng.on_mmio_write(0x5800_0094, 4, 0), Effect::Done));
+        let csr = eng.on_mmio_read(0x5800_0094, 4).unwrap();
+        assert_eq!(csr & 0xF, 0, "ready bits clear with the oscillators");
+    }
+
+    #[test]
+    fn rcc_5800_follows_pllsai1_and_hsi48_ready_bits() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x5800_0000,
+            size: 0x400,
+            kind: 4,
+            hse: 32_000_000,
+            hsi: 16_000_000,
+        });
+        eng.set_cells(
+            0,
+            &[JigCell {
+                off: 0,
+                val: 0x0000_0003,
+            }],
+        );
+        let cr = eng.on_mmio_read(0x5800_0000, 4).unwrap();
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0000, 4, cr | (1 << 26)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x5800_0000, 4).unwrap();
+        assert_ne!(cr & (1 << 27), 0, "PLLSAI1RDY follows PLLSAI1ON");
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0000, 4, cr & !(1 << 26)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x5800_0000, 4).unwrap();
+        assert_eq!(cr & (1 << 27), 0, "PLLSAI1RDY drops with PLLSAI1ON");
+
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0098, 4, 1),
+            Effect::Done
+        ));
+        let crrcr = eng.on_mmio_read(0x5800_0098, 4).unwrap();
+        assert_ne!(crrcr & (1 << 1), 0, "HSI48RDY follows HSI48ON");
+        assert!(matches!(eng.on_mmio_write(0x5800_0098, 4, 0), Effect::Done));
+        let crrcr = eng.on_mmio_read(0x5800_0098, 4).unwrap();
+        assert_eq!(crrcr & (1 << 1), 0, "HSI48RDY drops with HSI48ON");
+    }
+
+    #[test]
     fn consecutive_tim_cnt_and_systick_polls_fast_forward() {
         let mut eng = Engine::new();
         eng.add_tim(&JigTimInfo {
@@ -12236,20 +12595,32 @@ mod tests {
         assert!(eng.guest_write(0x4000_0034, 4, 0x40));
         assert!(eng.guest_write(0x4000_000C, 4, 0x03));
         eng.ext_pending[28] = 0;
+        last = 0;
         for _ in 0..24 {
             last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            if eng.ext_pending[28] != 0 {
+                break;
+            }
+            assert!(last <= 0x40, "compare-armed CNT jump must land at CCR, got {last}");
         }
-        assert!(last <= 0x40, "compare-armed CNT jump must land at CCR, got {last}");
+        assert_eq!(last, 0x40, "compare-armed CNT jump must land at CCR, got {last}");
         assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT reaches CCR1");
 
-        let before = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        assert!(eng.guest_write(0x4000_0024, 4, 0x40));
+        let before = 0x40u32;
         for step in 0..16 {
-            assert!(eng.guest_write(0x4000_0034, 4, before.saturating_add(8 + step)));
+            let target = before.saturating_add(8 + step);
+            assert!(eng.guest_write(0x4000_0034, 4, target));
             let now = eng.on_mmio_read(0x4000_0024, 4).unwrap();
             assert!(
-                now <= before.saturating_add(1),
-                "alarm rewrite must not fast-forward CNT, before={before} now={now}"
+                now <= target,
+                "alarm rewrite must not overshoot CCR, target={target} now={now}"
             );
+            assert!(eng.guest_write(0x4000_0024, 4, before));
+            eng.ext_pending[28] = 0;
+            if let Dev::Tim(tim) = &mut eng.devs[0] {
+                tim.cells.set(0x10, 0);
+            }
         }
 
         let mut eng = systick_engine();
@@ -12276,6 +12647,152 @@ mod tests {
             "COUNTFLAG clears on CSR read"
         );
         assert!(eng.systick_nvic);
+    }
+
+    fn poll_tim_cnt(eng: &mut Engine, base: u32, n: u32) -> u32 {
+        let mut last = 0;
+        for _ in 0..n {
+            last = eng.on_mmio_read(base + 0x24, 4).unwrap();
+        }
+        last
+    }
+
+    #[test]
+    fn tim_cnt_fast_forward_survives_dier_and_ccr_alarm_writes() {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32: 1,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.ext_enabled[28] = 1;
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF_FFFF));
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        eng.refresh_clock_live();
+        let warmed = poll_tim_cnt(&mut eng, 0x4000_0000, 28);
+        assert!(warmed > 0x40, "CNT polls must fast-forward before the reschedule, got {warmed}");
+
+        let target = warmed.saturating_add(0x80);
+        assert!(eng.guest_write(0x4000_0034, 4, target));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x03));
+        eng.ext_pending[28] = 0;
+        if let Dev::Tim(tim) = &mut eng.devs[0] {
+            tim.cells.set(0x10, 0);
+        }
+        let mut after = warmed;
+        for _ in 0..8 {
+            after = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            assert!(
+                after <= target,
+                "armed compare must not be overshot, target={target} after={after}"
+            );
+            if eng.ext_pending[28] != 0 {
+                break;
+            }
+        }
+        assert!(
+            after > warmed,
+            "CCR/DIER rewrite must keep CNT fast-forward armed, warmed={warmed} after={after}"
+        );
+        assert_eq!(after, target, "CNT must land at the rewritten CCR, got {after}");
+        assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT reaches the rewritten CCR");
+    }
+
+    fn assert_cnt_wrap_reaches_ccr(bits32: u32, arr: u32, cnt: u32, ccr: u32) {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.ext_enabled[28] = 1;
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, arr));
+        assert!(eng.guest_write(0x4000_0024, 4, cnt));
+        assert!(eng.guest_write(0x4000_0034, 4, ccr));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x02));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        eng.refresh_clock_live();
+        eng.ext_pending[28] = 0;
+        let mut last = cnt;
+        let mut wrapped = false;
+        for _ in 0..48 {
+            last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            if last < cnt {
+                wrapped = true;
+            }
+            if eng.ext_pending[28] != 0 {
+                break;
+            }
+        }
+        assert!(
+            last != cnt || wrapped,
+            "ccr<=cnt must not clamp CNT fast-forward to 0, last={last}"
+        );
+        assert!(wrapped, "CNT must wrap while chasing CCR behind the counter, last={last}");
+        assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires after wrap, last={last}");
+        assert_eq!(last, ccr, "fast-forward must stop at the wrapped CCR, last={last}");
+    }
+
+    #[test]
+    fn tim_cnt_fast_forward_wraps_when_ccr_is_behind_cnt() {
+        assert_cnt_wrap_reaches_ccr(0, 0xFFFF, 0xFFF0, 0x0010);
+        assert_cnt_wrap_reaches_ccr(1, 0xFFFF_FFFF, 0xFFFF_FFF0, 0x0010);
+    }
+
+    #[test]
+    fn svc_63_retires_in_thread_mode_while_svc_0_enters_the_handler() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        put_half(&mut fake, 0x1000, 0xDF3F);
+        put_half(&mut fake, 0x0800_0100, 0xBF00);
+        let handler = 0x0800_0101u32.to_le_bytes();
+        for (index, byte) in handler.iter().enumerate() {
+            fake.mem.insert(11 * 4 + index as u32, *byte);
+        }
+        let sp = 0x2000_1000u64;
+        fake.regs[1] = sp;
+        fake.regs[2] = sp;
+        fake.regs[3] = sp;
+        fake.regs[4] = 1 << 24;
+        fake.regs[8] = 0x1002;
+        fake.regs[9] = 0xFFFF_FFFF;
+        fake.regs[10] = 0;
+        fake.regs[11] = 0x55;
+
+        let mut eng = Engine::new();
+        bind_fake(&mut eng, &mut fake);
+        eng.hostless = true;
+        eng.armed = true;
+        eng.in_handler = false;
+        eng.on_unicorn_intr(2);
+        assert!(!eng.fault, "{}", eng.fault_text);
+        assert_eq!(fake.regs[11], 0, "svc 63 retires with r0 = 0");
+        assert_eq!(fake.regs[8], 0x1002, "svc 63 stays in Thread mode");
+        assert_eq!(eng.exc_entries, 0);
+        assert_eq!(eng.active[11], 0);
+
+        put_half(&mut fake, 0x1000, 0xDF00);
+        fake.regs[8] = 0x1002;
+        fake.regs[11] = 0x55;
+        fake.regs[1] = sp;
+        fake.regs[2] = sp;
+        eng.on_unicorn_intr(2);
+        assert!(!eng.fault, "{}", eng.fault_text);
+        assert_eq!(eng.exc_entries, 1, "svc 0 still enters vector[11]");
+        assert_eq!(eng.active[11], 1);
+        assert_eq!(fake.regs[8] & !1, 0x0800_0100);
+        assert_eq!(fake.regs[11], 0x55, "svc 0 leaves r0 for the handler");
     }
 
     #[test]
