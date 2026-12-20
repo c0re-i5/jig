@@ -865,7 +865,10 @@ fn label_l4(base: u32) -> Option<&'static str> {
         0x4000_3000 => Some("IWDG"),
         0x4000_4400 => Some("USART2"),
         0x4000_4800 => Some("USART3"),
+        0x4000_4C00 => Some("UART4"),
+        0x4000_5000 => Some("UART5"),
         0x4000_7000 => Some("PWR"),
+        0x4000_8000 => Some("LPUART1"),
         0x4001_0000 => Some("SYSCFG"),
         0x4001_0400 => Some("EXTI"),
         0x4001_3800 => Some("USART1"),
@@ -1623,6 +1626,10 @@ mod tests {
     fn chip_labels_name_l4_rcc_and_samd_gclk() {
         assert_eq!(label_for_chip("stm32l4", 0x4002_1000), Some("RCC"));
         assert_eq!(label_for_chip("stm32l476", 0x4002_1000), Some("RCC"));
+        assert_eq!(label_for_chip("stm32l4", 0x4000_4C00), Some("UART4"));
+        assert_eq!(label_for_chip("stm32l4", 0x4000_5000), Some("UART5"));
+        assert_eq!(label_for_chip("stm32l4", 0x4000_8000), Some("LPUART1"));
+        assert_eq!(label_for_chip("stm32l432", 0x4000_4C00), Some("UART4"));
         assert_eq!(label_for_chip("samd21", 0x4000_0C00), Some("GCLK"));
         assert_eq!(label_for_chip("samr21", 0x4000_0800), Some("SYSCTRL"));
         assert_eq!(label_for_chip("stm32f405", 0x4002_1000), Some("GPIOE"));

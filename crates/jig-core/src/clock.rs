@@ -39,16 +39,20 @@ const SYSCTRL_XOSC32K: u32 = 0x14;
 const SYSCTRL_OSC32K: u32 = 0x18;
 const SYSCTRL_OSC8M: u32 = 0x20;
 const SYSCTRL_DFLLCTRL: u32 = 0x24;
+const SYSCTRL_DFLLSYNC: u32 = 0x30;
 
 const PCLKSR_XOSCRDY: u32 = 1 << 0;
 const PCLKSR_XOSC32KRDY: u32 = 1 << 1;
 const PCLKSR_OSC32KRDY: u32 = 1 << 2;
 const PCLKSR_OSC8MRDY: u32 = 1 << 3;
 const PCLKSR_DFLLRDY: u32 = 1 << 4;
+const PCLKSR_DFLLLCKF: u32 = 1 << 6;
+const PCLKSR_DFLLLCKC: u32 = 1 << 7;
 const PCLKSR_BOD33RDY: u32 = 1 << 9;
 const PCLKSR_B33SRDY: u32 = 1 << 11;
 
 const ENABLE_BIT: u32 = 1 << 1;
+const DFLLCTRL_MODE: u32 = 1 << 2;
 /// OSC8M comes out of reset enabled.
 const OSC8M_RESET: u32 = 0x0000_0702;
 
@@ -115,6 +119,10 @@ impl ClockBlock {
         if self.kind == CLK_SAM_SYSCTRL && word == SYSCTRL_PCLKSR {
             return true;
         }
+        if self.kind == CLK_SAM_SYSCTRL && word == SYSCTRL_DFLLSYNC {
+            // READREQ starts a DFLLVAL read sync that completes immediately.
+            return true;
+        }
         if self.kind == CLK_SAM_GCLK {
             return self.write_gclk(word, offset, size, value);
         }
@@ -169,8 +177,10 @@ impl ClockBlock {
             }
             CLK_SAM_SYSCTRL => {
                 self.words.insert(SYSCTRL_OSC8M, OSC8M_RESET);
-                self.words
-                    .insert(SYSCTRL_PCLKSR, PCLKSR_OSC8MRDY | PCLKSR_BOD33RDY | PCLKSR_B33SRDY);
+                self.words.insert(
+                    SYSCTRL_PCLKSR,
+                    PCLKSR_OSC8MRDY | PCLKSR_DFLLRDY | PCLKSR_BOD33RDY | PCLKSR_B33SRDY,
+                );
             }
             CLK_SAM_GCLK => {
                 self.words.insert(0, 0);
@@ -255,11 +265,13 @@ impl ClockBlock {
             self.word_value(SYSCTRL_OSC8M) & ENABLE_BIT != 0,
             PCLKSR_OSC8MRDY,
         );
-        sr = ready_if(
-            sr,
-            self.word_value(SYSCTRL_DFLLCTRL) & ENABLE_BIT != 0,
-            PCLKSR_DFLLRDY,
-        );
+        // DFLLRDY reports register-domain sync, not DFLLCTRL.ENABLE. Firmware
+        // polls it before and after every DFLLCTRL/DFLLVAL/DFLLMUL write.
+        sr |= PCLKSR_DFLLRDY;
+        let dfll = self.word_value(SYSCTRL_DFLLCTRL);
+        let locked = dfll & ENABLE_BIT != 0 && dfll & DFLLCTRL_MODE != 0;
+        sr = ready_if(sr, locked, PCLKSR_DFLLLCKF);
+        sr = ready_if(sr, locked, PCLKSR_DFLLLCKC);
         sr
     }
 }
@@ -364,6 +376,7 @@ mod tests {
         assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_OSC8MRDY, 0);
         assert!(sys.write(SYSCTRL_XOSC, 4, ENABLE_BIT));
         assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_XOSCRDY, 0);
+        assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
         assert!(sys.write(SYSCTRL_DFLLCTRL, 4, ENABLE_BIT));
         assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
 
@@ -378,6 +391,47 @@ mod tests {
         gclk.copy_cells(cells.as_mut_ptr(), n as u32);
         gclk.load_cells(&cells);
         assert_eq!(gclk.read(1, 1), Some(0));
+    }
+
+    #[test]
+    fn sysctrl_dfll_ready_before_enable_and_closed_loop_lock() {
+        let mut sys = sysctrl();
+        assert_ne!(
+            sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY,
+            0,
+            "DFLLRDY is set while DFLL is still disabled"
+        );
+        assert_eq!(
+            sys.read(SYSCTRL_PCLKSR, 4).unwrap() & (PCLKSR_DFLLLCKC | PCLKSR_DFLLLCKF),
+            0
+        );
+
+        assert!(sys.write(SYSCTRL_DFLLCTRL, 2, ENABLE_BIT));
+        assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
+        assert_eq!(
+            sys.read(SYSCTRL_PCLKSR, 4).unwrap() & (PCLKSR_DFLLLCKC | PCLKSR_DFLLLCKF),
+            0,
+            "open-loop ENABLE does not report lock"
+        );
+
+        assert!(sys.write(0x28, 4, 0x0000_0000)); // DFLLVAL
+        assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
+        assert!(sys.write(0x2C, 4, 0x0000_0000)); // DFLLMUL
+        assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
+
+        assert!(sys.write(SYSCTRL_DFLLCTRL, 2, ENABLE_BIT | DFLLCTRL_MODE));
+        let sr = sys.read(SYSCTRL_PCLKSR, 4).unwrap();
+        assert_ne!(sr & PCLKSR_DFLLRDY, 0);
+        assert_ne!(sr & PCLKSR_DFLLLCKC, 0);
+        assert_ne!(sr & PCLKSR_DFLLLCKF, 0);
+
+        assert!(sys.write(SYSCTRL_DFLLSYNC, 1, 1 << 7));
+        assert_ne!(sys.read(SYSCTRL_PCLKSR, 4).unwrap() & PCLKSR_DFLLRDY, 0);
+
+        assert!(sys.write(SYSCTRL_DFLLCTRL, 2, DFLLCTRL_MODE));
+        let sr = sys.read(SYSCTRL_PCLKSR, 4).unwrap();
+        assert_ne!(sr & PCLKSR_DFLLRDY, 0);
+        assert_eq!(sr & (PCLKSR_DFLLLCKC | PCLKSR_DFLLLCKF), 0);
     }
 
     #[test]

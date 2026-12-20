@@ -6106,6 +6106,17 @@ impl Usart {
             self.tx_empty
         };
         if !self.rx.is_empty() { flags |= self.rx_ready; }
+        // v2 USART/UART/LPUART keep ISR at +0x1C and CR1 at +0x00. TEACK and
+        // REACK follow UE together with TE or RE, matching RM0351.
+        if self.status_off == 0x1C && self.cr1_off == 0 {
+            let cr1 = self.cr1();
+            if cr1 & 0x9 == 0x9 {
+                flags |= 1 << 21;
+            }
+            if cr1 & 0x5 == 0x5 {
+                flags |= 1 << 22;
+            }
+        }
         flags
     }
 
@@ -8071,6 +8082,81 @@ mod tests {
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         eng
+    }
+
+    fn v2_usart(base: u32) -> Engine {
+        let mut eng = Engine::new();
+        let info = JigUsartInfo {
+            base,
+            size: 0x400,
+            data_off: 0x28,
+            status_off: 0x1C,
+            tx_empty: 0x80,
+            tx_complete: 0x40,
+            rx_ready: 0x20,
+            rx_irq: 52,
+            rx_level: 1,
+            cr1_off: 0,
+            txeie: 0x80,
+            tcie: 0x40,
+            tx_irq: 52,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        };
+        let index = eng.add_usart(&info);
+        let controls = [0x00u32, 0x04, 0x08, 0x0C]
+            .into_iter()
+            .map(|off| JigCell { off, val: 0 })
+            .collect::<Vec<_>>();
+        let state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 1,
+            tc: 1,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: controls.len() as u32,
+        };
+        assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
+        eng
+    }
+
+    #[test]
+    fn v2_usart_sets_teack_and_reack_from_cr1() {
+        let base = 0x4000_4C00u32;
+        let mut eng = v2_usart(base);
+        let isr = eng.on_mmio_read(base + 0x1C, 4).unwrap();
+        assert_eq!(isr & 0xC0, 0xC0, "TXE and TC stay set");
+        assert_eq!(isr & ((1 << 21) | (1 << 22)), 0);
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x9), Effect::Done));
+        let isr = eng.on_mmio_read(base + 0x1C, 4).unwrap();
+        assert_ne!(isr & (1 << 21), 0, "TEACK follows UE|TE");
+        assert_eq!(isr & (1 << 22), 0);
+        assert_eq!(isr & 0xC0, 0xC0);
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x5), Effect::Done));
+        let isr = eng.on_mmio_read(base + 0x1C, 4).unwrap();
+        assert_eq!(isr & (1 << 21), 0);
+        assert_ne!(isr & (1 << 22), 0, "REACK follows UE|RE");
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 0xD), Effect::Done));
+        let isr = eng.on_mmio_read(base + 0x1C, 4).unwrap();
+        assert_ne!(isr & (1 << 21), 0);
+        assert_ne!(isr & (1 << 22), 0);
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 0xC), Effect::Done));
+        let isr = eng.on_mmio_read(base + 0x1C, 4).unwrap();
+        assert_eq!(isr & ((1 << 21) | (1 << 22)), 0, "UE clear drops TEACK/REACK");
+
+        let mut classic = f1_usart(0x4001_3800);
+        assert!(matches!(classic.on_mmio_write(0x4001_380C, 4, 0x200C), Effect::Done));
+        let sr = classic.on_mmio_read(0x4001_3800, 4).unwrap();
+        assert_eq!(sr & ((1 << 21) | (1 << 22)), 0);
+        assert_eq!(sr & 0xC0, 0xC0);
     }
 
     #[test]
