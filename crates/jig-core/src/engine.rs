@@ -177,6 +177,10 @@ struct Usart {
     i2c_data: u8,
     /// True while an I2C master-read transaction owns the bus.
     i2c_reading: bool,
+    /// Write-one-to-set interrupt enable. `-1` when the enable word is plain R/W.
+    ie_set_off: i32,
+    /// Write-one-to-clear interrupt enable. `-1` when unused.
+    ie_clear_off: i32,
 }
 
 struct Gpio {
@@ -521,6 +525,8 @@ pub struct Engine {
     recent_len: u32,
     recent_pc: [u32; 8],
     recent_edge: [u32; 8],
+    /// True when SysTick, a timer IRQ, or a UART TX/RX IRQ can wake the core.
+    wake_armed: bool,
     halts: Vec<u32>,
     rx_ranges: Vec<(u32, u32)>,
     rams: Vec<Ram>,
@@ -690,6 +696,7 @@ impl Engine {
             recent_len: 0,
             recent_pc: [0; 8],
             recent_edge: [0; 8],
+            wake_armed: false,
             halts: Vec::new(),
             rx_ranges: Vec::new(),
             rams: Vec::new(),
@@ -905,6 +912,8 @@ impl Engine {
             i2c_addr: 0,
             i2c_data: 0,
             i2c_reading: false,
+            ie_set_off: -1,
+            ie_clear_off: -1,
         }));
         self.uart_index.push(index);
         self.refresh_clock_live();
@@ -924,6 +933,21 @@ impl Engine {
             uart.rx_ie = rx_ie;
         }
         uart.gate_rx = gate;
+        self.refresh_uart_live();
+        true
+    }
+
+    /// Interrupt-enable set/clear registers for a UART whose mask is not a
+    /// plain R/W control word. `cr1_off` still names the readable mask.
+    pub fn tune_usart_ie(&mut self, index: usize, set_off: i32, clear_off: i32) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get_mut(index) else {
+            return false;
+        };
+        uart.ie_set_off = set_off;
+        uart.ie_clear_off = clear_off;
+        if uart.cr1_off >= 0 && !uart.controls.iter().any(|(off, _)| *off == uart.cr1_off as u32) {
+            uart.controls.push((uart.cr1_off as u32, 0));
+        }
         self.refresh_uart_live();
         true
     }
@@ -2652,6 +2676,7 @@ impl Engine {
         if flags & FLAG_SP != 0 {
             self.stacks_need_align = true;
         }
+        self.maybe_wake_spin();
         false
     }
 
@@ -2884,10 +2909,43 @@ impl Engine {
                     return;
                 }
                 Ok(None) => {
-                    let _ = self.write_thumb_pc(addr.wrapping_add(2));
-                    self.retire_one(addr);
-                    self.disarm_step();
-                    return;
+                    // Sleep until the next enabled wakeup source, then take it.
+                    // With no armed source the hint retires and idle halt can fire.
+                    if self.wake_armed {
+                        self.advance_to_wakeup();
+                    }
+                    match self.pending_exception() {
+                        Ok(Some(exc)) => {
+                            let ret = addr.wrapping_add(2);
+                            if self.try_enter(exc, ret) {
+                                self.sync_due_links();
+                                self.disarm_step();
+                                return;
+                            }
+                            self.restore_clocks();
+                            self.disarm_step();
+                            self.fault = true;
+                            self.fault_text = format!("exception {exc} escalated to lockup");
+                            self.stop_detail = self.fault_text.clone();
+                            self.emu_stop();
+                            return;
+                        }
+                        Ok(None) => {
+                            let _ = self.write_thumb_pc(addr.wrapping_add(2));
+                            self.retire_one(addr);
+                            self.disarm_step();
+                            return;
+                        }
+                        Err(()) => {
+                            self.restore_clocks();
+                            self.disarm_step();
+                            self.fault = true;
+                            self.fault_text = "could not read exception state".to_string();
+                            self.stop_detail = self.fault_text.clone();
+                            self.emu_stop();
+                            return;
+                        }
+                    }
                 }
                 Err(()) => {
                     self.restore_clocks();
@@ -2978,7 +3036,9 @@ impl Engine {
         if self.idle_halted {
             self.disarm_step();
             self.emu_stop();
+            return;
         }
+        self.maybe_wake_spin();
     }
 
     fn retire_one(&mut self, pc: u32) {
@@ -3988,6 +4048,241 @@ impl Engine {
         if group == 0 { -1 } else { group }
     }
 
+    fn primask_set(&mut self) -> bool {
+        self.reg_read(self.reg_primask).map(|v| v & 1 != 0).unwrap_or(false)
+    }
+
+    fn refresh_wake_armed(&mut self) {
+        self.wake_armed = self.systick_can_wake()
+            || self.timer_can_wake()
+            || self.uart_can_wake()
+            || self.any_actionable();
+    }
+
+    fn systick_can_wake(&self) -> bool {
+        let Some(index) = self.systick_index else { return false };
+        let Some(Dev::SysTick(st)) = self.devs.get(index) else { return false };
+        st.ctrl & 1 != 0 && st.ctrl & 2 != 0 && st.load & 0xFF_FFFF != 0
+    }
+
+    fn timer_can_wake(&self) -> bool {
+        for i in 0..self.tim_index.len() {
+            let index = self.tim_index[i];
+            let Dev::Tim(tim) = &self.devs[index] else { continue };
+            if tim.irq < 0 || tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 {
+                continue;
+            }
+            if (tim.irq as usize) < 256 && self.ext_enabled[tim.irq as usize] != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn uart_can_wake(&self) -> bool {
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
+            let Dev::Usart(uart) = &self.devs[index] else { continue };
+            if uart.tx_irq_armed()
+                && uart.tx_irq >= 0
+                && (uart.tx_irq as usize) < 256
+                && self.ext_enabled[uart.tx_irq as usize] != 0
+            {
+                return true;
+            }
+            if uart.rx_irq >= 0
+                && (uart.rx_irq as usize) < 256
+                && self.ext_enabled[uart.rx_irq as usize] != 0
+                && (!uart.rx.is_empty() || uart.armed)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn systick_cycles_until_irq(&self) -> Option<u32> {
+        if !self.systick_can_wake() {
+            return None;
+        }
+        let index = self.systick_index?;
+        let Dev::SysTick(st) = self.devs.get(index)? else { return None };
+        let load = st.load & 0xFF_FFFF;
+        if st.val == 0 {
+            Some(1u32.saturating_add(load))
+        } else {
+            Some(st.val)
+        }
+    }
+
+    fn timer_cycles_until_irq(&self, index: usize) -> Option<u32> {
+        let Dev::Tim(tim) = self.devs.get(index)? else { return None };
+        if tim.irq < 0 || tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 {
+            return None;
+        }
+        if (tim.irq as usize) >= 256 || self.ext_enabled[tim.irq as usize] == 0 {
+            return None;
+        }
+        if tim.cells.get(0x10) & 1 != 0 {
+            return Some(0);
+        }
+        let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
+        let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
+        let mut quantum = cpu_hz as u64 * div as u64;
+        if quantum == 0 {
+            quantum = 1;
+        }
+        let mask = if tim.bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let arr = tim.cells.get(0x2C) & mask;
+        let period = arr as u64 + 1;
+        let mut pos = (tim.cells.get(0x24) & mask) as u64;
+        if pos > arr as u64 {
+            pos = 0;
+        }
+        let ticks_needed = period.saturating_sub(pos).max(1);
+        let cycles = ticks_needed
+            .saturating_mul(quantum)
+            .saturating_sub(tim.acc)
+            .div_ceil(tim_hz.max(1) as u64);
+        Some(cycles.min(u32::MAX as u64) as u32)
+    }
+
+    fn uart_cycles_until_irq(&self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
+            let Dev::Usart(uart) = &self.devs[index] else { continue };
+            if uart.tx_asserted().is_some()
+                && uart.tx_irq >= 0
+                && (uart.tx_irq as usize) < 256
+                && self.ext_enabled[uart.tx_irq as usize] != 0
+            {
+                return Some(0);
+            }
+            if uart.tx_irq_armed() && uart.phase != PHASE_IDLE {
+                let steps = if uart.phase == PHASE_STAGED { 2 } else { 1 };
+                let cycles = self.peek_cycles(steps).max(1);
+                best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
+            }
+        }
+        best
+    }
+
+    fn cycles_until_wakeup(&self) -> Option<u32> {
+        if self.any_actionable() {
+            return Some(0);
+        }
+        let mut best: Option<u32> = None;
+        if let Some(cycles) = self.systick_cycles_until_irq() {
+            best = Some(cycles);
+        }
+        for i in 0..self.tim_index.len() {
+            if let Some(cycles) = self.timer_cycles_until_irq(self.tim_index[i]) {
+                best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
+            }
+        }
+        if let Some(cycles) = self.uart_cycles_until_irq() {
+            best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
+        }
+        best
+    }
+
+    fn wakeup_cycle_cap(&self) -> u32 {
+        let remain = if self.max_instructions == 0 {
+            1_000_000u64
+        } else {
+            self.max_instructions.saturating_sub(self.instructions).max(1)
+        };
+        let per = if self.virtual_us {
+            let denom = if self.denom == 0 { 1_000_000u64 } else { self.denom as u64 };
+            (self.cpu_hz() as u64 / denom).max(1)
+        } else {
+            self.cpi.max(1) as u64
+        };
+        remain.saturating_mul(per).min(u32::MAX as u64) as u32
+    }
+
+    fn cycles_to_steps(&self, cycles: u32) -> u32 {
+        if cycles == 0 {
+            return 0;
+        }
+        if !self.virtual_us {
+            let cpi = self.cpi.max(1);
+            return cycles.div_ceil(cpi);
+        }
+        let denom = if self.denom == 0 { 1_000_000u64 } else { self.denom as u64 };
+        let hz = self.cpu_hz().max(1) as u64;
+        ((cycles as u64).saturating_mul(denom).div_ceil(hz)).min(u32::MAX as u64) as u32
+    }
+
+    /// Advance clocks to the next enabled SysTick, timer, or UART IRQ.
+    fn advance_to_wakeup(&mut self) {
+        if self.hold && self.in_handler {
+            return;
+        }
+        self.pump_uart_wake();
+        if self.any_actionable() {
+            return;
+        }
+        let Some(need) = self.cycles_until_wakeup() else {
+            return;
+        };
+        let cap = self.wakeup_cycle_cap().max(1);
+        let cycles = need.min(cap);
+        if cycles == 0 {
+            self.pump_uart_wake();
+            return;
+        }
+        let steps = self.cycles_to_steps(cycles).max(1);
+        self.clock_chunk(steps, cycles);
+        self.pump_uart_wake();
+    }
+
+    fn pump_uart_wake(&mut self) {
+        for i in 0..self.uart_index.len() {
+            let index = self.uart_index[i];
+            let irq = {
+                let Dev::Usart(uart) = &mut self.devs[index] else { continue };
+                let _ = uart.raise();
+                uart.pending_tx().or_else(|| uart.tx_asserted())
+            };
+            if let Some(irq) = irq {
+                self.pend_irq(irq);
+            }
+        }
+        self.refresh_uart_live();
+    }
+
+    fn maybe_wake_spin(&mut self) {
+        // Hostless probe/fuzz can skip a tight wait. The Python-hosted native
+        // path keeps instruction-accurate clocks so existing oracles match.
+        if !self.hostless || !self.wake_armed || self.in_handler || self.idle_halted || self.fault {
+            return;
+        }
+        if self.recent_len < 8 {
+            return;
+        }
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        for pc in self.recent_pc {
+            lo = lo.min(pc);
+            hi = hi.max(pc);
+        }
+        // A tight poll/idle loop keeps the last eight retired PCs inside a
+        // few halfwords. Straight-line work walks away from that window.
+        if hi.saturating_sub(lo) > 16 {
+            return;
+        }
+        if self.primask_set() {
+            return;
+        }
+        if matches!(self.pending_exception(), Ok(Some(_))) {
+            return;
+        }
+        self.advance_to_wakeup();
+        self.recent_len = 0;
+    }
+
     fn take_cycles(&mut self, steps: u32) -> u32 {
         if steps == 0 { return 0; }
         if !self.virtual_us { return self.cpi.wrapping_mul(steps); }
@@ -4174,6 +4469,17 @@ impl Engine {
             };
             if let Some(irq) = tx_irq {
                 self.pend_irq(irq);
+            }
+            // Level-triggered TX-empty / TX-complete: re-pend while the enable
+            // and ready bits stay set and the NVIC line is clear.
+            let held = {
+                let Dev::Usart(uart) = &self.devs[index] else { return };
+                uart.tx_asserted()
+            };
+            if let Some(irq) = held {
+                if (irq as usize) < 256 && self.ext_pending[irq as usize] == 0 {
+                    self.pend_irq(irq);
+                }
             }
         }
         if linked {
@@ -4399,6 +4705,7 @@ impl Engine {
         self.refresh_tim_live();
         self.refresh_adc_live();
         self.refresh_uart_live();
+        self.refresh_wake_armed();
     }
 
     fn refresh_tim_live(&mut self) {
@@ -6102,6 +6409,7 @@ fn uart_clock_live(uart: &Usart) -> bool {
         || !uart.rx.is_empty()
         || !uart.spi_rx.is_empty()
         || (uart.tx_model && !uart.quiet)
+        || uart.tx_irq_armed()
 }
 
 /// True when a guest instruction can leave MSP, PSP, or SP unaligned.
@@ -6237,6 +6545,9 @@ impl Usart {
         if self.sercom {
             return self.read_sercom(offset, size);
         }
+        if self.ie_read(offset) {
+            return Some(self.cr1() & mask(size));
+        }
         if offset == self.data_off {
             if self.rx.is_empty() { return Some(0); }
             let byte = self.rx.remove(0) as u32;
@@ -6259,6 +6570,24 @@ impl Usart {
     fn write(&mut self, offset: u32, size: u32, value: u32) -> UsartWrite {
         if self.sercom {
             return self.write_sercom(offset, size, value);
+        }
+        if self.ie_set_off >= 0 && offset == self.ie_set_off as u32 {
+            let mask_bits = if size >= 4 { 0xFFFF_FFFF } else { mask(size) };
+            let imr = self.cr1() | (value & mask_bits);
+            if self.cr1_off >= 0 {
+                self.set_ctrl_word(self.cr1_off as u32, imr);
+            }
+            self.note_tx_edges();
+            return UsartWrite::Control;
+        }
+        if self.ie_clear_off >= 0 && offset == self.ie_clear_off as u32 {
+            let mask_bits = if size >= 4 { 0xFFFF_FFFF } else { mask(size) };
+            let imr = self.cr1() & !(value & mask_bits);
+            if self.cr1_off >= 0 {
+                self.set_ctrl_word(self.cr1_off as u32, imr);
+            }
+            self.note_tx_edges();
+            return UsartWrite::Control;
         }
         if offset == self.data_off {
             let byte = (value & 0xFF) as u8;
@@ -6329,6 +6658,35 @@ impl Usart {
     fn cr1(&self) -> u32 {
         if self.cr1_off < 0 { return 0; }
         self.ctrl_word(self.cr1_off as u32)
+    }
+
+    fn ie_read(&self, offset: u32) -> bool {
+        (self.ie_set_off >= 0 && offset == self.ie_set_off as u32)
+            || (self.ie_clear_off >= 0 && offset == self.ie_clear_off as u32)
+            || (self.cr1_off >= 0
+                && (self.ie_set_off >= 0 || self.ie_clear_off >= 0)
+                && offset == self.cr1_off as u32)
+    }
+
+    fn tx_irq_armed(&self) -> bool {
+        if !self.tx_model || self.tx_irq < 0 || self.paced {
+            return false;
+        }
+        let enable = self.cr1();
+        (self.txeie != 0 && enable & self.txeie != 0) || (self.tcie != 0 && enable & self.tcie != 0)
+    }
+
+    fn tx_asserted(&self) -> Option<i32> {
+        if !self.tx_model || self.tx_irq < 0 || self.paced {
+            return None;
+        }
+        let txe_req = self.txeie != 0 && self.txe && self.cr1() & self.txeie != 0;
+        let tc_req = self.tcie != 0 && self.tc && self.cr1() & self.tcie != 0;
+        if txe_req || tc_req {
+            Some(self.tx_irq)
+        } else {
+            None
+        }
     }
 
     fn ctrl_word(&self, off: u32) -> u32 {
@@ -6924,8 +7282,14 @@ impl Usart {
         else if !txe_req { self.txe_line = false; }
         if tc_req && !self.tc_line { self.tc_line = true; pend = true; }
         else if !tc_req { self.tc_line = false; }
-        self.quiet = self.phase == PHASE_IDLE;
+        // Stay live while a TX IRQ enable is set so a taken exception can
+        // re-pend the level-triggered line until the ISR clears the enable.
+        self.quiet = self.phase == PHASE_IDLE && !self.tx_irq_armed();
         if pend && self.tx_irq >= 0 {
+            self.edge = true;
+            return true;
+        }
+        if (txe_req || tc_req) && self.tx_irq >= 0 {
             self.edge = true;
             return true;
         }
@@ -6974,11 +7338,6 @@ impl Usart {
         }
     }
 }
-
-// pending_tx is replaced: raise() returns whether a new edge fired, and the
-// caller pends. advance_tx currently drops that. Fix by returning the irq
-// from advance and data writes. The methods above keep the edge inside
-// raise(); callers that need the irq use `raise_irq`.
 
 impl Gpio {
     fn modeled(&self, word: u32) -> bool {
@@ -11041,5 +11400,86 @@ mod tests {
         assert!(!insn_writes_sp(0xF380, true, 0x8810));
         assert!(!insn_writes_sp(0xBF00, false, 0));
         assert!(!insn_writes_sp(0x4601, false, 0));
+    }
+
+    fn ie_uart(base: u32, irq: i32) -> Engine {
+        let mut eng = Engine::new();
+        let info = JigUsartInfo {
+            base,
+            size: 0x400,
+            data_off: 0x1C,
+            status_off: 0x14,
+            tx_empty: 0x02,
+            tx_complete: 0x200,
+            rx_ready: 0x01,
+            rx_irq: irq,
+            rx_level: 1,
+            cr1_off: 0x10,
+            txeie: 0x02,
+            tcie: 0x200,
+            tx_irq: irq,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        };
+        let index = eng.add_usart(&info);
+        let controls = [0x00u32, 0x04, 0x10, 0x20]
+            .into_iter()
+            .map(|off| JigCell { off, val: 0 })
+            .collect::<Vec<_>>();
+        let state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 1,
+            tc: 1,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: controls.len() as u32,
+        };
+        assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
+        assert!(eng.tune_usart_ie(index, 0x08, 0x0C));
+        eng
+    }
+
+    #[test]
+    fn uart_ie_set_clear_pends_tx_ready_and_stops_when_disabled() {
+        let base = 0x4000_0000u32;
+        let mut eng = ie_uart(base, 8);
+        assert_eq!(eng.on_mmio_read(base + 0x14, 4).unwrap() & 0x202, 0x202);
+        assert!(matches!(eng.on_mmio_write(base + 0x08, 4, 0x02), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0x02));
+        assert_eq!(eng.ext_pending[8], 1, "TX-ready IRQ");
+        eng.ext_pending[8] = 0;
+        eng.ext_pending_count = 0;
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x1C, 1, b'A' as u32),
+            Effect::Done
+        ));
+        eng.clock_chunk(2, 2);
+        assert_eq!(eng.ext_pending[8], 1, "TX-ready IRQ after the byte drains");
+        assert!(matches!(eng.on_mmio_write(base + 0x0C, 4, 0x02), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0));
+        eng.ext_pending[8] = 0;
+        eng.clock_chunk(2, 2);
+        assert_eq!(eng.ext_pending[8], 0, "cleared enable does not re-pend");
+    }
+
+    #[test]
+    fn usart_txeie_pends_and_clearing_the_enable_stops_the_line() {
+        let mut eng = f1_usart(0x4001_1000);
+        assert!(matches!(
+            eng.on_mmio_write(0x4001_100C, 4, 0x80),
+            Effect::Done
+        ));
+        assert_eq!(eng.ext_pending[37], 1, "TXEIE with TX empty");
+        eng.ext_pending[37] = 0;
+        assert!(matches!(
+            eng.on_mmio_write(0x4001_100C, 4, 0),
+            Effect::Done
+        ));
+        eng.clock_chunk(2, 2);
+        assert_eq!(eng.ext_pending[37], 0);
     }
 }

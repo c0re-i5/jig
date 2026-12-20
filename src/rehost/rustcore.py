@@ -392,6 +392,7 @@ def load_library():
         ("jig_core_add_bitband", [void_p, u32, u32, u32], i32),
         ("jig_core_collect_dirty", [ctypes.c_void_p, u32, ctypes.POINTER(u32), u32], i32),
         ("jig_core_add_usart", [void_p, ctypes.POINTER(_UsartInfo)], i32),
+        ("jig_core_tune_usart_ie", [void_p, u32, ctypes.c_int32, ctypes.c_int32], i32),
         ("jig_core_add_gpio", [void_p, ctypes.POINTER(_GpioInfo)], i32),
         ("jig_core_add_rcc", [void_p, ctypes.POINTER(_RccInfo)], i32),
         ("jig_core_add_adc", [void_p, ctypes.POINTER(_AdcInfo), ctypes.POINTER(u32)], i32),
@@ -756,7 +757,19 @@ class RustEngine:
             info.tx_model = 1 if plugin._tx_model else 0
             info.paced = 1 if plugin._paced else 0
             info.linked = 1 if plugin.serial_devices else 0
-            return int(self.lib.jig_core_add_usart(self.handle, ctypes.byref(info)))
+            index = int(self.lib.jig_core_add_usart(self.handle, ctypes.byref(info)))
+            set_off = getattr(plugin, "ie_set_offset", None)
+            clear_off = getattr(plugin, "ie_clear_offset", None)
+            if index >= 0 and (set_off is not None or clear_off is not None):
+                tune = getattr(self.lib, "jig_core_tune_usart_ie", None)
+                if tune is not None:
+                    tune(
+                        self.handle,
+                        index,
+                        -1 if set_off is None else int(set_off),
+                        -1 if clear_off is None else int(clear_off),
+                    )
+            return index
         if kind == "gpio":
             info = _GpioInfo()
             info.base = plugin.base

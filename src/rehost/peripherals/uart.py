@@ -71,6 +71,8 @@ class Uart(Peripheral):
             "cr1_offset",
             "txeie_mask",
             "tcie_mask",
+            "ie_set_offset",
+            "ie_clear_offset",
             "control_offsets",
             "serial_devices",
             "rs485",
@@ -103,6 +105,12 @@ class Uart(Peripheral):
             raise ConfigError(f"{self.name} rx_level must be true or false")
         self.rx_level = rx_level
         self.cr1_offset = _parse_cr1_offset(self.name, self.config)
+        self.ie_set_offset = _parse_optional_offset(
+            self.name, self.config, "ie_set_offset", self.size
+        )
+        self.ie_clear_offset = _parse_optional_offset(
+            self.name, self.config, "ie_clear_offset", self.size
+        )
         self.txeie_mask = _parse_enable_mask(
             self.name, self.config, "txeie_mask", self.cr1_offset, 0x80
         )
@@ -255,6 +263,8 @@ class Uart(Peripheral):
             return 0
         if offset == self.status_offset:
             return self._status_flags() & access_mask(size)
+        if self._ie_read(offset):
+            return self._cr1() & access_mask(size)
         word = self._control_word(offset, size)
         if word is not None:
             return extract_field(self._controls[word], offset, size, word)
@@ -296,6 +306,20 @@ class Uart(Peripheral):
             return
         if offset == self.status_offset:
             self._write_status(size, value)
+            return
+        if self.ie_set_offset is not None and offset == self.ie_set_offset:
+            if self.cr1_offset is not None:
+                self._controls[self.cr1_offset] = (
+                    self._controls.get(self.cr1_offset, 0) | (value & access_mask(size))
+                ) & 0xFFFFFFFF
+            self._raise_tx_irq()
+            return
+        if self.ie_clear_offset is not None and offset == self.ie_clear_offset:
+            if self.cr1_offset is not None:
+                self._controls[self.cr1_offset] = (
+                    self._controls.get(self.cr1_offset, 0) & ~(value & access_mask(size))
+                ) & 0xFFFFFFFF
+            self._raise_tx_irq()
             return
         word = self._control_word(offset, size)
         if word is not None:
@@ -399,6 +423,13 @@ class Uart(Peripheral):
                 return base
         return None
 
+    def _ie_read(self, offset: int) -> bool:
+        return offset in {self.ie_set_offset, self.ie_clear_offset} or (
+            self.cr1_offset is not None
+            and offset == self.cr1_offset
+            and (self.ie_set_offset is not None or self.ie_clear_offset is not None)
+        )
+
     def _cr1(self) -> int:
         if self.cr1_offset is None:
             return 0
@@ -461,6 +492,17 @@ def _parse_irq_number(name: str, value: object, *, what: str) -> int:
     if not 0 <= irq < NUM_EXTERNAL:
         raise ConfigError(f"{name} {what} must be an IRQ number from 0 to {NUM_EXTERNAL - 1}")
     return irq
+
+
+def _parse_optional_offset(
+    name: str, config: dict[str, Any], key: str, size: int
+) -> int | None:
+    if key not in config:
+        return None
+    offset = parse_u32(config[key], what=f"{name} {key}")
+    if offset >= size:
+        raise ConfigError(f"{name} {key} {offset:#x} does not fit in a {size:#x}-byte region")
+    return offset
 
 
 def _parse_cr1_offset(name: str, config: dict[str, Any]) -> int | None:

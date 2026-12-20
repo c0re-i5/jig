@@ -283,11 +283,14 @@ impl Campaign {
         if config.run.execution != "block" {
             return Err("standalone runner needs run.execution block".to_string());
         }
-        if !supported_chip(config.chip.as_deref()) {
+        if config.chip.is_some() && !supported_chip(config.chip.as_deref()) {
             return Err(
                 "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, or mk64f12"
                     .to_string(),
             );
+        }
+        if config.chip.is_none() && config.memory.is_empty() {
+            return Err("standalone runner needs a chip profile or an explicit memory map".to_string());
         }
         let loaded = crate::firmware::load_firmware(firmware, config.load_base)?;
         let load_base = loaded.base;
@@ -1562,6 +1565,19 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 }
                 if flag(&region.config, "sercom") && !eng.set_usart_sercom(index) {
                     return Err(format!("set_usart_sercom rejected {}", region.name));
+                }
+                if num(&region.config, "ie_set_offset").is_some()
+                    || num(&region.config, "ie_clear_offset").is_some()
+                {
+                    let set_off = num(&region.config, "ie_set_offset")
+                        .map(|n| n as i32)
+                        .unwrap_or(-1);
+                    let clear_off = num(&region.config, "ie_clear_offset")
+                        .map(|n| n as i32)
+                        .unwrap_or(-1);
+                    if !eng.tune_usart_ie(index, set_off, clear_off) {
+                        return Err(format!("tune_usart_ie rejected {}", region.name));
+                    }
                 }
                 let index = index as u32;
                 uarts.push((region.name.clone(), index));

@@ -244,6 +244,37 @@ def test_uart_rx_path_does_not_follow_rxneie():
     assert uart.read(0x0C, 4) == 1 << 5
 
 
+def test_uart_ie_set_and_clear_drive_the_tx_ready_mask():
+    seen: list[int] = []
+    uart = Uart(
+        name="uart0",
+        base=0x40000000,
+        size=0x400,
+        config={
+            "data_offset": 0x1C,
+            "status_offset": 0x14,
+            "tx_empty_mask": 0x02,
+            "tx_complete_mask": 0x200,
+            "rx_ready_mask": 0x01,
+            "rx_irq": 8,
+            "cr1_offset": 0x10,
+            "ie_set_offset": 0x08,
+            "ie_clear_offset": 0x0C,
+            "txeie_mask": 0x02,
+            "tcie_mask": 0x200,
+            "control_offsets": [0x00, 0x04, 0x10, 0x20],
+        },
+    )
+    uart.bind_rx_irq(seen.append)
+    uart.write(0x08, 4, 0x02)
+    assert uart.read(0x10, 4) == 0x02
+    assert seen == [8]
+    uart.write(0x0C, 4, 0x02)
+    assert uart.read(0x10, 4) == 0
+    uart.consume_tx()
+    assert seen == [8]
+
+
 def test_uart_tx_irq_defaults_to_the_shared_vector_unless_set():
     shared = _stm32_uart()
     assert shared.tx_irq == 37
