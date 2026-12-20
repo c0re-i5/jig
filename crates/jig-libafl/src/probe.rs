@@ -1282,8 +1282,13 @@ mod tests {
         push_u16(&mut img, 0x209F);
         push_u16(&mut img, 0x60E8);
         if post_banner_rx_poll {
+            // Keep polling status after TX, with nops so later probe steps
+            // still see quiet-TX polls without a tight MMIO-only loop.
             push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
-            push_u16(&mut img, 0xE7FD); // b .-4
+            push_u16(&mut img, 0xBF00);
+            push_u16(&mut img, 0xBF00);
+            push_u16(&mut img, 0xBF00);
+            push_u16(&mut img, 0xE7FA); // b .-12
         } else {
             push_u16(&mut img, 0xE7FE);
         }
@@ -1490,6 +1495,7 @@ run:
         let fw = synthetic_polling_putc_uart_and_spi(false);
         let opts = ProbeOptions {
             max_instructions: 2_500_000,
+            timeout_ms: 30_000,
             ..Default::default()
         };
         let report = run_probe(&fw, None, &opts).expect("polling putc spi probe");
@@ -1526,6 +1532,7 @@ run:
         let fw = synthetic_polling_putc_uart_and_spi(true);
         let opts = ProbeOptions {
             max_instructions: 2_500_000,
+            timeout_ms: 30_000,
             ..Default::default()
         };
         let report = run_probe(&fw, None, &opts).expect("polling putc uart rx probe");
