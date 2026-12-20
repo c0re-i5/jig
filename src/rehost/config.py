@@ -107,6 +107,18 @@ _I2C_EEPROM_KEYS = {
     "write_cycle_instructions",
 }
 _DEVICE_KEYS = {"name", "kind", "peripheral", "miso", "address", "channel", "value"}
+_SPI_DEVICE_KEYS = _DEVICE_KEYS | {"responder"}
+_SPI_RESPONDER_KEYS = {
+    "read_mask",
+    "write_mask",
+    "addr_mask",
+    "frame",
+    "echo",
+    "regs",
+    "forward",
+    "map",
+    "fallback",
+}
 _USB_CDC_KEYS = {"name", "kind", "peripheral", "connect_after_us"}
 _SPI_NOR_KEYS = {
     "name",
@@ -939,6 +951,8 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             allowed = _UART_RS485_KEYS
         elif kind == "usb_cdc":
             allowed = _USB_CDC_KEYS
+        elif kind == "spi":
+            allowed = _SPI_DEVICE_KEYS
         else:
             allowed = _DEVICE_KEYS
         _check_keys(raw, allowed, f"devices[{index}]")
@@ -990,6 +1004,10 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
         elif kind == "spi":
             if "miso" in raw and raw["miso"] is not None:
                 device["miso"] = parse_u32(raw["miso"], what=f"devices[{index}].miso")
+            if "responder" in raw and raw["responder"] is not None:
+                device["responder"] = _parse_spi_responder(
+                    raw["responder"], f"devices[{index}].responder"
+                )
         elif kind == "i2c":
             device["address"] = parse_int(raw.get("address"), what=f"devices[{index}].address") & 0x7F
         else:
@@ -997,6 +1015,58 @@ def _parse_devices(value: Any) -> list[dict[str, Any]]:
             device["value"] = parse_u32(raw.get("value", 2048), what=f"devices[{index}].value")
         devices.append(device)
     return devices
+
+
+def _parse_spi_responder(value: Any, what: str) -> dict[str, Any]:
+    raw = _mapping(value, what)
+    _check_keys(raw, _SPI_RESPONDER_KEYS, what)
+    out: dict[str, Any] = {}
+    for key in ("read_mask", "write_mask", "addr_mask", "fallback"):
+        if key in raw and raw[key] is not None:
+            parsed = parse_u32(raw[key], what=f"{what}.{key}")
+            if parsed > 0xFF:
+                raise ConfigError(f"{what}.{key} must be a byte")
+            out[key] = parsed
+    if "frame" in raw and raw["frame"] is not None:
+        frame = parse_int(raw["frame"], what=f"{what}.frame")
+        if frame not in (1, 2):
+            raise ConfigError(f"{what}.frame must be 1 or 2")
+        out["frame"] = frame
+    if "echo" in raw and raw["echo"] is not None:
+        if not isinstance(raw["echo"], bool):
+            raise ConfigError(f"{what}.echo must be a boolean")
+        out["echo"] = raw["echo"]
+    if "regs" in raw and raw["regs"] is not None:
+        out["regs"] = _parse_byte_map(raw["regs"], f"{what}.regs")
+    if "map" in raw and raw["map"] is not None:
+        mapping = _mapping(raw["map"], f"{what}.map")
+        parsed_map: dict[str, Any] = {}
+        for key, item in mapping.items():
+            cmd = parse_u32(key, what=f"{what}.map")
+            if cmd > 0xFF:
+                raise ConfigError(f"{what}.map keys must be bytes")
+            if isinstance(item, list):
+                parsed_map[str(cmd)] = [
+                    parse_u32(entry, what=f"{what}.map") & 0xFF for entry in item
+                ]
+            else:
+                parsed_map[str(cmd)] = parse_u32(item, what=f"{what}.map") & 0xFF
+        out["map"] = parsed_map
+    if "forward" in raw and raw["forward"] is not None:
+        out["forward"] = raw["forward"]
+    return out
+
+
+def _parse_byte_map(value: Any, what: str) -> dict[str, int]:
+    mapping = _mapping(value, what)
+    out: dict[str, int] = {}
+    for key, item in mapping.items():
+        addr = parse_u32(key, what=what)
+        byte = parse_u32(item, what=what)
+        if addr > 0xFF or byte > 0xFF:
+            raise ConfigError(f"{what} keys and values must be bytes")
+        out[str(addr)] = byte
+    return out
 
 
 def _parse_cs(value: Any, what: str) -> dict[str, Any]:

@@ -139,7 +139,7 @@ fuzz:
   i2c: {name: probe, max_size: 256}
 ```
 
-`fuzz.mode: spi` feeds the byte shifted in on each SPI data-register write. Boot keeps the configured `miso` byte. Exhausted input returns `fallback`, or `miso` when `fallback` is omitted.
+`fuzz.mode: spi` feeds the byte shifted in on each SPI data-register write. Boot keeps the configured `miso` byte. Exhausted input returns `fallback`, or `miso` when `fallback` is omitted. A USART window in SPI master mode uses the same feed when a `kind: spi` device names that window. An explicit queued RX byte still wins over the feed.
 
 ```yaml
 devices:
@@ -147,6 +147,23 @@ devices:
 fuzz:
   mode: spi
   spi: {name: bus, max_size: 256}
+```
+
+An optional `responder` block answers a generic SPI register protocol during boot, before the fuzz feed is armed. `read_mask` / `write_mask` decode the command byte, `regs` sets the initial register file, `echo` reads back written registers, `forward` copies a write into another register, and `map` returns fixed command responses. A transfer that matches no rule falls back to the fuzz feed, then `fallback` or `miso`.
+
+```yaml
+devices:
+  - name: bus
+    kind: spi
+    peripheral: spi1
+    miso: 0x00
+    responder:
+      read_mask: 0x80
+      addr_mask: 0x7F
+      echo: true
+      regs: {0x0F: 0x11}
+      forward: [{from: 0x01, to: 0x02}]
+      map: {0x9F: [0x00, 0xEF]}
 ```
 
 ```yaml

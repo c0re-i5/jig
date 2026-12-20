@@ -105,6 +105,7 @@ enum DevSnap {
     Spi {
         state: JigSpiState,
         cells: Vec<JigCell>,
+        resp: Vec<u8>,
     },
     I2c {
         state: JigI2cState,
@@ -147,6 +148,7 @@ pub struct Campaign {
     resume_snapshot: bool,
     kinds: Vec<DevKind>,
     all_uarts: Vec<(String, u32)>,
+    all_buses: Vec<(String, u32)>,
     all_usbs: Vec<String>,
     writable_flash_pages: Vec<u32>,
     vector_base: u32,
@@ -574,6 +576,7 @@ impl Campaign {
             resume_snapshot: false,
             kinds,
             all_uarts: uarts,
+            all_buses: buses.clone(),
             all_usbs: usbs,
             writable_flash_pages: Vec::new(),
             vector_base,
@@ -667,6 +670,22 @@ impl Campaign {
             };
             out.push((name.clone(), ready, banner));
         }
+        out
+    }
+
+    pub(crate) fn active_spi(&self) -> Vec<(String, u32)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (name, index) in self.all_uarts.iter().chain(self.all_buses.iter()) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let xfers = self.eng.spi_xfers(*index);
+            if xfers > 0 {
+                out.push((name.clone(), xfers));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
     }
 
@@ -1529,6 +1548,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 if want.as_deref() == Some(region.name.as_str()) {
                     uart_index = Some(index);
                 }
+                attach_spi_slave(eng, config, &region.name, index, &mut buses)?;
             }
             Some("stm32f1_gpio") if !config.watched_gpio.contains(&region.name) => {
                 let (level_set, level_bits) = gpio_levels(&region.config);
@@ -1689,6 +1709,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     .ok_or_else(|| format!("add_spi rejected {}", region.name))?;
                 note(index, DevKind::Spi);
                 buses.push((region.name.clone(), index as u32));
+                attach_spi_slave(eng, config, &region.name, index as u32, &mut buses)?;
             }
             Some("stm32_i2c") => {
                 let addresses = ack_list(region);
@@ -1858,6 +1879,34 @@ fn frame_usb(input: &[u8], max: usize, newline: bool) -> Vec<u8> {
         out.truncate(max);
     }
     out
+}
+
+fn attach_spi_slave(
+    eng: &mut Engine,
+    config: &MachineConfig,
+    peripheral: &str,
+    index: u32,
+    buses: &mut Vec<(String, u32)>,
+) -> Result<(), String> {
+    let Some(dev) = config
+        .devices
+        .iter()
+        .find(|dev| dev.kind == "spi" && dev.peripheral == peripheral)
+    else {
+        return Ok(());
+    };
+    if !buses.iter().any(|(name, _)| name == peripheral) {
+        buses.push((peripheral.to_string(), index));
+    }
+    if let Some(spec) = &dev.responder {
+        if !eng.set_spi_responder(index, spec.clone()) {
+            return Err(format!(
+                "set_spi_responder rejected {} on {}",
+                dev.name, peripheral
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Sticky USART words. Python `_parse_control_offsets` keeps `control_offsets`
@@ -2210,6 +2259,7 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                     DevSnap::Spi {
                         state,
                         cells: read_cells(eng, index),
+                        resp: eng.spi_resp_pack(index),
                     }
                 }
                 DevKind::I2c => {
@@ -2270,9 +2320,10 @@ fn restore_devices_inner(eng: &mut Engine, devices: &[DevSnap], preserve_backup_
                 eng.set_cells(index, cells);
                 eng.load_tim_acc(index, *acc);
             }
-            DevSnap::Spi { state, cells } => {
+            DevSnap::Spi { state, cells, resp } => {
                 eng.set_cells(index, cells);
                 eng.load_spi(index, state);
+                let _ = eng.spi_resp_unpack(index, resp);
             }
             DevSnap::I2c { state, cells } => {
                 eng.set_cells(index, cells);

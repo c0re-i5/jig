@@ -9,6 +9,7 @@
 
 use super::clock::{ClockBlock, ClockInfo};
 use super::handshake::Handshake;
+use super::spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
 use super::kinetis::{K64Block, K64Info};
 use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
@@ -133,6 +134,12 @@ struct Usart {
     rx: Vec<u8>,
     /// Bytes shifted in by a SERCOM SPI master `DATA` write, waiting for a `DATA` read.
     spi_rx: Vec<u8>,
+    /// Fuzz-fed MISO bytes for SPI master mode. Unset until a campaign arms it.
+    spi_feed: Option<SpiFeed>,
+    /// Optional generic register/state responder for SPI master transfers.
+    spi_resp: Option<Box<SpiResponder>>,
+    /// Completed SPI master transfers, used by probe to spot an active bus.
+    spi_xfers: u32,
     dropped: u32,
     armed: bool,
     phase: u32,
@@ -860,6 +867,9 @@ impl Engine {
             tx: Vec::new(),
             rx: Vec::new(),
             spi_rx: Vec::new(),
+            spi_feed: None,
+            spi_resp: None,
+            spi_xfers: 0,
             dropped: 0,
             armed: false,
             phase: PHASE_IDLE,
@@ -1143,6 +1153,10 @@ impl Engine {
         match self.devs.get(index as usize) {
             Some(Dev::Usart(uart)) => {
                 if uart.sercom {
+                    // SPI master INTFLAG polls are not UART RX activity.
+                    if uart.sercom_spi_master() {
+                        return (false, false, 0);
+                    }
                     let ctrlb = uart.ctrl_word(0x04);
                     let inten = uart.cr1();
                     let receiver = ctrlb & (1 << 17) != 0;
@@ -1340,6 +1354,7 @@ impl Engine {
     /// Point a SPI or I2C handshake at the current testcase. `address` is the
     /// 7-bit I2C slave that owns the stream; SPI ignores it. Re-arming resets
     /// the cursor so a snapshot restore starts the next execution at byte 0.
+    /// A USART window in SPI master mode uses the same feed.
     pub fn arm_bus_feed(
         &mut self,
         index: u32,
@@ -1347,18 +1362,88 @@ impl Engine {
         fallback: u8,
         address: Option<u32>,
     ) -> bool {
-        let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) else {
-            return false;
-        };
-        bus.arm_feed(bytes, fallback, address);
-        true
+        match self.devs.get_mut(index as usize) {
+            Some(Dev::Bus(bus)) => {
+                bus.arm_feed(bytes, fallback, address);
+                true
+            }
+            Some(Dev::Usart(uart)) => {
+                match &mut uart.spi_feed {
+                    Some(feed) => feed.arm(bytes, fallback),
+                    None => {
+                        let mut feed = SpiFeed::default();
+                        feed.arm(bytes, fallback);
+                        uart.spi_feed = Some(feed);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `(consumed, drained)` for a SPI or I2C device that can own a fuzz feed.
     pub fn bus_idle_view(&self, index: u32) -> Option<(u32, bool)> {
         match self.devs.get(index as usize) {
             Some(Dev::Bus(bus)) => bus.idle_view(),
+            Some(Dev::Usart(uart)) => uart.spi_feed.as_ref().map(SpiFeed::idle_view),
             _ => None,
+        }
+    }
+
+    /// Attach a generic SPI register/state responder to a SPI handshake or a
+    /// USART window that can run as a SPI master.
+    pub fn set_spi_responder(&mut self, index: u32, spec: SpiResponderSpec) -> bool {
+        match self.devs.get_mut(index as usize) {
+            Some(Dev::Bus(bus)) => bus.set_spi_responder(spec),
+            Some(Dev::Usart(uart)) => {
+                uart.spi_resp = Some(Box::new(SpiResponder::new(spec)));
+                uart.stash_spi_resp();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn spi_resp_pack(&self, index: u32) -> Vec<u8> {
+        match self.devs.get(index as usize) {
+            Some(Dev::Bus(bus)) => bus.spi_resp_pack(),
+            Some(Dev::Usart(uart)) => uart
+                .spi_resp
+                .as_ref()
+                .map(|resp| resp.pack())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn spi_resp_unpack(&mut self, index: u32, bytes: &[u8]) -> bool {
+        match self.devs.get_mut(index as usize) {
+            Some(Dev::Bus(bus)) => bus.spi_resp_unpack(bytes),
+            Some(Dev::Usart(uart)) => {
+                let ok = match uart.spi_resp.as_mut() {
+                    Some(resp) if bytes.is_empty() => {
+                        resp.reset();
+                        true
+                    }
+                    Some(resp) => resp.unpack(bytes),
+                    None => bytes.is_empty(),
+                };
+                if ok {
+                    uart.stash_spi_resp();
+                }
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    /// Completed SPI transfers on a handshake or a USART SPI master window.
+    pub fn spi_xfers(&self, index: u32) -> u32 {
+        match self.devs.get(index as usize) {
+            Some(Dev::Bus(bus)) => bus.spi_xfers(),
+            Some(Dev::Usart(uart)) if uart.sercom_spi_master() || uart.spi_xfers > 0 => uart.spi_xfers,
+            _ => 0,
         }
     }
 
@@ -1950,6 +2035,10 @@ impl Engine {
         uart.rx = rx.to_vec();
         uart.edge = false;
         uart.unstash_spi_rx();
+        uart.unstash_spi_resp();
+        if let Some(feed) = uart.spi_feed.as_mut() {
+            feed.pos = 0;
+        }
         self.refresh_clock_live();
         true
     }
@@ -2643,10 +2732,16 @@ impl Engine {
     fn idle_view(&self) -> Option<(u32, bool)> {
         let index = self.idle_uart?;
         match self.devs.get(index) {
-            Some(Dev::Usart(uart)) => Some((
-                uart.tx.len() as u32,
-                uart.rx.is_empty() && uart.spi_rx.is_empty(),
-            )),
+            Some(Dev::Usart(uart)) => {
+                if let Some(feed) = uart.spi_feed.as_ref() {
+                    Some(feed.idle_view())
+                } else {
+                    Some((
+                        uart.tx.len() as u32,
+                        uart.rx.is_empty() && uart.spi_rx.is_empty(),
+                    ))
+                }
+            }
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
             Some(Dev::Bus(bus)) => bus.idle_view(),
             _ => None,
@@ -6100,6 +6195,8 @@ const SERCOM_MODE_SPI_MASTER: u32 = 0x3;
 const SERCOM_RXEN: u32 = 1 << 17;
 /// Snapshot slots live outside the 0x400 SERCOM window so MMIO cannot see them.
 const SERCOM_SPI_SNAP: u32 = 0x1000;
+/// Packed responder snapshot sits above the SPI RX stash.
+const SERCOM_SPI_RESP_SNAP: u32 = 0x2000;
 
 impl Usart {
     fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
@@ -6389,16 +6486,23 @@ impl Usart {
         byte
     }
 
-    fn spi_master_transfer(&mut self, _value: u32) -> UsartWrite {
+    fn spi_master_transfer(&mut self, value: u32) -> UsartWrite {
+        self.spi_xfers = self.spi_xfers.saturating_add(1);
         if self.sercom_spi_rxen() {
-            let byte = if self.rx.is_empty() {
-                0
-            } else {
+            let mosi = (value & 0xFF) as u8;
+            let byte = if !self.rx.is_empty() {
                 self.rx.remove(0)
+            } else if let Some(byte) = self.spi_resp.as_mut().and_then(|resp| resp.transfer(mosi)) {
+                byte
+            } else if let Some(feed) = self.spi_feed.as_mut() {
+                feed.take()
+            } else {
+                0
             };
             self.spi_rx.push(byte);
             self.armed = false;
             self.stash_spi_rx();
+            self.stash_spi_resp();
         }
         self.txe = true;
         self.tc = true;
@@ -6409,7 +6513,8 @@ impl Usart {
     }
 
     fn stash_spi_rx(&mut self) {
-        self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+        self.controls
+            .retain(|(off, _)| *off < SERCOM_SPI_SNAP || *off >= SERCOM_SPI_RESP_SNAP);
         if self.spi_rx.is_empty() {
             return;
         }
@@ -6428,12 +6533,14 @@ impl Usart {
     fn unstash_spi_rx(&mut self) {
         self.spi_rx.clear();
         if !self.sercom {
-            self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+            self.controls
+                .retain(|(off, _)| *off < SERCOM_SPI_SNAP || *off >= SERCOM_SPI_RESP_SNAP);
             return;
         }
         let len = self.ctrl_word(SERCOM_SPI_SNAP) as usize;
         if len == 0 {
-            self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+            self.controls
+                .retain(|(off, _)| *off < SERCOM_SPI_SNAP || *off >= SERCOM_SPI_RESP_SNAP);
             return;
         }
         self.spi_rx.reserve(len);
@@ -6449,13 +6556,63 @@ impl Usart {
         }
     }
 
+    fn stash_spi_resp(&mut self) {
+        self.controls.retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP);
+        let Some(resp) = self.spi_resp.as_ref() else {
+            return;
+        };
+        let packed = resp.pack();
+        self.controls
+            .push((SERCOM_SPI_RESP_SNAP, packed.len() as u32));
+        for (index, chunk) in packed.chunks(4).enumerate() {
+            let mut word = 0u32;
+            for (byte_i, byte) in chunk.iter().enumerate() {
+                word |= (*byte as u32) << (8 * byte_i);
+            }
+            self.controls
+                .push((SERCOM_SPI_RESP_SNAP + 4 + (index as u32) * 4, word));
+        }
+    }
+
+    fn unstash_spi_resp(&mut self) {
+        if self.spi_resp.is_none() {
+            self.controls.retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP);
+            return;
+        }
+        let len = self.ctrl_word(SERCOM_SPI_RESP_SNAP) as usize;
+        if len == 0 {
+            if let Some(resp) = self.spi_resp.as_mut() {
+                resp.reset();
+            }
+            return;
+        }
+        let mut packed = Vec::with_capacity(len);
+        let words = len.div_ceil(4);
+        for index in 0..words {
+            let word = self.ctrl_word(SERCOM_SPI_RESP_SNAP + 4 + (index as u32) * 4);
+            for byte_i in 0..4 {
+                if packed.len() == len {
+                    break;
+                }
+                packed.push(((word >> (8 * byte_i)) & 0xFF) as u8);
+            }
+        }
+        if let Some(resp) = self.spi_resp.as_mut() {
+            let _ = resp.unpack(&packed);
+        }
+    }
+
     fn reset_sercom(&mut self) {
         for (_, val) in &mut self.controls {
             *val = 0;
         }
         self.rx.clear();
         self.spi_rx.clear();
+        if let Some(resp) = self.spi_resp.as_mut() {
+            resp.reset();
+        }
         self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+        self.stash_spi_resp();
         self.armed = false;
         self.phase = PHASE_IDLE;
         self.txe = true;
@@ -9085,6 +9242,114 @@ mod tests {
         assert!(eng.arm_bus_feed(0, &[0x33], 0x5A, None));
         assert!(matches!(eng.on_mmio_write(0x100C, 4, 0x04), Effect::Done));
         assert_eq!(eng.on_mmio_read(0x100C, 4), Some(0x33));
+    }
+
+    fn spi_reg_responder() -> crate::SpiResponderSpec {
+        crate::SpiResponderSpec {
+            read_mask: 0x80,
+            write_mask: 0,
+            addr_mask: 0x7F,
+            frame: 2,
+            echo: true,
+            regs: vec![(0x0F, 0x11)],
+            forward: vec![(0x01, 0x02)],
+            map: Vec::new(),
+            fallback: None,
+        }
+    }
+
+    fn spi_xfer(eng: &mut Engine, base: u32, mosi: u32) -> u32 {
+        assert!(matches!(eng.on_mmio_write(base + 0x0C, 4, mosi), Effect::Done));
+        eng.on_mmio_read(base + 0x0C, 4).unwrap()
+    }
+
+    #[test]
+    fn spi_responder_reads_writes_forwards_and_falls_back_to_feed() {
+        let mut eng = bus_engine();
+        assert!(eng.set_spi_responder(0, spi_reg_responder()));
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x0F), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x5A), 0x5A);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x8F), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x00), 0x5A);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x01), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x3C), 0x3C);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x82), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x00), 0x3C);
+
+        let packed = eng.spi_resp_pack(0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x0F), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x01), 0x01);
+        assert!(eng.spi_resp_unpack(0, &packed));
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x8F), 0);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x00), 0x5A);
+
+        assert!(eng.arm_bus_feed(0, &[0x44, 0x55], 0x66, None));
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x8F), 0, "matched read stays on the responder");
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x00), 0x5A);
+        // A command that matches neither read nor write falls through. With
+        // read_mask set, every command is a read or a write, so drop the masks.
+        let mut open = spi_reg_responder();
+        open.read_mask = 0;
+        open.regs.clear();
+        open.echo = false;
+        open.fallback = None;
+        assert!(eng.set_spi_responder(0, open));
+        assert!(eng.arm_bus_feed(0, &[0x44, 0x55], 0x66, None));
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x01), 0x44);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x02), 0x55);
+        assert_eq!(spi_xfer(&mut eng, 0x1000, 0x03), 0x66);
+    }
+
+    #[test]
+    fn spi_master_window_fuzz_feed_and_responder() {
+        let base = 0x4200_1800u32;
+        let mut eng = sercom_spi_master_ready(base, 13);
+        assert!(eng.arm_bus_feed(0, &[0xA1, 0xB2], 0xC3, None));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x11), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0xA1));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x22), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0xB2));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x33), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0xC3), "exhausted feed");
+
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(&[0x77]);
+        }
+        assert!(eng.arm_bus_feed(0, &[0x01], 0x00, None));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x44), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x77), "queued byte wins");
+
+        assert!(eng.set_spi_responder(0, spi_reg_responder()));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x0F), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x9A), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x9A));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x8F), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x00), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x9A));
+        assert_eq!(eng.copy_bytes(0, true, std::ptr::null_mut(), 0), 0, "SPI TX stays off the UART queue");
+        assert_eq!(eng.usart_rx_active(0), (false, false, 0), "SPI polls are not UART RX");
+    }
+
+    #[test]
+    fn usart_mode_rx_detect_is_unchanged_by_spi_feed() {
+        let base = 0x4200_0800u32;
+        let mut eng = sercom_usart(base, 9);
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x6), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 1 << 16 | 1 << 17), Effect::Done));
+        let _ = eng.on_mmio_read(base + 0x18, 1);
+        let (receiver, _, polls) = eng.usart_rx_active(0);
+        assert!(receiver);
+        assert!(polls >= 1);
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, b'Z' as u32), Effect::Done | Effect::Uart(_)));
+        let mut tx = [0u8; 4];
+        let n = eng.copy_bytes(0, true, tx.as_mut_ptr(), tx.len() as u32);
+        assert_eq!(&tx[..n as usize], b"Z");
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(b"Q");
+        }
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(b'Q' as u32));
     }
 
     #[test]

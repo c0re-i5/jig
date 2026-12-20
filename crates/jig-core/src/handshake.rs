@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use super::spi_resp::SpiResponder;
 use super::{JigAdcF4State, JigCell, JigI2cState, JigSpiState};
 
 const SPI_RXNE: u32 = 1 << 0;
@@ -38,6 +39,7 @@ pub enum BusSnap {
         index: u32,
         state: JigSpiState,
         cells: Vec<JigCell>,
+        resp: Vec<u8>,
     },
     I2c {
         index: u32,
@@ -65,6 +67,8 @@ struct SpiBody {
     miso: u8,
     rx_byte: u8,
     rx_pending: bool,
+    resp: Option<Box<SpiResponder>>,
+    xfers: u32,
 }
 
 struct I2cBody {
@@ -153,6 +157,8 @@ impl Handshake {
                 miso,
                 rx_byte: miso,
                 rx_pending: false,
+                resp: None,
+                xfers: 0,
             }),
             feed: None,
         }
@@ -336,6 +342,7 @@ impl Handshake {
                     rx_pending: u32::from(spi.rx_pending),
                 },
                 cells,
+                resp: spi.resp.as_ref().map(|resp| resp.pack()).unwrap_or_default(),
             },
             Body::I2c(i2c) => BusSnap::I2c {
                 index,
@@ -355,7 +362,7 @@ impl Handshake {
             feed.pos = 0;
         }
         match snap {
-            BusSnap::Spi { state, cells, .. } => {
+            BusSnap::Spi { state, cells, resp, .. } => {
                 if !matches!(self.body, Body::Spi(_)) {
                     return false;
                 }
@@ -365,6 +372,13 @@ impl Handshake {
                 };
                 spi.rx_byte = (state.rx_byte & 0xFF) as u8;
                 spi.rx_pending = state.rx_pending != 0;
+                if let Some(live) = spi.resp.as_mut() {
+                    if resp.is_empty() {
+                        live.reset();
+                    } else if !live.unpack(resp) {
+                        return false;
+                    }
+                }
                 true
             }
             BusSnap::I2c { state, cells, .. } => {
@@ -412,6 +426,42 @@ impl Handshake {
             feed.pos = 0;
         }
         true
+    }
+
+    pub fn set_spi_responder(&mut self, spec: super::spi_resp::SpiResponderSpec) -> bool {
+        let Body::Spi(spi) = &mut self.body else {
+            return false;
+        };
+        spi.resp = Some(Box::new(SpiResponder::new(spec)));
+        true
+    }
+
+    pub fn spi_resp_pack(&self) -> Vec<u8> {
+        match &self.body {
+            Body::Spi(spi) => spi.resp.as_ref().map(|resp| resp.pack()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn spi_resp_unpack(&mut self, bytes: &[u8]) -> bool {
+        let Body::Spi(spi) = &mut self.body else {
+            return false;
+        };
+        match spi.resp.as_mut() {
+            Some(resp) if bytes.is_empty() => {
+                resp.reset();
+                true
+            }
+            Some(resp) => resp.unpack(bytes),
+            None => bytes.is_empty(),
+        }
+    }
+
+    pub fn spi_xfers(&self) -> u32 {
+        match &self.body {
+            Body::Spi(spi) => spi.xfers,
+            _ => 0,
+        }
     }
 
     pub fn store_i2c(&self) -> Option<JigI2cState> {
@@ -471,9 +521,21 @@ fn spi_read(cells: &BTreeMap<u32, u32>, spi: &mut SpiBody, word: u32, stored: u3
 
 fn spi_write(spi: &mut SpiBody, word: u32, new: u32, feed: Option<&mut BusFeed>) -> u32 {
     if word == 0x0C {
-        let byte = match feed {
-            Some(feed) => feed.take(),
-            None => spi.miso,
+        let mosi = (new & 0xFF) as u8;
+        spi.xfers = spi.xfers.saturating_add(1);
+        let byte = if let Some(resp) = spi.resp.as_mut() {
+            match resp.transfer(mosi) {
+                Some(byte) => byte,
+                None => match feed {
+                    Some(feed) => feed.take(),
+                    None => spi.miso,
+                },
+            }
+        } else {
+            match feed {
+                Some(feed) => feed.take(),
+                None => spi.miso,
+            }
         };
         spi.rx_byte = byte;
         spi.rx_pending = true;
