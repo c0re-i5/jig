@@ -70,6 +70,10 @@ pub enum ActiveChannel {
         rxneie: bool,
         status_polls: u32,
     },
+    Spi {
+        peripheral: String,
+        transfers: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +124,7 @@ pub fn run_probe(
     let mut total_instructions: u64 = 0;
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
     let mut rx_uarts_seen: BTreeMap<String, (u64, bool, u32)> = BTreeMap::new();
+    let mut spi_seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
     let mut fault_detail: Option<String> = None;
@@ -154,6 +159,11 @@ pub fn run_probe(
                 .or_insert((total_instructions, rxneie, polls));
             entry.1 |= rxneie;
             entry.2 = polls;
+        }
+
+        for (name, xfers) in campaign.active_spi() {
+            let entry = spi_seen.entry(name).or_insert((total_instructions, xfers));
+            entry.1 = xfers;
         }
 
         for (name, ready, banner) in campaign.poll_usb_ready() {
@@ -201,6 +211,12 @@ pub fn run_probe(
         } else if !inspect.has_usb_otg_fs && uarts.is_empty() && !rx_uarts_seen.is_empty() {
             let earliest_rx = rx_uarts_seen.values().map(|v| v.0).min().unwrap_or(total_instructions);
             if total_instructions.saturating_sub(earliest_rx) >= UART_RX_QUIET_SETTLE {
+                stopped_status = "ready".to_string();
+                break;
+            }
+        } else if !inspect.has_usb_otg_fs && uarts.is_empty() && rx_uarts_seen.is_empty() && !spi_seen.is_empty() {
+            let earliest_spi = spi_seen.values().map(|v| v.0).min().unwrap_or(total_instructions);
+            if total_instructions.saturating_sub(earliest_spi) >= UART_RX_QUIET_SETTLE {
                 stopped_status = "ready".to_string();
                 break;
             }
@@ -258,6 +274,21 @@ pub fn run_probe(
             }),
             Some(ckpt),
         )
+    } else if !spi_seen.is_empty() {
+        let mut spi_list: Vec<(String, u64, u32)> = spi_seen
+            .into_iter()
+            .map(|(k, (ins, xfers))| (k, ins, xfers))
+            .collect();
+        spi_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        let (periph, first_insn, transfers) = spi_list.remove(0);
+        let ckpt = (first_insn + 500_000).min(total_instructions.max(first_insn));
+        (
+            Some(ActiveChannel::Spi {
+                peripheral: periph,
+                transfers,
+            }),
+            Some(ckpt),
+        )
     } else {
         (None, None)
     };
@@ -301,12 +332,22 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let channel = report
         .active_channel
         .as_ref()
-        .ok_or("probe did not detect an active UART or USB CDC channel")?;
+        .ok_or("probe did not detect an active UART, USB CDC, or SPI channel")?;
     let include_usb = matches!(channel, ActiveChannel::UsbCdc { .. });
     let mut yaml = generate_init_yaml(&report.inspect, Some(&report.chip), name, include_usb)?;
     let ckpt = report
         .recommended_checkpoint
         .unwrap_or(report.total_instructions.max(250_000));
+    if let ActiveChannel::Spi { peripheral, .. } = channel {
+        let entry = format!("  - {{name: bus, kind: spi, peripheral: {peripheral}, miso: 0x00}}\n");
+        if let Some(pos) = yaml.find("devices:\n") {
+            yaml.insert_str(pos + "devices:\n".len(), &entry);
+        } else {
+            let _ = writeln!(yaml);
+            let _ = writeln!(yaml, "devices:");
+            yaml.push_str(&entry);
+        }
+    }
     let _ = writeln!(yaml);
     let _ = writeln!(yaml, "fuzz:");
     match channel {
@@ -321,6 +362,12 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
             let _ = writeln!(yaml, "  mode: uart");
             let _ = writeln!(yaml, "  uart:");
             let _ = writeln!(yaml, "    name: {peripheral}");
+            let _ = writeln!(yaml, "    max_size: 256");
+        }
+        ActiveChannel::Spi { .. } => {
+            let _ = writeln!(yaml, "  mode: spi");
+            let _ = writeln!(yaml, "  spi:");
+            let _ = writeln!(yaml, "    name: bus");
             let _ = writeln!(yaml, "    max_size: 256");
         }
     }
@@ -415,6 +462,15 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
             let _ = writeln!(
                 out,
                 "active_channel: uart_rx ({peripheral}, RX active at {first_rx_insn} insns, rxneie={rxneie}, polls={status_polls})"
+            );
+        }
+        Some(ActiveChannel::Spi {
+            peripheral,
+            transfers,
+        }) => {
+            let _ = writeln!(
+                out,
+                "active_channel: spi ({peripheral}, {transfers} transfers)"
             );
         }
         None => {
@@ -533,6 +589,17 @@ pub fn format_probe_json(report: &ProbeReport) -> String {
                 first_rx_insn,
                 rxneie,
                 status_polls
+            );
+        }
+        Some(ActiveChannel::Spi {
+            peripheral,
+            transfers,
+        }) => {
+            let _ = writeln!(
+                out,
+                "  \"active_channel\": {{\"kind\": \"spi\", \"peripheral\": \"{}\", \"transfers\": {}}},",
+                escape_json(peripheral),
+                transfers
             );
         }
         None => {

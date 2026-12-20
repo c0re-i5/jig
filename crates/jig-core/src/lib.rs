@@ -17,7 +17,10 @@ mod handshake;
 mod irqpolicy;
 mod mmio_trace;
 mod poll;
+mod spi_resp;
 mod usb_otg;
+
+pub use spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
 
 pub use boot::StepGate;
 pub use clock::{ClockInfo, CLK_SAM_GCLK, CLK_SAM_PMC, CLK_SAM_SYSCTRL};

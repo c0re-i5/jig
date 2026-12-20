@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use jig_core::SpiResponderSpec;
 use serde_yaml::Value;
 
 const ADDRESS_SPACE: u64 = 0x1_0000_0000;
@@ -274,6 +275,8 @@ pub struct Device {
     pub channel: Option<u32>,
     pub value: Option<u32>,
     pub connect_after_us: Option<u64>,
+    /// Optional generic SPI register/state responder. Unused when omitted.
+    pub responder: Option<SpiResponderSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -2393,6 +2396,183 @@ pub fn bus_fuzz_device<'a>(fuzz: &FuzzConfig, devices: &'a [Device]) -> Result<&
     ))
 }
 
+const RESPONDER_KEYS: &[&str] = &[
+    "read_mask",
+    "write_mask",
+    "addr_mask",
+    "frame",
+    "echo",
+    "regs",
+    "forward",
+    "map",
+    "fallback",
+];
+
+fn parse_spi_responder(value: &Value, what: &str) -> Result<SpiResponderSpec, String> {
+    let raw = mapping(value, what)?;
+    check_keys(&raw, RESPONDER_KEYS, what)?;
+    let read_mask = parse_u8_field(&raw, "read_mask", what)?.unwrap_or(0);
+    let write_mask = parse_u8_field(&raw, "write_mask", what)?.unwrap_or(0);
+    let addr_mask = parse_u8_field(&raw, "addr_mask", what)?.unwrap_or(0);
+    let frame = match parse_u8_field(&raw, "frame", what)? {
+        None => 2,
+        Some(n) if n == 0 || n > 2 => {
+            return Err(format!("{what}.frame must be 1 or 2"));
+        }
+        Some(n) => n,
+    };
+    let echo = match raw.get("echo") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(format!("{what}.echo must be a boolean")),
+    };
+    let fallback = parse_u8_field(&raw, "fallback", what)?;
+    let regs = parse_byte_map(raw.get("regs"), &format!("{what}.regs"))?;
+    let map = parse_response_map(raw.get("map"), &format!("{what}.map"))?;
+    let forward = parse_forward(raw.get("forward"), &format!("{what}.forward"))?;
+    if read_mask == 0 && write_mask == 0 && map.is_empty() && regs.is_empty() {
+        return Err(format!(
+            "{what} needs read_mask, write_mask, map, or regs"
+        ));
+    }
+    Ok(SpiResponderSpec {
+        read_mask,
+        write_mask,
+        addr_mask,
+        frame,
+        echo,
+        regs,
+        forward,
+        map,
+        fallback,
+    })
+}
+
+fn parse_u8_field(
+    raw: &BTreeMap<String, Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<u8>, String> {
+    match raw.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(item) => {
+            let value = parse_u32(item, &format!("{what}.{key}"))?;
+            if value > 0xFF {
+                return Err(format!("{what}.{key} must be a byte"));
+            }
+            Ok(Some(value as u8))
+        }
+    }
+}
+
+fn parse_byte_key(value: &Value, what: &str) -> Result<u8, String> {
+    let parsed = match value {
+        Value::String(_) | Value::Number(_) => parse_u32(value, what)?,
+        _ => return Err(format!("{what} must be a byte")),
+    };
+    if parsed > 0xFF {
+        return Err(format!("{what} must be a byte"));
+    }
+    Ok(parsed as u8)
+}
+
+fn mapping_items<'a>(value: &'a Value, what: &str) -> Result<Vec<(&'a Value, &'a Value)>, String> {
+    let Value::Mapping(map) = value else {
+        return Err(format!("{what} must be a mapping"));
+    };
+    Ok(map.iter().collect())
+}
+
+fn parse_byte_map(value: Option<&Value>, what: &str) -> Result<Vec<(u8, u8)>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (key, item) in mapping_items(value, what)? {
+        let addr = parse_byte_key(key, what)?;
+        let byte = parse_u32(item, what)?;
+        if byte > 0xFF {
+            return Err(format!("{what} values must be bytes"));
+        }
+        out.push((addr, byte as u8));
+    }
+    Ok(out)
+}
+
+fn parse_response_map(value: Option<&Value>, what: &str) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (key, item) in mapping_items(value, what)? {
+        let cmd = parse_byte_key(key, what)?;
+        let bytes = match item {
+            Value::Sequence(seq) => {
+                let mut bytes = Vec::new();
+                for entry in seq {
+                    let byte = parse_u32(entry, what)?;
+                    if byte > 0xFF {
+                        return Err(format!("{what} values must be bytes"));
+                    }
+                    bytes.push(byte as u8);
+                }
+                bytes
+            }
+            _ => {
+                let byte = parse_u32(item, what)?;
+                if byte > 0xFF {
+                    return Err(format!("{what} values must be bytes"));
+                }
+                vec![byte as u8]
+            }
+        };
+        if bytes.is_empty() {
+            return Err(format!("{what} entries must not be empty"));
+        }
+        out.push((cmd, bytes));
+    }
+    Ok(out)
+}
+
+fn parse_forward(value: Option<&Value>, what: &str) -> Result<Vec<(u8, u8)>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    if matches!(value, Value::Mapping(_)) {
+        return parse_byte_map(Some(value), what);
+    }
+    let items = value
+        .as_sequence()
+        .ok_or_else(|| format!("{what} must be a mapping or a list"))?;
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let raw = mapping(item, &format!("{what}[{index}]"))?;
+        check_keys(&raw, &["from", "to", "write", "read"], &format!("{what}[{index}]"))?;
+        let from = raw
+            .get("from")
+            .or_else(|| raw.get("write"))
+            .ok_or_else(|| format!("{what}[{index}] needs from"))?;
+        let to = raw
+            .get("to")
+            .or_else(|| raw.get("read"))
+            .ok_or_else(|| format!("{what}[{index}] needs to"))?;
+        out.push((
+            parse_byte_key(from, &format!("{what}[{index}].from"))?,
+            parse_byte_key(to, &format!("{what}[{index}].to"))?,
+        ));
+    }
+    Ok(out)
+}
+
 struct CheckpointParts {
     mode: String,
     instructions: Option<u64>,
@@ -2598,7 +2778,17 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 "min_silence_us",
             ],
             "usb_cdc" => &["name", "kind", "peripheral", "connect_after_us"],
-            "spi" | "i2c" | "adc" => &[
+            "spi" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "miso",
+                "address",
+                "channel",
+                "value",
+                "responder",
+            ],
+            "i2c" | "adc" => &[
                 "name",
                 "kind",
                 "peripheral",
@@ -2730,6 +2920,7 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             channel: None,
             value: None,
             connect_after_us: None,
+            responder: None,
         };
         if kind == "usb_cdc" {
             let delay = match raw.get("connect_after_us") {
@@ -2748,6 +2939,14 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             if let Some(item) = raw.get("miso") {
                 if !item.is_null() {
                     device.miso = Some(parse_u32(item, &format!("devices[{index}].miso"))?);
+                }
+            }
+            if let Some(item) = raw.get("responder") {
+                if !item.is_null() {
+                    device.responder = Some(parse_spi_responder(
+                        item,
+                        &format!("devices[{index}].responder"),
+                    )?);
                 }
             }
         } else if kind == "i2c" {
@@ -3942,6 +4141,19 @@ devices:
             bare.contains("requires a devices entry of kind i2c"),
             "{bare}"
         );
+        let responder = parse_config(
+            serde_yaml::from_str(
+                "name: bus\narch: cortex-m\nchip: stm32f407\ndevices:\n  - name: bus\n    kind: spi\n    peripheral: spi1\n    responder:\n      read_mask: 0x80\n      addr_mask: 0x7F\n      echo: true\n      regs: {0x0F: 0x11}\n      forward: [{from: 0x01, to: 0x02}]\n      map: {0x9F: [0x00, 0xEF]}\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let spec = responder.devices[0].responder.as_ref().expect("responder");
+        assert_eq!(spec.read_mask, 0x80);
+        assert_eq!(spec.regs, vec![(0x0F, 0x11)]);
+        assert_eq!(spec.forward, vec![(0x01, 0x02)]);
+        assert_eq!(spec.map, vec![(0x9F, vec![0x00, 0xEF])]);
+
         let missing = parse_config(
             serde_yaml::from_str(
                 "name: bus\narch: cortex-m\nchip: stm32f407\nfuzz: {mode: spi, spi: {name: nope}}\ndevices:\n  - {name: bus, kind: spi, peripheral: spi1}\n",

@@ -252,6 +252,8 @@ class Stm32F4:
             if kind == "spi":
                 if "miso" in device:
                     config["miso"] = device["miso"]
+                if "responder" in device:
+                    config["responder"] = device["responder"]
             elif kind == "i2c":
                 addresses = list(config.get("ack_addresses") or [])
                 addresses.append(device["address"])
