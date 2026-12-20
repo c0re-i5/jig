@@ -72,6 +72,71 @@ pub struct InspectReport {
     pub has_usb_otg_fs: bool,
 }
 
+/// Infer a page-aligned STM32 flash load base for a raw `.bin` whose vector
+/// table points at handlers outside `[0x08000000, 0x08000000 + file_len)`.
+pub fn infer_raw_bin_base(raw: &[u8]) -> u32 {
+    if raw.len() < 8 {
+        return DEFAULT_FLASH_BASE;
+    }
+    let file_len = raw.len() as u32;
+    let words = (raw.len() / 4).min(16);
+    let mut handlers = Vec::new();
+    for index in 1..words {
+        let off = index * 4;
+        let word = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        if word == 0 || (word & 1) == 0 {
+            continue;
+        }
+        let pc = word & !1;
+        if stm32_flash_addr(pc) {
+            handlers.push(pc);
+        }
+    }
+    if handlers.is_empty() {
+        return DEFAULT_FLASH_BASE;
+    }
+    let default_end = DEFAULT_FLASH_BASE.saturating_add(file_len);
+    if handlers
+        .iter()
+        .all(|&pc| pc >= DEFAULT_FLASH_BASE && pc < default_end)
+    {
+        return DEFAULT_FLASH_BASE;
+    }
+    let min_handler = *handlers.iter().min().unwrap();
+    let max_handler = *handlers.iter().max().unwrap();
+    let hi = min_handler & !0xFFF;
+    if hi < DEFAULT_FLASH_BASE {
+        return DEFAULT_FLASH_BASE;
+    }
+    let min_needed = if max_handler.saturating_add(1) > file_len {
+        max_handler
+            .saturating_add(1)
+            .saturating_sub(file_len)
+            .saturating_add(0xFFF)
+            & !0xFFF
+    } else {
+        DEFAULT_FLASH_BASE
+    };
+    let lo = min_needed.max(DEFAULT_FLASH_BASE);
+    if lo > hi {
+        return DEFAULT_FLASH_BASE;
+    }
+    let mut base = hi;
+    loop {
+        if handlers
+            .iter()
+            .all(|&pc| pc >= base && pc < base.saturating_add(file_len))
+        {
+            return base;
+        }
+        if base < lo.saturating_add(0x1000) {
+            break;
+        }
+        base -= 0x1000;
+    }
+    DEFAULT_FLASH_BASE
+}
+
 /// Auto-detect ELF32-LE ARM, Intel HEX, or raw binary and flatten to a single
 /// flash-aligned byte slice (gap-filled with 0xFF).
 pub fn load_firmware(raw: &[u8], default_base: u32) -> Result<LoadedFirmware, String> {
@@ -348,23 +413,42 @@ fn flatten_chunks(
 /// Inspect a firmware image: detect format, vector table, 1 KiB-aligned
 /// peripheral constants, and best-guess chip profile.
 pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<InspectReport, String> {
-    let loaded = load_firmware(raw, base_override.unwrap_or(DEFAULT_FLASH_BASE))?;
+    let default_base = if let Some(base) = base_override {
+        base
+    } else if !raw.starts_with(ELF_MAGIC) && !looks_like_ihex(raw) {
+        infer_raw_bin_base(raw)
+    } else {
+        DEFAULT_FLASH_BASE
+    };
+    let loaded = load_firmware(raw, default_base)?;
     let vector = detect_vector_table(&loaded);
 
     let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut usart_isr = false;
     for word_bytes in loaded.image.as_chunks::<4>().0 {
         let w = u32::from_le_bytes(*word_bytes);
+        if w == 0x4001_381C || w == 0x4000_441C || w == 0x4000_801C {
+            usart_isr = true;
+        }
         let in_periph = (0x4000_0000..0x4010_0000).contains(&w)
             || (0x4100_0000..0x4110_0000).contains(&w)
             || (0x4800_0000..0x4810_0000).contains(&w)
-            || (0x5000_0000..0x5100_0000).contains(&w);
+            || (0x5000_0000..0x5100_0000).contains(&w)
+            || (0x5800_0000..0x5810_0000).contains(&w);
         if in_periph {
             let aligned = w & !0x3FF;
             *counts.entry(aligned).or_insert(0) += 1;
         }
     }
 
-    let suggested_chip = guess_chip(&counts, vector.as_ref(), loaded.image.len(), loaded.base);
+    let suggested_chip = guess_chip(
+        &counts,
+        vector.as_ref(),
+        loaded.image.len(),
+        loaded.base,
+        usart_isr,
+        elf_cpu_arch(raw),
+    );
     let family = chip_family(suggested_chip.as_deref());
     let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
 
@@ -397,6 +481,10 @@ enum ChipFamily {
     F1,
     L1,
     L4,
+    F0,
+    F3,
+    Wb,
+    Wl,
     Sam3x,
     Samd,
     K64,
@@ -407,6 +495,10 @@ fn chip_family(name: Option<&str>) -> ChipFamily {
         Some(name) if name.starts_with("stm32f1") || name.starts_with("gd32f1") => ChipFamily::F1,
         Some(name) if name.starts_with("stm32l1") => ChipFamily::L1,
         Some(name) if name.starts_with("stm32l4") => ChipFamily::L4,
+        Some(name) if name.starts_with("stm32f0") => ChipFamily::F0,
+        Some(name) if name.starts_with("stm32f3") => ChipFamily::F3,
+        Some(name) if name.starts_with("stm32wb") => ChipFamily::Wb,
+        Some(name) if name.starts_with("stm32wl") => ChipFamily::Wl,
         Some(name) if name.starts_with("sam3x") => ChipFamily::Sam3x,
         Some(name) if name.starts_with("samd") || name.starts_with("samr21") => ChipFamily::Samd,
         Some(name) if name == "kinetis_k64f" || name == "mk64f12" => ChipFamily::K64,
@@ -420,6 +512,8 @@ fn label_for_family(base: u32, family: ChipFamily) -> Option<&'static str> {
         ChipFamily::F4 => label_peripheral(base, false),
         ChipFamily::L1 => label_l1(base),
         ChipFamily::L4 => label_l4(base),
+        ChipFamily::F0 | ChipFamily::F3 => label_f0_f3(base),
+        ChipFamily::Wb | ChipFamily::Wl => label_wb_wl(base),
         ChipFamily::Sam3x => label_sam3x(base),
         ChipFamily::Samd => label_samd(base),
         ChipFamily::K64 => label_k64(base),
@@ -525,7 +619,8 @@ pub fn profile_flash_base(chip: &str) -> u32 {
 pub fn profile_flash_kb(chip: &str) -> u32 {
     match chip {
         "stm32f103c8" => 64,
-        "stm32f103" | "gd32f103" | "samd21" | "samd" | "samr21" => 256,
+        "stm32f103" | "gd32f103" | "samd21" | "samd" | "samr21" | "stm32f0" | "stm32f030"
+        | "stm32f3" | "stm32f303" | "stm32wl" => 256,
         "stm32l152" | "stm32l1" | "sam3x" | "sam3x8e" => 512,
         "stm32f429" => 2048,
         _ => 1024,
@@ -582,11 +677,142 @@ fn low_flash_addr(addr: u32) -> bool {
     addr < 0x0008_0000
 }
 
+fn elf_cpu_arch(raw: &[u8]) -> Option<u8> {
+    if !raw.starts_with(ELF_MAGIC) || raw.len() < 52 {
+        return None;
+    }
+    let e_shoff = read_u32_le(raw, 32).ok()? as usize;
+    let e_shentsize = read_u16_le(raw, 46).ok()? as usize;
+    let e_shnum = read_u16_le(raw, 48).ok()? as usize;
+    let e_shstrndx = read_u16_le(raw, 50).ok()? as usize;
+    if e_shentsize < 40 || e_shnum == 0 || e_shoff == 0 {
+        return None;
+    }
+    let shstr = e_shoff.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
+    let str_off = read_u32_le(raw, shstr + 16).ok()? as usize;
+    let str_size = read_u32_le(raw, shstr + 20).ok()? as usize;
+    let strings = raw.get(str_off..str_off.checked_add(str_size)?)?;
+    for index in 0..e_shnum {
+        let off = e_shoff.checked_add(index.checked_mul(e_shentsize)?)?;
+        if off + 40 > raw.len() {
+            return None;
+        }
+        let name_off = read_u32_le(raw, off).ok()? as usize;
+        let name = strings.get(name_off..).and_then(|tail| {
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            std::str::from_utf8(&tail[..end]).ok()
+        })?;
+        if name != ".ARM.attributes" {
+            continue;
+        }
+        let data_off = read_u32_le(raw, off + 16).ok()? as usize;
+        let data_size = read_u32_le(raw, off + 20).ok()? as usize;
+        let data = raw.get(data_off..data_off.checked_add(data_size)?)?;
+        return arm_attr_cpu_arch(data);
+    }
+    None
+}
+
+fn arm_attr_cpu_arch(data: &[u8]) -> Option<u8> {
+    if data.first().copied() != Some(b'A') {
+        return None;
+    }
+    let mut index = 1usize;
+    while index + 4 <= data.len() {
+        let len = u32::from_le_bytes(data[index..index + 4].try_into().ok()?) as usize;
+        if len < 5 || index + len > data.len() {
+            break;
+        }
+        let body = &data[index + 4..index + len];
+        if let Some(arch) = arm_vendor_cpu_arch(body) {
+            return Some(arch);
+        }
+        index += len;
+    }
+    None
+}
+
+fn arm_vendor_cpu_arch(body: &[u8]) -> Option<u8> {
+    let nul = body.iter().position(|&b| b == 0)?;
+    if &body[..nul] != b"aeabi" {
+        return None;
+    }
+    let mut index = nul + 1;
+    while index < body.len() {
+        let tag = body[index];
+        index += 1;
+        if tag == 1 {
+            if index + 4 > body.len() {
+                return None;
+            }
+            let sub_len = u32::from_le_bytes(body[index..index + 4].try_into().ok()?) as usize;
+            if sub_len < 5 || index + sub_len > body.len() {
+                return None;
+            }
+            let mut cursor = index + 4;
+            let end = index + sub_len;
+            while cursor < end {
+                let (sub_tag, next) = read_uleb128(body, cursor)?;
+                cursor = next;
+                if sub_tag == 6 {
+                    let (arch, _) = read_uleb128(body, cursor)?;
+                    return u8::try_from(arch).ok();
+                }
+                if sub_tag == 4 || sub_tag == 5 || sub_tag == 32 || sub_tag == 65 || sub_tag == 67 {
+                    let nul = body[cursor..end].iter().position(|&b| b == 0)?;
+                    cursor += nul + 1;
+                } else {
+                    let (_, next) = read_uleb128(body, cursor)?;
+                    cursor = next;
+                }
+            }
+            return None;
+        }
+        if tag == 2 || tag == 3 {
+            if index + 4 > body.len() {
+                return None;
+            }
+            let sub_len = u32::from_le_bytes(body[index..index + 4].try_into().ok()?) as usize;
+            if sub_len < 4 {
+                return None;
+            }
+            index += sub_len;
+        } else {
+            let (_, next) = read_uleb128(body, index)?;
+            index = next;
+        }
+    }
+    None
+}
+
+fn read_uleb128(data: &[u8], mut index: usize) -> Option<(u32, usize)> {
+    let mut value = 0u32;
+    let mut shift = 0;
+    loop {
+        let byte = *data.get(index)?;
+        index += 1;
+        value |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, index));
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+fn cortex_m0_hint(cpu_arch: Option<u8>, sp: u32) -> bool {
+    matches!(cpu_arch, Some(11 | 12)) || (cpu_arch.is_none() && sp != 0 && sp <= 0x2000_4000)
+}
+
 fn guess_chip(
     counts: &BTreeMap<u32, usize>,
     vector: Option<&VectorInfo>,
     image_len: usize,
     image_base: u32,
+    usart_isr: bool,
+    cpu_arch: Option<u8>,
 ) -> Option<String> {
     let has = |addr: u32| counts.contains_key(&addr);
     let mut f4_score: usize = 0;
@@ -652,7 +878,7 @@ fn guess_chip(
         l1_score = 0;
     }
 
-    // L4 shares F1 RCC/FLASH/USART1 bases and puts GPIO on AHB2 at 0x48000000.
+    // L4/F0/F3 share F1 RCC/FLASH/USART1 bases and put GPIO on AHB2 at 0x48000000.
     if has(0x4002_1000) {
         l4_score += 2;
     }
@@ -668,8 +894,15 @@ fn guess_chip(
     if has(0x4800_0400) {
         l4_score += 1;
     }
+    if usart_isr {
+        l4_score += 2;
+    }
     if !has(0x4800_0000) || has(0x4001_0800) || has(0x4002_0000) || has(0x4002_3800) {
         l4_score = 0;
+    }
+    // F1 GPIO sits at 0x40010800. AHB2 GPIO plus F1 RCC is never an F1 part.
+    if has(0x4800_0000) && has(0x4002_1000) && !has(0x4001_0800) {
+        f1_score = 0;
     }
 
     // PMC sits at 0x400E0600, which the 1 KiB scan stores as 0x400E0400.
@@ -758,6 +991,12 @@ fn guess_chip(
         l4_score = 0;
         sam3x_score = 0;
     }
+    if has(0x5800_0000) && stm32_image {
+        if has(0x5801_0000) || has(0x5800_1400) {
+            return Some("stm32wl".to_string());
+        }
+        return Some("stm32wb".to_string());
+    }
     if k64_score >= f4_score
         && k64_score >= f1_score
         && k64_score >= l1_score
@@ -789,6 +1028,26 @@ fn guess_chip(
         return Some("samd21".to_string());
     }
     if l4_score >= 6 && l4_score >= f4_score && l4_score >= f1_score && l4_score >= l1_score {
+        if cortex_m0_hint(cpu_arch, sp) {
+            return Some("stm32f0".to_string());
+        }
+        if has(0x5000_0000) && !has(0x4000_8000) && !has(0x5000_4000) {
+            return Some("stm32f3".to_string());
+        }
+        return Some("stm32l4".to_string());
+    }
+    if has(0x4800_0000)
+        && has(0x4002_1000)
+        && !has(0x4001_0800)
+        && stm32_image
+        && (usart_isr || has(0x4001_3800) || has(0x4002_2000))
+    {
+        if cortex_m0_hint(cpu_arch, sp) {
+            return Some("stm32f0".to_string());
+        }
+        if has(0x5000_0000) && !has(0x4000_8000) {
+            return Some("stm32f3".to_string());
+        }
         return Some("stm32l4".to_string());
     }
     if l1_score >= 6 && l1_score >= f4_score && l1_score >= f1_score {
@@ -854,6 +1113,40 @@ fn label_k64(base: u32) -> Option<&'static str> {
         0x400E_A000 => Some("UART4"),
         0x400E_B000 => Some("UART5"),
         0x400F_F000 => Some("GPIOA"),
+        _ => None,
+    }
+}
+
+fn label_wb_wl(base: u32) -> Option<&'static str> {
+    match base {
+        0x4000_0000 => Some("TIM2"),
+        0x4000_0400 => Some("TIM3"),
+        0x4000_2800 => Some("RTC"),
+        0x4000_4400 => Some("USART2"),
+        0x4000_8000 => Some("LPUART1"),
+        0x4001_3800 => Some("USART1"),
+        0x4800_0000 => Some("GPIOA"),
+        0x4800_0400 => Some("GPIOB"),
+        0x4800_0800 => Some("GPIOC"),
+        0x5800_0000 => Some("RCC"),
+        0x5800_0400 => Some("PWR"),
+        0x5800_4000 => Some("FLASH"),
+        _ => None,
+    }
+}
+
+fn label_f0_f3(base: u32) -> Option<&'static str> {
+    match base {
+        0x4000_0000 => Some("TIM2"),
+        0x4000_0400 => Some("TIM3"),
+        0x4000_4400 => Some("USART2"),
+        0x4001_3800 => Some("USART1"),
+        0x4002_1000 => Some("RCC"),
+        0x4002_2000 => Some("FLASH"),
+        0x4800_0000 => Some("GPIOA"),
+        0x4800_0400 => Some("GPIOB"),
+        0x4800_0800 => Some("GPIOC"),
+        0x5000_0000 => Some("ADC1"),
         _ => None,
     }
 }
@@ -1180,18 +1473,20 @@ pub fn generate_init_yaml(
     let chip = chip_override
         .or(report.suggested_chip.as_deref())
         .ok_or_else(|| {
-            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, stm32l152, stm32l4, sam3x, samd21, kinetis_k64f)"
+            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, stm32l152, stm32l4, stm32f0, stm32f3, stm32wb, stm32wl, sam3x, samd21, kinetis_k64f)"
                 .to_string()
         })?;
     let cpu = match chip {
         "stm32f405" | "stm32f407" | "stm32f429" | "stm32l4" | "stm32l476" | "stm32l432"
-        | "kinetis_k64f" | "mk64f12" => "cortex-m4f",
+        | "stm32f3" | "stm32f303" | "stm32wb" | "stm32wl" | "kinetis_k64f" | "mk64f12" => {
+            "cortex-m4f"
+        }
         "stm32f103" | "stm32f103c8" | "gd32f103" | "stm32l152" | "stm32l1" | "sam3x"
         | "sam3x8e" => "cortex-m3",
-        "samd21" | "samd" | "samr21" => "cortex-m0",
+        "stm32f0" | "stm32f030" | "samd21" | "samd" | "samr21" => "cortex-m0",
         other => {
             return Err(format!(
-                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, mk64f12)"
+                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, mk64f12)"
             ));
         }
     };
@@ -1646,5 +1941,207 @@ mod tests {
         assert_eq!(label_for_chip("samr21", 0x4200_1C00), Some("SERCOM5"));
         assert_eq!(label_for_chip("stm32f405", 0x4002_1000), Some("GPIOE"));
         assert_eq!(label_for_chip("stm32f405", 0x4000_0C00), Some("TIM5"));
+        assert_eq!(label_for_chip("stm32wb", 0x5800_0000), Some("RCC"));
+        assert_eq!(label_for_chip("stm32wl", 0x5800_0000), Some("RCC"));
+        assert_eq!(label_for_chip("stm32f0", 0x4800_0000), Some("GPIOA"));
+        assert_eq!(label_for_chip("stm32f3", 0x4002_1000), Some("RCC"));
+    }
+
+    fn blob_with_words(words: &[u32]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        for word in words {
+            blob.extend_from_slice(&word.to_le_bytes());
+        }
+        blob
+    }
+
+    #[test]
+    fn inspect_detects_f103_l4_f0_f3_and_5800_rcc_families() {
+        let mut f103 = blob_with_words(&[
+            0x2000_C000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_0800,
+        ]);
+        f103.resize(80 * 1024, 0);
+        let report = inspect_firmware(&f103, None).expect("f103");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
+
+        let l4 = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0000,
+            0x4000_8000,
+        ]);
+        let report = inspect_firmware(&l4, None).expect("l4");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+        let yaml = generate_init_yaml(&report, None, "l4", false).expect("init l4");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.chip.as_deref(), Some("stm32l4"));
+
+        let f0 = blob_with_words(&[
+            0x2000_2000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0000,
+        ]);
+        let report = inspect_firmware(&f0, None).expect("f0");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f0"));
+        let yaml = generate_init_yaml(&report, None, "f0", false).expect("init f0");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.cpu.as_deref(), Some("cortex-m0"));
+        assert_eq!(
+            parsed
+                .memory
+                .iter()
+                .find(|region| region.name == "gpioa")
+                .unwrap()
+                .base,
+            0x4800_0000
+        );
+
+        let f3 = blob_with_words(&[
+            0x2000_C000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0000,
+            0x5000_0000,
+        ]);
+        let report = inspect_firmware(&f3, None).expect("f3");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f3"));
+        let yaml = generate_init_yaml(&report, None, "f3", false).expect("init f3");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.chip.as_deref(), Some("stm32f3"));
+
+        let wb = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_0000,
+            0x5800_0400,
+            0x4800_0000,
+            0x4001_3800,
+            0x4001_381C,
+        ]);
+        let report = inspect_firmware(&wb, None).expect("wb");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+        assert!(report
+            .peripherals
+            .iter()
+            .any(|hit| hit.base == 0x5800_0000 && hit.label == Some("RCC")));
+        let yaml = generate_init_yaml(&report, None, "wb", false).expect("init wb");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(
+            parsed
+                .memory
+                .iter()
+                .find(|region| region.name == "rcc")
+                .unwrap()
+                .base,
+            0x5800_0000
+        );
+
+        let wl = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_0000,
+            0x5801_0000,
+            0x4800_0000,
+            0x4001_3800,
+        ]);
+        let report = inspect_firmware(&wl, None).expect("wl");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
+    }
+
+    #[test]
+    fn elf_m0_attributes_select_f0_over_l4() {
+        let mut vectors = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4800_0000,
+        ]);
+        vectors.resize(0x40, 0);
+        let mut elf = make_elf32(&[(0x0800_0000, &vectors)], 0x0800_0009);
+        // Minimal section table with .ARM.attributes Tag_CPU_arch = 11 (v6-M).
+        let shstr = b"\0.ARM.attributes\0.shstrtab\0";
+        let mut attrs = vec![b'A'];
+        let vendor = {
+            let mut body = b"aeabi\0".to_vec();
+            body.push(1); // File subsection
+            let mut file = Vec::new();
+            file.extend_from_slice(&0u32.to_le_bytes()); // length patched later
+            file.push(6); // Tag_CPU_arch
+            file.push(11);
+            let file_len = (file.len() as u32).to_le_bytes();
+            file[0..4].copy_from_slice(&file_len);
+            body.extend_from_slice(&file);
+            body
+        };
+        let vendor_len = (vendor.len() as u32 + 4).to_le_bytes();
+        attrs.extend_from_slice(&vendor_len);
+        attrs.extend_from_slice(&vendor);
+
+        let shoff = elf.len() as u32;
+        let shstr_off = shoff + 40 * 3;
+        let attr_off = shstr_off + shstr.len() as u32;
+        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf[48..50].copy_from_slice(&3u16.to_le_bytes());
+        elf[50..52].copy_from_slice(&2u16.to_le_bytes());
+        elf.resize(attr_off as usize + attrs.len(), 0);
+        // shdr 1: .ARM.attributes
+        let sh1 = shoff as usize + 40;
+        elf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[sh1 + 16..sh1 + 20].copy_from_slice(&attr_off.to_le_bytes());
+        elf[sh1 + 20..sh1 + 24].copy_from_slice(&(attrs.len() as u32).to_le_bytes());
+        // shdr 2: .shstrtab
+        let sh2 = shoff as usize + 80;
+        elf[sh2..sh2 + 4].copy_from_slice(&17u32.to_le_bytes());
+        elf[sh2 + 16..sh2 + 20].copy_from_slice(&shstr_off.to_le_bytes());
+        elf[sh2 + 20..sh2 + 24].copy_from_slice(&(shstr.len() as u32).to_le_bytes());
+        elf[shstr_off as usize..shstr_off as usize + shstr.len()].copy_from_slice(shstr);
+        elf[attr_off as usize..attr_off as usize + attrs.len()].copy_from_slice(&attrs);
+
+        let report = inspect_firmware(&elf, None).expect("elf f0");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f0"));
+    }
+
+    #[test]
+    fn raw_bin_keeps_08000000_when_vectors_fit_and_infers_bootloader_offset() {
+        let mut standard = vec![0u8; 0x200];
+        standard[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        standard[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        standard[8..12].copy_from_slice(&0x0800_0041u32.to_le_bytes());
+        assert_eq!(infer_raw_bin_base(&standard), 0x0800_0000);
+        let report = inspect_firmware(&standard, None).expect("standard");
+        assert_eq!(report.base, 0x0800_0000);
+
+        let mut offset = vec![0u8; 0x200];
+        offset[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        offset[4..8].copy_from_slice(&0x0800_C101u32.to_le_bytes());
+        offset[8..12].copy_from_slice(&0x0800_C141u32.to_le_bytes());
+        offset[12..16].copy_from_slice(&0x0800_C181u32.to_le_bytes());
+        assert_eq!(infer_raw_bin_base(&offset), 0x0800_C000);
+        let report = inspect_firmware(&offset, None).expect("offset");
+        assert_eq!(report.base, 0x0800_C000);
+        let yaml = generate_init_yaml(&report, Some("stm32f103"), "off", false).expect("yaml");
+        assert!(yaml.contains("base: 0x0800c000") || yaml.contains("base: 0x0800C000"), "{yaml}");
+
+        let forced = inspect_firmware(&offset, Some(0x0800_0000)).expect("forced");
+        assert_eq!(forced.base, 0x0800_0000);
     }
 }

@@ -285,7 +285,7 @@ impl Campaign {
         }
         if config.chip.is_some() && !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, or mk64f12"
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, or mk64f12"
                     .to_string(),
             );
         }
@@ -1677,7 +1677,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 }
             }
             Some("stm32_gpio")
-                if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                if (f4_chip(config) || l1_chip(config) || ahb2_chip(config))
                     && !config.watched_gpio.contains(&region.name) =>
             {
                 let (level_set, level_bits) = gpio_levels(&region.config);
@@ -1776,7 +1776,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 note(index, DevKind::AdcF4);
             }
             Some(kind)
-                if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                if (stm32_chip(config) || sam_chip(config) || config.chip.is_none())
                     && f4_kind(kind).is_some() =>
             {
                 let idcode = num(&region.config, "idcode").unwrap_or(if l1_chip(config) {
@@ -1791,10 +1791,16 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 else {
                     return Err(format!("add_f4 rejected {}", region.name));
                 };
+                if kind == "stm32_flash" {
+                    eng.set_flash_layout(index, flash_layout(config));
+                }
                 note(index, DevKind::Cells);
             }
             Some("stm32_mmio")
-                if f4_chip(config) || l1_chip(config) || l4_chip(config) || sam_chip(config) =>
+                if f4_chip(config)
+                    || l1_chip(config)
+                    || ahb2_chip(config)
+                    || sam_chip(config) =>
             {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
@@ -1811,6 +1817,21 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     size: region.size,
                     kind: 3,
                     hse: num(&region.config, "hse_hz").unwrap_or(8_000_000),
+                    hsi: num(&region.config, "hsi_hz").unwrap_or(16_000_000),
+                });
+                note(index, DevKind::Cells);
+                let cells = [JigCell {
+                    off: 0,
+                    val: 0x0000_0003,
+                }];
+                eng.set_cells(index as u32, &cells);
+            }
+            Some("stm32wb_rcc") if wb_chip(config) || wl_chip(config) => {
+                let index = eng.add_rcc(&JigRccInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 4,
+                    hse: num(&region.config, "hse_hz").unwrap_or(32_000_000),
                     hsi: num(&region.config, "hsi_hz").unwrap_or(16_000_000),
                 });
                 note(index, DevKind::Cells);
@@ -2404,6 +2425,12 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "stm32l4"
                 | "stm32l476"
                 | "stm32l432"
+                | "stm32f0"
+                | "stm32f030"
+                | "stm32f3"
+                | "stm32f303"
+                | "stm32wb"
+                | "stm32wl"
                 | "sam3x"
                 | "sam3x8e"
                 | "samd21"
@@ -2443,6 +2470,61 @@ fn l4_chip(config: &MachineConfig) -> bool {
         config.chip.as_deref(),
         Some("stm32l4" | "stm32l476" | "stm32l432")
     )
+}
+
+fn f0_chip(config: &MachineConfig) -> bool {
+    matches!(config.chip.as_deref(), Some("stm32f0" | "stm32f030"))
+}
+
+fn f3_chip(config: &MachineConfig) -> bool {
+    matches!(config.chip.as_deref(), Some("stm32f3" | "stm32f303"))
+}
+
+fn wb_chip(config: &MachineConfig) -> bool {
+    matches!(config.chip.as_deref(), Some("stm32wb"))
+}
+
+fn wl_chip(config: &MachineConfig) -> bool {
+    matches!(config.chip.as_deref(), Some("stm32wl"))
+}
+
+fn ahb2_chip(config: &MachineConfig) -> bool {
+    l4_chip(config) || f0_chip(config) || f3_chip(config) || wb_chip(config) || wl_chip(config)
+}
+
+fn stm32_chip(config: &MachineConfig) -> bool {
+    matches!(
+        config.chip.as_deref(),
+        Some(
+            "stm32f103"
+                | "stm32f103c8"
+                | "gd32f103"
+                | "stm32f405"
+                | "stm32f407"
+                | "stm32f429"
+                | "stm32l152"
+                | "stm32l1"
+                | "stm32l4"
+                | "stm32l476"
+                | "stm32l432"
+                | "stm32f0"
+                | "stm32f030"
+                | "stm32f3"
+                | "stm32f303"
+                | "stm32wb"
+                | "stm32wl"
+        )
+    )
+}
+
+fn flash_layout(config: &MachineConfig) -> u32 {
+    if l4_chip(config) || wb_chip(config) || wl_chip(config) {
+        2
+    } else if f4_chip(config) {
+        0
+    } else {
+        1
+    }
 }
 
 fn sam_chip(config: &MachineConfig) -> bool {
@@ -2495,19 +2577,23 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32l1_rcc") => l1_chip(config),
         Some("stm32l4_rcc") => l4_chip(config),
+        Some("stm32wb_rcc") => wb_chip(config) || wl_chip(config),
         Some("stm32_gpio") => {
-            (f4_chip(config) || l1_chip(config) || l4_chip(config))
+            (f4_chip(config) || l1_chip(config) || ahb2_chip(config))
                 && !config.watched_gpio.contains(&region.name)
         }
         Some("stm32_rcc") => f4_chip(config),
         Some(kind)
-            if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+            if (stm32_chip(config) || sam_chip(config) || config.chip.is_none())
                 && f4_kind(kind).is_some() =>
         {
             true
         }
         Some("stm32_mmio")
-            if f4_chip(config) || l1_chip(config) || l4_chip(config) || sam_chip(config) =>
+            if f4_chip(config)
+                || l1_chip(config)
+                || ahb2_chip(config)
+                || sam_chip(config) =>
         {
             true
         }
@@ -3193,5 +3279,93 @@ run:
         assert_eq!(restored.status, "halted", "{restored:?}");
         assert_eq!(restored.detail, "bkpt", "{restored:?}");
         assert_eq!(it_end_of(&campaign.eng), 0, "{restored:?}");
+    }
+
+    fn push_u16(img: &mut Vec<u8>, value: u16) {
+        img.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(img: &mut Vec<u8>, value: u32) {
+        img.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn ldr_pc(img: &[u8], rt: u16, pool_off: usize) -> u16 {
+        let base = (img.len() + 4) & !3;
+        let diff = pool_off - base;
+        assert!(diff.is_multiple_of(4) && diff / 4 <= 255);
+        0x4800 | (rt << 8) | ((diff / 4) as u16)
+    }
+
+    #[test]
+    fn flash_boot_writes_survive_checkpoint_restore_and_unmapped_writes_fault() {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2000_5000);
+        push_u32(&mut img, 0x0800_0009);
+        let insn = ldr_pc(&img, 0, 0x40);
+        push_u16(&mut img, insn);
+        let insn = ldr_pc(&img, 1, 0x44);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6041); // str r1, [r0, #4] KEY1
+        let insn = ldr_pc(&img, 1, 0x48);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6041); // KEY2
+        push_u16(&mut img, 0x2101); // movs r1, #1
+        push_u16(&mut img, 0x6101); // str r1, [r0, #0x10] PG
+        let insn = ldr_pc(&img, 2, 0x4C);
+        push_u16(&mut img, insn);
+        let insn = ldr_pc(&img, 3, 0x50);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6013); // str r3, [r2]
+        push_u16(&mut img, 0xBF00);
+        push_u16(&mut img, 0xBF00);
+        push_u16(&mut img, 0xBF00);
+        push_u16(&mut img, 0xBF00);
+        let insn = ldr_pc(&img, 3, 0x54);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6013); // second write
+        push_u16(&mut img, 0xE7FE); // b .
+        while img.len() < 0x40 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4002_2000); // FLASH
+        push_u32(&mut img, 0x4567_0123);
+        push_u32(&mut img, 0xCDEF_89AB);
+        push_u32(&mut img, 0x0800_4000);
+        push_u32(&mut img, 0xA5A5_A5A5);
+        push_u32(&mut img, 0x5A5A_5A5A);
+
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: flash\narch: cortex-m\nchip: stm32f103\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n  halt_on_bkpt: true\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut campaign = Campaign::boot(&cfg, &img).expect("boot");
+        let first = campaign.execute(16, 1000, None, false).expect("program");
+        assert_ne!(first.status, "fault", "{first:?}");
+        let written = campaign.read_bytes(0x0800_4000, 4).expect("read");
+        assert_eq!(written, 0xA5A5_A5A5u32.to_le_bytes());
+        campaign.capture().expect("checkpoint");
+        let second = campaign.execute(24, 1000, None, false).expect("mutate");
+        assert_ne!(second.status, "fault", "{second:?}");
+        let mutated = campaign.read_bytes(0x0800_4000, 4).expect("mut");
+        assert_eq!(mutated, 0x5A5A_5A5Au32.to_le_bytes());
+        campaign.restore().expect("restore");
+        let restored = campaign.read_bytes(0x0800_4000, 4).expect("restored");
+        assert_eq!(restored, 0xA5A5_A5A5u32.to_le_bytes());
+
+        let mut fault = Vec::new();
+        push_u32(&mut fault, 0x2000_5000);
+        push_u32(&mut fault, 0x0800_0009);
+        push_u16(&mut fault, 0x2000); // movs r0, #0
+        push_u16(&mut fault, 0x6003); // str r3, [r0]
+        let mut bad = Campaign::boot(&cfg, &fault).expect("boot fault");
+        let stop = bad.execute(8, 1000, None, false).expect("run");
+        assert_eq!(stop.status, "fault", "{stop:?}");
+        assert!(
+            stop.detail.contains("prot write") || stop.detail.contains("unmapped"),
+            "{stop:?}"
+        );
     }
 }
