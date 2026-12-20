@@ -705,6 +705,11 @@ impl Campaign {
         out
     }
 
+    /// True when a USB device controller is attached to this campaign.
+    pub(crate) fn usb_attached(&self) -> bool {
+        !self.all_usbs.is_empty()
+    }
+
     /// `(name, receiver_on, rx_irq, status_polls, rx_reads)` for every UART.
     pub(crate) fn uart_rx_snapshot(&self) -> Vec<(String, bool, bool, u32, u32)> {
         let mut out = Vec::new();
@@ -1277,6 +1282,15 @@ impl Campaign {
                 if !self.eng.faulted() && timed_out == 0 && under_limit {
                     let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
                     start_pc = u64::from(pc & !1) | 1;
+                    continue;
+                }
+            }
+            if status != unicorn_ffi::UC_ERR_OK || self.eng.faulted() {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
+                if let Some(target) = self.eng.recover_exc_return_fetch(pc) {
+                    status = unicorn_ffi::UC_ERR_OK;
+                    start_pc = u64::from(target & !1) | 1;
+                    restarts = restarts.saturating_add(1);
                     continue;
                 }
             }

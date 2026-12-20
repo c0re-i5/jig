@@ -292,10 +292,16 @@ impl UsbFs {
         if self.cntr & (CNTR_FRES | CNTR_PDWN) != 0 {
             return false;
         }
-        if self.pullup_required && self.bcdr & BCDR_DPPU == 0 {
-            return false;
+        // Power-down and force-reset clear is the connect edge. Families with
+        // an internal pull-up also set BCDR.DPPU; others signal readiness by
+        // enabling the reset interrupt.
+        let resetm = self.cntr & CNTR_RESETM != 0;
+        let dppu = self.bcdr & BCDR_DPPU != 0;
+        if self.pullup_required {
+            dppu || resetm
+        } else {
+            resetm || dppu || self.cntr & CNTR_CTRM != 0
         }
-        self.cntr & (CNTR_CTRM | CNTR_RESETM) != 0
     }
 
     fn poll(&mut self) {
@@ -1167,6 +1173,17 @@ mod tests {
         wr(&mut usb, ISTR, u32::from(ISTR_SOF));
         assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_RESET, 0);
         assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_SOF, 0);
+    }
+
+    #[test]
+    fn hal_connect_sequence_raises_reset_and_the_configured_irq() {
+        let mut usb = packed();
+        assert!(usb.write(CNTR, 4, u32::from(CNTR_CTRM | CNTR_RESETM)));
+        assert!(usb.write(BCDR, 4, u32::from(BCDR_DPPU)));
+        usb.tick(0);
+        assert_ne!(usb.read(ISTR, 4).unwrap() as u16 & ISTR_RESET, 0);
+        assert!(usb.irq_asserted());
+        assert_eq!(usb.irq(), 31);
     }
 
     #[test]

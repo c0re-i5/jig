@@ -709,6 +709,9 @@ pub struct Engine {
     pub stop_detail: String,
     pub exc_entries: u64,
     pub exc_returns: u64,
+    /// Hostless stops taken because an exception return unstacked an even or
+    /// unmapped thread LR. A normal mapped Thumb LR leaves this unchanged.
+    pub exc_return_stops: u64,
     pub fault_text: String,
     mmio_log: Option<mmio_trace::MmioLog>,
     poll: poll::PollState,
@@ -872,6 +875,7 @@ impl Engine {
             stop_detail: String::new(),
             exc_entries: 0,
             exc_returns: 0,
+            exc_return_stops: 0,
             fault_text: String::new(),
             mmio_log: None,
             poll: poll::PollState::new(),
@@ -3261,14 +3265,18 @@ impl Engine {
                     self.clear_it_block();
                 }
                 self.disarm_step();
-                // Unicorn's instruction hook runs before `bx lr` / `bxeq lr`.
-                // `exception_return` has already unstacked the thread LR, so
-                // letting that return instruction retire would branch through
-                // whatever scratch value the thread left in LR. Stop here and
-                // resume at the stacked PC through the hostless redirect path.
+                // A mapped Thumb LR can take the pre-existing redirect path
+                // with no extra stop. An even or unmapped LR would make
+                // Unicorn retire `bx lr` / `bxeq lr` into an unmapped fetch
+                // before the next block hook, including inside an IT span
+                // where `emu_stop` is deferred. Stop only in that case.
                 if self.hostless && !self.fault && self.redirect_valid {
-                    self.redirect_restart = Some(self.redirect_pc);
-                    self.emu_stop();
+                    let thread_lr = self.gpr(14).unwrap_or(0);
+                    if !self.mapped_thumb_lr(thread_lr) {
+                        self.exc_return_stops = self.exc_return_stops.saturating_add(1);
+                        self.redirect_restart = Some(self.redirect_pc);
+                        self.emu_stop();
+                    }
                 }
                 return;
             }
@@ -4361,6 +4369,41 @@ impl Engine {
     fn in_rx(&self, addr: u32, size: u32) -> bool {
         let end = addr.wrapping_add(size);
         self.rx_ranges.iter().any(|(base, stop)| addr >= *base && end <= *stop)
+    }
+
+    /// True when `lr` is a Thumb address inside a mapped executable window.
+    /// An empty range list means the host has not published code windows yet,
+    /// so only the Thumb bit is checked.
+    fn mapped_thumb_lr(&self, lr: u32) -> bool {
+        if lr & 1 == 0 {
+            return false;
+        }
+        if self.rx_ranges.is_empty() {
+            return true;
+        }
+        self.in_rx(lr & !1, 2)
+    }
+
+    /// Recover a hostless fetch fault caused by `bx lr` after exception return.
+    ///
+    /// Unicorn can defer `emu_stop` until an IT span ends, so the return
+    /// instruction may still retire and fetch the unstacked LR. When a
+    /// redirect is outstanding, resume at that stacked PC instead of faulting.
+    pub fn recover_exc_return_fetch(&mut self, address: u32) -> Option<u32> {
+        if !self.hostless || !self.redirect_valid {
+            return None;
+        }
+        let target = self.redirect_pc & !1;
+        self.redirect_valid = false;
+        self.redirect_restart = None;
+        self.fault = false;
+        if self.fault_text.contains("unmapped fetch") || self.stop_detail.contains("unmapped fetch") {
+            self.fault_text.clear();
+            self.stop_detail.clear();
+        }
+        let _ = address;
+        let _ = self.write_thumb_pc(target);
+        Some(target)
     }
 
     /// `Err` means a register read failed and Python should take the block.
@@ -11504,6 +11547,25 @@ mod tests {
         assert_eq!(fake.regs[8] & !1, 0x0800_1234);
         assert_ne!(fake.regs[4] & (1 << 24), 0, "xPSR.T stays set");
         assert_eq!(eng.take_redirect_restart(), Some(0x0800_1234));
+        assert_eq!(eng.exc_return_stops, 1);
+    }
+
+    #[test]
+    fn hostless_exc_return_with_mapped_thumb_lr_does_not_stop() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
+        assert!(eng.add_rx_range(0x0800_0000, 0x0800_2000));
+        put_word(&mut fake, 0x2000_0FE0 + 20, 0x0800_0101);
+        eng.on_native_insn(0x1000, 2);
+        eng.on_native_insn(0x1002, 2);
+        assert!(!eng.fault, "{}", eng.fault_text);
+        assert_eq!(eng.exc_returns, 1);
+        assert_eq!(fake.regs[9], 0x0800_0101);
+        assert_eq!(eng.exc_return_stops, 0);
+        assert_eq!(eng.take_redirect_restart(), None);
     }
 
     #[test]

@@ -139,6 +139,25 @@ pub fn run_probe(
         .clone()
         .or_else(|| inspect.suggested_chip.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    let mut inspect = inspect;
+    if !inspect.has_usb_fs
+        && inspect.peripherals.iter().any(|hit| hit.base == 0x4000_5C00)
+        && matches!(
+            chip.as_str(),
+            "stm32f0"
+                | "stm32f030"
+                | "stm32f103"
+                | "stm32f103c8"
+                | "stm32f3"
+                | "stm32f303"
+                | "stm32l4"
+                | "stm32l476"
+                | "stm32l432"
+                | "stm32wb"
+        )
+    {
+        inspect.has_usb_fs = true;
+    }
 
     let mut campaign = Campaign::boot_raw(cfg, raw)?;
 
@@ -146,7 +165,7 @@ pub fn run_probe(
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
     let mut rx_uarts_seen: BTreeMap<String, RxUartTrack> = BTreeMap::new();
     let mut uart_step_prev: BTreeMap<String, (usize, u32)> = BTreeMap::new();
-    let mut spi_seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut spi_seen: BTreeMap<String, (u64, u64, u32)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
     let mut fault_detail: Option<String> = None;
@@ -199,8 +218,13 @@ pub fn run_probe(
         }
 
         for (name, xfers) in campaign.active_spi() {
-            let entry = spi_seen.entry(name).or_insert((total_instructions, xfers));
-            entry.1 = xfers;
+            let entry = spi_seen
+                .entry(name)
+                .or_insert((total_instructions, total_instructions, xfers));
+            if xfers > entry.2 {
+                entry.1 = total_instructions;
+                entry.2 = xfers;
+            }
         }
 
         for (name, ready, banner) in campaign.poll_usb_ready() {
@@ -243,7 +267,11 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && !inspect.has_usb_fs && has_printable_uart_tx(&uarts) {
+        } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
+            && !campaign.usb_attached()
+            && has_printable_uart_tx(&uarts)
+        {
             let latest_tx = uarts
                 .values()
                 .filter(|u| uart_has_printable_banner(u))
@@ -270,6 +298,7 @@ pub fn run_probe(
             }
         } else if !inspect.has_usb_otg_fs
             && !inspect.has_usb_fs
+            && !campaign.usb_attached()
             && !has_printable_uart_tx(&uarts)
             && rx_uarts_seen.is_empty()
             && !spi_seen.is_empty()
@@ -299,7 +328,7 @@ pub fn run_probe(
         .collect();
     let uart_rx_active = rx_uarts_seen.values().any(RxUartTrack::genuine_rx);
     let uart_rx_seen = !rx_uarts_seen.is_empty();
-    let spi_active = spi_seen.values().any(|(_, xfers)| *xfers > 0);
+    let spi_active = spi_seen.values().any(|(_, _, xfers)| *xfers > 0);
 
     let pick_uart = |top: &UartActivity| {
         let ckpt = (top.last_tx_insn + 250_000).min(total_instructions.max(top.last_tx_insn));
@@ -334,10 +363,10 @@ pub fn run_probe(
             Some(ckpt),
         )
     };
-    let pick_spi = |spi_seen: BTreeMap<String, (u64, u32)>| {
+    let pick_spi = |spi_seen: BTreeMap<String, (u64, u64, u32)>| {
         let mut spi_list: Vec<(String, u64, u32)> = spi_seen
             .into_iter()
-            .map(|(k, (ins, xfers))| (k, ins, xfers))
+            .map(|(k, (ins, _, xfers))| (k, ins, xfers))
             .collect();
         spi_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
         let (periph, first_insn, transfers) = spi_list.remove(0);
@@ -370,9 +399,15 @@ pub fn run_probe(
                 pick_uart_rx(rx_uarts_seen)
             }
         } else if let Some(top) = printable_uarts.first() {
-            if spi_active {
-                // TX-wait status polls and idle RX interrupt enable must not
-                // hide an active SPI master bus.
+            let spi_last = spi_seen
+                .values()
+                .map(|(_, last, _)| *last)
+                .max()
+                .unwrap_or(0);
+            // SPI that stops after boot init must not hide a UART that kept
+            // printing. SPI remains the channel when the bus is still active
+            // after the UART banner and the UART never received.
+            if spi_active && !uart_rx_active && spi_last >= top.last_tx_insn {
                 pick_spi(spi_seen)
             } else {
                 pick_uart(top)

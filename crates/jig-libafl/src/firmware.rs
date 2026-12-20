@@ -477,11 +477,14 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
     );
     let family = chip_family(suggested_chip.as_deref());
     let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
-    let has_usb_fs = counts.contains_key(&0x4000_5C00)
-        && matches!(
-            family,
-            ChipFamily::F0 | ChipFamily::F1 | ChipFamily::F3 | ChipFamily::L4 | ChipFamily::Wb
-        );
+    let usb_fs_family = matches!(
+        family,
+        ChipFamily::F0 | ChipFamily::F1 | ChipFamily::F3 | ChipFamily::L4 | ChipFamily::Wb
+    );
+    // A raw image can name the USB window only through MOVW/MOVT, so a missing
+    // chip guess must not hide a later `--chip` override. F4 uses this address
+    // for a different block, so that family stays excluded.
+    let has_usb_fs = counts.contains_key(&0x4000_5C00) && (usb_fs_family || suggested_chip.is_none());
 
     let mut peripherals: Vec<PeripheralHit> = counts
         .into_iter()
