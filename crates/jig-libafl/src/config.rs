@@ -1224,6 +1224,9 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
         regions.push(slot("pwr", 0x5800_0400, "stm32_mmio"));
         regions.push(slot("exti", 0x5800_0800, "stm32_exti"));
         regions.push(slot("hsem", 0x5800_1400, "stm32_hsem"));
+        if wb {
+            regions.push(slot("rng", 0x5800_1000, "stm32_rng"));
+        }
     }
     if m4 && rcc_base == 0x4002_1000 {
         regions.push(dma("dma1", 0x4002_0000, 7, 11));
@@ -1617,7 +1620,7 @@ fn f4_peripherals(hse: u32, hsi: u32, idcode: u32, has_eth: bool, has_otg_hs: bo
         otg_fs,
     ));
     regions.push(slot("dcmi", 0x5005_0000, "stm32_mmio"));
-    regions.push(slot("rng", 0x5006_0800, "stm32_mmio"));
+    regions.push(slot("rng", 0x5006_0800, "stm32_rng"));
     regions.push(periph(
         "fsmc",
         0xA000_0000,
@@ -1913,6 +1916,7 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
     regions.push(periph("rcc", 0x4002_1000, 0x400, "rw", "stm32l4_rcc", rcc));
     regions.push(slot("flash_if", 0x4002_2000, "stm32_flash"));
     regions.push(slot("crc", 0x4002_3000, "stm32_crc"));
+    regions.push(slot("rng", 0x5006_0800, "stm32_rng"));
     let mut dbg = BTreeMap::new();
     dbg.insert("idcode".into(), Value::from(idcode));
     regions.push(periph(
@@ -4691,6 +4695,8 @@ devices:
         assert_eq!(region(&wb, "hsem").base, 0x5800_1400);
         assert_eq!(region(&wb, "hsem").size, 0x400);
         assert_eq!(region(&wb, "hsem").peripheral.as_deref(), Some("stm32_hsem"));
+        assert_eq!(region(&wb, "rng").base, 0x5800_1000);
+        assert_eq!(region(&wb, "rng").peripheral.as_deref(), Some("stm32_rng"));
         assert_eq!(region(&wl, "hsem").base, 0x5800_1400);
         assert_eq!(region(&wl, "hsem").peripheral.as_deref(), Some("stm32_hsem"));
         assert_eq!(

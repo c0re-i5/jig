@@ -15,7 +15,8 @@ pub const USB_FS_PMA: u32 = 0x4000_6000;
 pub const USB_FS_WINDOW: u32 = 0x400;
 
 const EP_COUNT: usize = 8;
-const PMA_BYTES: usize = 512;
+const PMA_BYTES: usize = 1024;
+const STRIDED_PMA_BYTES: usize = 512;
 
 const CNTR: u32 = 0x40;
 const ISTR: u32 = 0x44;
@@ -114,6 +115,7 @@ pub struct UsbFs {
     btable: u16,
     lpmcsr: u16,
     bcdr: u16,
+    touched: bool,
     pma: [u8; PMA_BYTES],
     link: Link,
     steps: VecDeque<Step>,
@@ -155,6 +157,7 @@ impl UsbFs {
             btable: 0,
             lpmcsr: 0,
             bcdr: 0,
+            touched: false,
             pma: [0; PMA_BYTES],
             link: Link::Wait,
             steps: VecDeque::new(),
@@ -190,6 +193,11 @@ impl UsbFs {
 
     pub fn ready(&self) -> bool {
         self.ready
+    }
+
+    /// Firmware has written the connect registers. A mapped window alone is not enough.
+    pub fn touched(&self) -> bool {
+        self.touched
     }
 
     pub fn snapshot(&self) -> UsbFsSnap {
@@ -281,6 +289,9 @@ impl UsbFs {
         let Some(word) = aligned(offset, size, USB_FS_WINDOW) else {
             return false;
         };
+        if word == CNTR || word == BCDR {
+            self.touched = true;
+        }
         let old = u32::from(self.peek_reg(word));
         let merged = insert(old, offset, size, word, value);
         self.write_reg(word, merged);
@@ -762,7 +773,7 @@ impl UsbFs {
             Some(None)
         } else {
             let index = ((ahb >> 2) * 2 + (ahb & 1)) as usize;
-            if index >= PMA_BYTES {
+            if index >= STRIDED_PMA_BYTES {
                 None
             } else {
                 Some(Some(index))
@@ -1121,6 +1132,41 @@ mod tests {
             }
         }
         assert!(usb.ready(), "enumeration did not complete");
+    }
+
+    fn wr16(usb: &mut UsbFs, off: u32, value: u32) {
+        assert!(usb.write(off, 2, value));
+    }
+
+    #[test]
+    fn packed_halfword_init_enumerates_and_upper_pma_holds_a_buffer() {
+        let mut usb = packed();
+        wr16(&mut usb, CNTR, u32::from(CNTR_FRES));
+        wr16(&mut usb, CNTR, 0);
+        wr16(&mut usb, ISTR, 0);
+        wr16(&mut usb, BTABLE, 0);
+        wr16(&mut usb, CNTR, 0xBF80);
+        wr16(&mut usb, BCDR, 0x8000);
+        usb.tick(0);
+        assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_RESET, 0);
+        assert!(usb.irq_asserted());
+        assert_eq!(usb.irq(), 31);
+        wr16(&mut usb, ISTR, 0);
+        arm_ep0(&mut usb);
+        usb.tick(0);
+        for _ in 0..16 {
+            if usb.ready() {
+                break;
+            }
+            if rd(&mut usb, ISTR) & u32::from(ISTR_CTR) != 0 {
+                handle_setup(&mut usb, false);
+            } else {
+                usb.tick(1);
+            }
+        }
+        assert!(usb.ready(), "halfword init did not finish enumeration");
+        pma_write_bytes(&mut usb, 0x3C0, &[0xA5, 0x5A, 0x11, 0x22]);
+        assert_eq!(pma_read_bytes(&mut usb, 0x3C0, 4), vec![0xA5, 0x5A, 0x11, 0x22]);
     }
 
     #[test]

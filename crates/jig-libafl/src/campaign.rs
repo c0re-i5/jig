@@ -705,9 +705,9 @@ impl Campaign {
         out
     }
 
-    /// True when a USB device controller is attached to this campaign.
-    pub(crate) fn usb_attached(&self) -> bool {
-        !self.all_usbs.is_empty()
+    /// True when firmware has written a USB connect register.
+    pub(crate) fn usb_touched(&self) -> bool {
+        (0..self.all_usbs.len()).any(|index| self.eng.usb_touched(index))
     }
 
     /// `(name, receiver_on, rx_irq, status_polls, rx_reads)` for every UART.
@@ -1702,6 +1702,11 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     note(index, DevKind::Cells);
                 }
             }
+            Some("stm32_rng") => {
+                if let Some(index) = eng.add_rng(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
             Some("stm32_gpio")
                 if (f4_chip(config) || l1_chip(config) || ahb2_chip(config))
                     && !config.watched_gpio.contains(&region.name) =>
@@ -2617,7 +2622,7 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
     match region.peripheral.as_deref() {
         Some(
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
-            | "dwt" | "stm32_exti" | "stm32_hsem" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
+            | "dwt" | "stm32_exti" | "stm32_hsem" | "stm32_rng" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
             | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
             | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk" | "stm32_usb_fs",
         ) => true,

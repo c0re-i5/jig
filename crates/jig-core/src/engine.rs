@@ -203,6 +203,15 @@ const HSEM_PROCID: u32 = 0xFF;
 /// 1-step read-lock identity used by this model: CPU1, process 0.
 const HSEM_CPU1_LOCK: u32 = 0x8000_0400;
 
+/// STM32 random-number block. `DRDY` follows `CR.RNGEN`, and `DR` is a
+/// deterministic non-zero xorshift32 stream.
+struct Rng {
+    base: u32,
+    size: u32,
+    cr: u32,
+    state: u32,
+}
+
 struct Gpio {
     base: u32,
     size: u32,
@@ -382,6 +391,7 @@ enum Dev {
     K64(K64Block),
     Clock(ClockBlock),
     Hsem(Hsem),
+    Rng(Rng),
 }
 
 impl Dev {
@@ -404,6 +414,7 @@ impl Dev {
             Dev::K64(d) => d.base_size(),
             Dev::Clock(d) => d.base_size(),
             Dev::Hsem(d) => (d.base, d.size),
+            Dev::Rng(d) => (d.base, d.size),
         }
     }
 }
@@ -710,8 +721,10 @@ pub struct Engine {
     pub exc_entries: u64,
     pub exc_returns: u64,
     /// Hostless stops taken because an exception return unstacked an even or
-    /// unmapped thread LR. A normal mapped Thumb LR leaves this unchanged.
+    /// unmapped thread LR. The `pending_lr` path leaves this at zero.
     pub exc_return_stops: u64,
+    /// Real thread LR saved while `bx lr` retires against the stacked return PC.
+    pending_lr: Option<u32>,
     pub fault_text: String,
     mmio_log: Option<mmio_trace::MmioLog>,
     poll: poll::PollState,
@@ -876,6 +889,7 @@ impl Engine {
             exc_entries: 0,
             exc_returns: 0,
             exc_return_stops: 0,
+            pending_lr: None,
             fault_text: String::new(),
             mmio_log: None,
             poll: poll::PollState::new(),
@@ -1290,6 +1304,7 @@ impl Engine {
     /// Clear transient CPU execution state for a Cortex-M soft reset.
     pub fn reset_soft_cpu_state(&mut self) {
         self.reset_request = 0;
+        self.pending_lr = None;
         self.clear_it_block();
         self.in_handler = false;
         self.fault = false;
@@ -1693,6 +1708,17 @@ impl Engine {
         self.usb_index.get(index).copied()
     }
 
+    pub fn usb_touched(&self, index: usize) -> bool {
+        let Some(slot) = self.usb_slot(index) else {
+            return false;
+        };
+        match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) => usb.touched(),
+            Some(Dev::UsbFs(usb)) => usb.touched(),
+            _ => false,
+        }
+    }
+
     pub fn usb_cdc_ready(&self, index: usize) -> bool {
         let Some(slot) = self.usb_slot(index) else {
             return false;
@@ -1893,6 +1919,20 @@ impl Engine {
         Some(index)
     }
 
+    pub fn add_rng(&mut self, base: u32, size: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Rng(Rng {
+            base,
+            size,
+            cr: 0,
+            state: 0xA5A5_5A5A,
+        }));
+        Some(index)
+    }
+
     pub fn add_sticky(&mut self, base: u32, size: u32) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -2026,6 +2066,7 @@ impl Engine {
         self.in_handler = cpu.in_handler != 0;
         self.reset_request = cpu.reset_request;
         self.fault = cpu.fault != 0;
+        self.pending_lr = None;
         self.it_end = cpu.it_end;
         self.it_start = 0;
         self.it_firstcond = 0;
@@ -2076,6 +2117,7 @@ impl Engine {
         self.idle_edges = 0;
         self.exc_entries = 0;
         self.exc_returns = 0;
+        self.pending_lr = None;
         self.fault_text.clear();
         self.fault = false;
         self.stop_detail.clear();
@@ -2376,6 +2418,18 @@ impl Engine {
             }
             return true;
         }
+        if let Some(Dev::Rng(dev)) = self.devs.get_mut(index as usize) {
+            dev.cr = 0;
+            dev.state = 0xA5A5_5A5A;
+            for cell in cells {
+                if cell.off & !3 == 0 {
+                    dev.cr = cell.val;
+                } else if cell.off & !3 == 0x0C {
+                    dev.state = cell.val;
+                }
+            }
+            return true;
+        }
         let Some(dev) = self.devs.get(index as usize) else {
             return false;
         };
@@ -2467,6 +2521,21 @@ impl Engine {
         }
         if let Dev::Clock(dev) = dev {
             return dev.copy_cells(dst, cap);
+        }
+        if let Dev::Rng(dev) = dev {
+            if dst.is_null() {
+                return 2;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+            if out.len() < 2 {
+                return 2;
+            }
+            out[0] = JigCell { off: 0, val: dev.cr };
+            out[1] = JigCell {
+                off: 0x0C,
+                val: dev.state,
+            };
+            return 2;
         }
         if let Dev::Hsem(dev) = dev {
             if dst.is_null() {
@@ -2792,6 +2861,7 @@ impl Engine {
         if !self.armed {
             return false;
         }
+        self.restore_pending_lr();
         self.in_fast_block = false;
         if self.stepping {
             self.disarm_step();
@@ -3092,6 +3162,9 @@ impl Engine {
             return;
         }
         let addr = addr & !1;
+        if self.use_insn() {
+            self.restore_pending_lr();
+        }
         if self.idle_halted || self.fault {
             self.disarm_step();
             self.emu_stop();
@@ -3265,19 +3338,6 @@ impl Engine {
                     self.clear_it_block();
                 }
                 self.disarm_step();
-                // A mapped Thumb LR can take the pre-existing redirect path
-                // with no extra stop. An even or unmapped LR would make
-                // Unicorn retire `bx lr` / `bxeq lr` into an unmapped fetch
-                // before the next block hook, including inside an IT span
-                // where `emu_stop` is deferred. Stop only in that case.
-                if self.hostless && !self.fault && self.redirect_valid {
-                    let thread_lr = self.gpr(14).unwrap_or(0);
-                    if !self.mapped_thumb_lr(thread_lr) {
-                        self.exc_return_stops = self.exc_return_stops.saturating_add(1);
-                        self.redirect_restart = Some(self.redirect_pc);
-                        self.emu_stop();
-                    }
-                }
                 return;
             }
             ReturnAction::Fallback => {
@@ -3642,6 +3702,16 @@ impl Engine {
             (12, words[4]),
             (14, words[5]),
         ] {
+            let value = if reg == 14 && pop.is_none() && self.hostless {
+                // `bx lr` has not retired yet. Leave a Thumb return address in
+                // LR so Unicorn branches to the stacked PC, including inside an
+                // IT span. The real thread LR is restored before the next
+                // instruction at that PC.
+                self.pending_lr = Some(words[5]);
+                (words[6] & !1) | 1
+            } else {
+                value
+            };
             if !self.w_gpr(reg, value) {
                 return false;
             }
@@ -4371,17 +4441,10 @@ impl Engine {
         self.rx_ranges.iter().any(|(base, stop)| addr >= *base && end <= *stop)
     }
 
-    /// True when `lr` is a Thumb address inside a mapped executable window.
-    /// An empty range list means the host has not published code windows yet,
-    /// so only the Thumb bit is checked.
-    fn mapped_thumb_lr(&self, lr: u32) -> bool {
-        if lr & 1 == 0 {
-            return false;
+    fn restore_pending_lr(&mut self) {
+        if let Some(lr) = self.pending_lr.take() {
+            let _ = self.w_gpr(14, lr);
         }
-        if self.rx_ranges.is_empty() {
-            return true;
-        }
-        self.in_rx(lr & !1, 2)
     }
 
     /// Recover a hostless fetch fault caused by `bx lr` after exception return.
@@ -5634,6 +5697,7 @@ impl Engine {
             Dev::K64(dev) => dev.read(offset, size),
             Dev::Clock(dev) => dev.read(offset, size),
             Dev::Hsem(dev) => dev.read(offset, size),
+            Dev::Rng(dev) => dev.read(offset, size),
         };
         if matches!(self.devs.get(index), Some(Dev::Usb(_) | Dev::UsbFs(_))) {
             self.sync_usb_irq(index);
@@ -5674,6 +5738,7 @@ impl Engine {
             Dev::Clock(_) => 14,
             Dev::Hsem(_) => 15,
             Dev::UsbFs(_) => 16,
+            Dev::Rng(_) => 17,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -5746,6 +5811,13 @@ impl Engine {
             15 => {
                 let ok = match &mut self.devs[index] {
                     Dev::Hsem(dev) => dev.write(offset, size, value),
+                    _ => false,
+                };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            17 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::Rng(dev) => dev.write(offset, size, value),
                     _ => false,
                 };
                 if ok { Effect::Done } else { Effect::Fallback }
@@ -9319,6 +9391,49 @@ impl Sticky {
     }
 }
 
+impl Rng {
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = offset & !3;
+        let value = match word {
+            0x00 => self.cr,
+            0x04 => {
+                if self.cr & (1 << 2) != 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+            0x08 => {
+                if self.cr & (1 << 2) == 0 {
+                    0
+                } else {
+                    self.state ^= self.state << 13;
+                    self.state ^= self.state >> 17;
+                    self.state ^= self.state << 5;
+                    if self.state == 0 {
+                        self.state = 0xA5A5_5A5A;
+                    }
+                    self.state
+                }
+            }
+            _ => 0,
+        };
+        let shift = 8 * (offset & 3);
+        let mask = if size >= 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+        Some((value >> shift) & mask)
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        if offset & !3 != 0 || size == 0 {
+            return offset < self.size;
+        }
+        let shift = 8 * (offset & 3);
+        let mask = if size >= 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+        self.cr = (self.cr & !(mask << shift)) | ((value & mask) << shift);
+        true
+    }
+}
+
 pub fn step_hook_addr() -> u64 {
     on_step as *const () as usize as u64
 }
@@ -11535,37 +11650,40 @@ mod tests {
             regs: [0; 32],
         };
         let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
-        // Thread LR was a scratch constant. After unstack it must stay that
-        // value, and the hostless path must ask the caller to resume at the
-        // stacked PC instead of retiring `bxeq lr`.
+        // Thread LR was a scratch constant. `bxeq lr` retires against the
+        // stacked PC, then the real LR is restored with no emulator stop.
         put_word(&mut fake, 0x2000_0FE0 + 20, 0x1032_0000);
         eng.on_native_insn(0x1000, 2);
         eng.on_native_insn(0x1002, 2);
         assert!(!eng.fault, "{}", eng.fault_text);
         assert_eq!(eng.exc_returns, 1);
+        assert_eq!(fake.regs[9], 0x0800_1235, "bx lr sees the stacked return PC");
+        assert_eq!(eng.exc_return_stops, 0);
+        eng.consider_block(0x0800_1234, 2);
         assert_eq!(fake.regs[9], 0x1032_0000, "thread LR stays the scratch value");
         assert_eq!(fake.regs[8] & !1, 0x0800_1234);
         assert_ne!(fake.regs[4] & (1 << 24), 0, "xPSR.T stays set");
-        assert_eq!(eng.take_redirect_restart(), Some(0x0800_1234));
-        assert_eq!(eng.exc_return_stops, 1);
+        assert_eq!(eng.take_redirect_restart(), None);
     }
 
     #[test]
     fn hostless_exc_return_with_mapped_thumb_lr_does_not_stop() {
-        let mut fake = FakeCore {
-            mem: std::collections::BTreeMap::new(),
-            regs: [0; 32],
-        };
-        let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
-        assert!(eng.add_rx_range(0x0800_0000, 0x0800_2000));
-        put_word(&mut fake, 0x2000_0FE0 + 20, 0x0800_0101);
-        eng.on_native_insn(0x1000, 2);
-        eng.on_native_insn(0x1002, 2);
-        assert!(!eng.fault, "{}", eng.fault_text);
-        assert_eq!(eng.exc_returns, 1);
-        assert_eq!(fake.regs[9], 0x0800_0101);
-        assert_eq!(eng.exc_return_stops, 0);
-        assert_eq!(eng.take_redirect_restart(), None);
+        for thread_lr in [0x0800_0101, 0x2000_0101, 0, 0xFFFF_FFFF] {
+            let mut fake = FakeCore {
+                mem: std::collections::BTreeMap::new(),
+                regs: [0; 32],
+            };
+            let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
+            put_word(&mut fake, 0x2000_0FE0 + 20, thread_lr);
+            eng.on_native_insn(0x1000, 2);
+            eng.on_native_insn(0x1002, 2);
+            assert!(!eng.fault, "{}", eng.fault_text);
+            assert_eq!(eng.exc_returns, 1);
+            assert_eq!(eng.exc_return_stops, 0, "lr {thread_lr:#x}");
+            eng.consider_block(0x0800_1234, 2);
+            assert_eq!(fake.regs[9], u64::from(thread_lr));
+            assert_eq!(eng.take_redirect_restart(), None);
+        }
     }
 
     #[test]
@@ -13006,6 +13124,21 @@ mod tests {
         ));
         assert!(eng.flash_programming_active());
         assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn rng_drdy_follows_enable_and_dr_reads_are_distinct_nonzero() {
+        let mut eng = Engine::new();
+        let base = 0x5006_0800u32;
+        eng.add_rng(base, 0x400).unwrap();
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(0));
+        assert!(matches!(eng.on_mmio_write(base, 4, 1 << 2), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(1));
+        let first = eng.on_mmio_read(base + 8, 4).expect("dr");
+        let second = eng.on_mmio_read(base + 8, 4).expect("dr");
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
     }
 
     #[test]

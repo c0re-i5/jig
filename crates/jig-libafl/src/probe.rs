@@ -269,7 +269,7 @@ pub fn run_probe(
             }
         } else if !inspect.has_usb_otg_fs
             && !inspect.has_usb_fs
-            && !campaign.usb_attached()
+            && !campaign.usb_touched()
             && has_printable_uart_tx(&uarts)
         {
             let latest_tx = uarts
@@ -298,7 +298,7 @@ pub fn run_probe(
             }
         } else if !inspect.has_usb_otg_fs
             && !inspect.has_usb_fs
-            && !campaign.usb_attached()
+            && !campaign.usb_touched()
             && !has_printable_uart_tx(&uarts)
             && rx_uarts_seen.is_empty()
             && !spi_seen.is_empty()
