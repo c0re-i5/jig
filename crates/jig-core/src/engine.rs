@@ -167,6 +167,16 @@ struct Usart {
     gate_rx: bool,
     /// SAMD/SAMR SERCOM USART register map (`CTRLA` at +0x00, `DATA` at +0x28).
     sercom: bool,
+    /// Sticky I2C master `INTFLAG` bits (`MB`, `SB`, `ERROR`).
+    i2c_intflag: u8,
+    /// I2C master `STATUS`, including `BUSSTATE` and `CLKHOLD`.
+    i2c_status: u16,
+    /// Last I2C master `ADDR` write.
+    i2c_addr: u32,
+    /// Byte currently visible in I2C master `DATA` during a read.
+    i2c_data: u8,
+    /// True while an I2C master-read transaction owns the bus.
+    i2c_reading: bool,
 }
 
 struct Gpio {
@@ -890,6 +900,11 @@ impl Engine {
             rx_ie: 0x20,
             gate_rx: false,
             sercom: false,
+            i2c_intflag: 0,
+            i2c_status: 0,
+            i2c_addr: 0,
+            i2c_data: 0,
+            i2c_reading: false,
         }));
         self.uart_index.push(index);
         self.refresh_clock_live();
@@ -1153,8 +1168,8 @@ impl Engine {
         match self.devs.get(index as usize) {
             Some(Dev::Usart(uart)) => {
                 if uart.sercom {
-                    // SPI master INTFLAG polls are not UART RX activity.
-                    if uart.sercom_spi_master() {
+                    // SPI master and I2C master INTFLAG polls are not UART RX activity.
+                    if uart.sercom_spi_master() || uart.sercom_i2c_master() {
                         return (false, false, 0);
                     }
                     let ctrlb = uart.ctrl_word(0x04);
@@ -2036,6 +2051,7 @@ impl Engine {
         uart.edge = false;
         uart.unstash_spi_rx();
         uart.unstash_spi_resp();
+        uart.unstash_i2c();
         if let Some(feed) = uart.spi_feed.as_mut() {
             feed.pos = 0;
         }
@@ -6186,17 +6202,35 @@ const SERCOM_INTENSET: u32 = 0x16;
 const SERCOM_INTFLAG: u32 = 0x18;
 const SERCOM_STATUS: u32 = 0x1A;
 const SERCOM_SYNCBUSY: u32 = 0x1C;
+const SERCOM_ADDR: u32 = 0x24;
 const SERCOM_DATA: u32 = 0x28;
 const SERCOM_SWRST: u32 = 1 << 0;
+const SERCOM_ENABLE: u32 = 1 << 1;
 const SERCOM_DRE: u32 = 1 << 0;
 const SERCOM_TXC: u32 = 1 << 1;
 const SERCOM_RXC: u32 = 1 << 2;
 const SERCOM_MODE_SPI_MASTER: u32 = 0x3;
+const SERCOM_MODE_I2C_MASTER: u32 = 0x5;
 const SERCOM_RXEN: u32 = 1 << 17;
+const SERCOM_I2C_MB: u8 = 1 << 0;
+const SERCOM_I2C_SB: u8 = 1 << 1;
+const SERCOM_I2C_SMEN: u32 = 1 << 8;
+const SERCOM_I2C_CMD_MASK: u32 = 0x3 << 16;
+const SERCOM_I2C_ACKACT: u32 = 1 << 18;
+const SERCOM_I2C_BUSERR: u16 = 1 << 0;
+const SERCOM_I2C_ARBLOST: u16 = 1 << 1;
+const SERCOM_I2C_RXNACK: u16 = 1 << 2;
+const SERCOM_I2C_BUSSTATE: u16 = 0x3 << 4;
+const SERCOM_I2C_IDLE: u16 = 0x1 << 4;
+const SERCOM_I2C_OWNER: u16 = 0x2 << 4;
+const SERCOM_I2C_CLKHOLD: u16 = 1 << 7;
+const SERCOM_I2C_W1C: u16 = (1 << 0) | (1 << 1) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10);
 /// Snapshot slots live outside the 0x400 SERCOM window so MMIO cannot see them.
 const SERCOM_SPI_SNAP: u32 = 0x1000;
 /// Packed responder snapshot sits above the SPI RX stash.
 const SERCOM_SPI_RESP_SNAP: u32 = 0x2000;
+/// Packed I2C master snapshot sits above the responder stash.
+const SERCOM_I2C_SNAP: u32 = 0x3000;
 
 impl Usart {
     fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
@@ -6313,6 +6347,9 @@ impl Usart {
         if size != 1 && size != 2 && size != 4 {
             return None;
         }
+        if self.sercom_i2c_master() {
+            return self.read_sercom_i2c(offset, size);
+        }
         if offset == SERCOM_DATA {
             return Some(self.pop_sercom_rx() & mask(size));
         }
@@ -6359,6 +6396,9 @@ impl Usart {
             return UsartWrite::Fallback;
         }
         if offset == SERCOM_DATA {
+            if self.sercom_i2c_master() {
+                return self.i2c_data_write(value);
+            }
             if self.sercom_spi_master() {
                 return self.spi_master_transfer(value);
             }
@@ -6371,6 +6411,7 @@ impl Usart {
             }
             let stored = insert(self.ctrl_word(SERCOM_CTRLA), offset, size, SERCOM_CTRLA, value) & !SERCOM_SWRST;
             self.set_ctrl_word(SERCOM_CTRLA, stored);
+            self.i2c_on_ctrla();
             return UsartWrite::Done;
         }
         if offset == SERCOM_INTENCLR {
@@ -6384,6 +6425,28 @@ impl Usart {
             self.set_ctrl_word(SERCOM_INTENCLR, inten);
             self.note_tx_edges();
             return UsartWrite::Control;
+        }
+        if self.sercom_i2c_master() {
+            if offset == SERCOM_INTFLAG {
+                self.i2c_intflag &= !(value as u8);
+                self.i2c_sync_clkhold();
+                self.stash_i2c();
+                return UsartWrite::Control;
+            }
+            if offset == SERCOM_STATUS {
+                self.i2c_status_write(size, value);
+                return UsartWrite::Done;
+            }
+            if offset >= SERCOM_ADDR && offset + size <= SERCOM_ADDR + 4 {
+                self.i2c_addr_write(offset, size, value);
+                return UsartWrite::Done;
+            }
+            if offset >= SERCOM_CTRLB && offset + size <= SERCOM_CTRLB + 4 {
+                let merged = insert(self.ctrl_word(SERCOM_CTRLB), offset, size, SERCOM_CTRLB, value);
+                self.set_ctrl_word(SERCOM_CTRLB, merged);
+                self.i2c_ctrlb_cmd();
+                return UsartWrite::Done;
+            }
         }
         if offset == SERCOM_INTFLAG {
             if value & SERCOM_TXC != 0 {
@@ -6455,6 +6518,222 @@ impl Usart {
 
     fn sercom_spi_master(&self) -> bool {
         self.sercom && self.sercom_mode() == SERCOM_MODE_SPI_MASTER
+    }
+
+    fn sercom_i2c_master(&self) -> bool {
+        self.sercom && self.sercom_mode() == SERCOM_MODE_I2C_MASTER
+    }
+
+    fn read_sercom_i2c(&mut self, offset: u32, size: u32) -> Option<u32> {
+        if offset == SERCOM_DATA {
+            return Some(u32::from(self.i2c_data_read()) & mask(size));
+        }
+        if offset == SERCOM_INTFLAG {
+            return Some(u32::from(self.i2c_intflag) & mask(size));
+        }
+        if offset == SERCOM_STATUS {
+            return Some(u32::from(self.i2c_status) & mask(size));
+        }
+        if offset == SERCOM_SYNCBUSY {
+            return Some(0);
+        }
+        if offset >= SERCOM_ADDR && offset + size <= SERCOM_ADDR + 4 {
+            return Some(extract(self.i2c_addr, offset, size, SERCOM_ADDR));
+        }
+        if offset == SERCOM_INTENCLR || offset == SERCOM_INTENSET {
+            let inten = self.ctrl_word(SERCOM_INTENCLR) & 0xFF;
+            if size == 1 {
+                return Some(inten);
+            }
+            if offset == SERCOM_INTENCLR && size == 2 {
+                return Some(inten | (inten << 8));
+            }
+            if offset == SERCOM_INTENCLR && size == 4 {
+                return Some(inten | (inten << 16));
+            }
+            return Some(inten);
+        }
+        if let Some(index) = self.control_index(offset, size) {
+            let (base, mut word) = self.controls[index];
+            if base == SERCOM_CTRLA {
+                word &= !SERCOM_SWRST;
+            }
+            if base == SERCOM_CTRLB {
+                word &= !SERCOM_I2C_CMD_MASK;
+            }
+            return Some(extract(word, offset, size, base));
+        }
+        if offset < self.size {
+            return Some(0);
+        }
+        None
+    }
+
+    fn i2c_on_ctrla(&mut self) {
+        if !self.sercom_i2c_master() {
+            return;
+        }
+        if self.ctrl_word(SERCOM_CTRLA) & SERCOM_ENABLE != 0 {
+            if self.i2c_status & SERCOM_I2C_BUSSTATE == 0 {
+                self.i2c_set_busstate(SERCOM_I2C_IDLE);
+            }
+        } else {
+            self.i2c_intflag = 0;
+            self.i2c_status = 0;
+            self.i2c_reading = false;
+            self.i2c_data = 0;
+        }
+        self.stash_i2c();
+    }
+
+    fn i2c_set_busstate(&mut self, state: u16) {
+        self.i2c_status = (self.i2c_status & !SERCOM_I2C_BUSSTATE) | state;
+    }
+
+    fn i2c_sync_clkhold(&mut self) {
+        if self.i2c_intflag & (SERCOM_I2C_MB | SERCOM_I2C_SB) != 0 {
+            self.i2c_status |= SERCOM_I2C_CLKHOLD;
+        } else {
+            self.i2c_status &= !SERCOM_I2C_CLKHOLD;
+        }
+    }
+
+    fn i2c_status_write(&mut self, size: u32, value: u32) {
+        let written = if size >= 2 {
+            value as u16
+        } else {
+            (value as u16) & 0xFF
+        };
+        if written & SERCOM_I2C_BUSSTATE == SERCOM_I2C_IDLE {
+            self.i2c_set_busstate(SERCOM_I2C_IDLE);
+            self.i2c_reading = false;
+            self.i2c_intflag &= !(SERCOM_I2C_MB | SERCOM_I2C_SB);
+        }
+        self.i2c_status &= !(written & SERCOM_I2C_W1C);
+        self.i2c_sync_clkhold();
+        self.stash_i2c();
+    }
+
+    fn i2c_addr_write(&mut self, offset: u32, size: u32, value: u32) {
+        self.i2c_addr = insert(self.i2c_addr, offset, size, SERCOM_ADDR, value);
+        self.i2c_status &= !(SERCOM_I2C_RXNACK | SERCOM_I2C_ARBLOST | SERCOM_I2C_BUSERR);
+        self.i2c_set_busstate(SERCOM_I2C_OWNER);
+        self.i2c_intflag &= !(SERCOM_I2C_MB | SERCOM_I2C_SB);
+        if self.i2c_addr & 1 != 0 {
+            self.i2c_reading = true;
+            self.i2c_data = self.i2c_next_rx();
+            self.i2c_intflag |= SERCOM_I2C_SB;
+        } else {
+            self.i2c_reading = false;
+            self.i2c_intflag |= SERCOM_I2C_MB;
+        }
+        self.i2c_sync_clkhold();
+        self.stash_i2c();
+    }
+
+    fn i2c_data_write(&mut self, _value: u32) -> UsartWrite {
+        self.i2c_reading = false;
+        self.i2c_intflag = (self.i2c_intflag | SERCOM_I2C_MB) & !SERCOM_I2C_SB;
+        self.i2c_set_busstate(SERCOM_I2C_OWNER);
+        self.i2c_sync_clkhold();
+        self.stash_i2c();
+        UsartWrite::Control
+    }
+
+    fn i2c_data_read(&mut self) -> u8 {
+        let byte = self.i2c_data;
+        let ctrlb = self.ctrl_word(SERCOM_CTRLB);
+        if self.i2c_reading {
+            // Clear SB on DATA read so SMEN=0 loops wait for CMD 0x2, and
+            // SMEN=1 loops see SB again after the automatic next-byte fetch.
+            self.i2c_intflag &= !SERCOM_I2C_SB;
+            if ctrlb & SERCOM_I2C_SMEN != 0 && ctrlb & SERCOM_I2C_ACKACT == 0 {
+                self.i2c_data = self.i2c_next_rx();
+                self.i2c_intflag |= SERCOM_I2C_SB;
+            }
+        }
+        self.i2c_sync_clkhold();
+        self.stash_i2c();
+        byte
+    }
+
+    fn i2c_ctrlb_cmd(&mut self) {
+        let ctrlb = self.ctrl_word(SERCOM_CTRLB);
+        let cmd = (ctrlb & SERCOM_I2C_CMD_MASK) >> 16;
+        self.set_ctrl_word(SERCOM_CTRLB, ctrlb & !SERCOM_I2C_CMD_MASK);
+        match cmd {
+            0x1 => {
+                self.i2c_intflag &= !(SERCOM_I2C_MB | SERCOM_I2C_SB);
+                self.i2c_addr_write(SERCOM_ADDR, 4, self.i2c_addr);
+            }
+            0x2 => {
+                self.i2c_intflag &= !(SERCOM_I2C_MB | SERCOM_I2C_SB);
+                if self.i2c_reading {
+                    self.i2c_data = self.i2c_next_rx();
+                    self.i2c_intflag |= SERCOM_I2C_SB;
+                    self.i2c_set_busstate(SERCOM_I2C_OWNER);
+                }
+                self.i2c_sync_clkhold();
+                self.stash_i2c();
+            }
+            0x3 => {
+                self.i2c_intflag &= !(SERCOM_I2C_MB | SERCOM_I2C_SB);
+                self.i2c_reading = false;
+                self.i2c_set_busstate(SERCOM_I2C_IDLE);
+                self.i2c_sync_clkhold();
+                self.stash_i2c();
+            }
+            _ => {
+                self.stash_i2c();
+            }
+        }
+    }
+
+    fn i2c_next_rx(&mut self) -> u8 {
+        if self.rx.is_empty() {
+            0
+        } else {
+            self.rx.remove(0)
+        }
+    }
+
+    fn stash_i2c(&mut self) {
+        self.controls.retain(|(off, _)| *off < SERCOM_I2C_SNAP);
+        if !self.sercom_i2c_master()
+            && self.i2c_intflag == 0
+            && self.i2c_status == 0
+            && self.i2c_addr == 0
+            && !self.i2c_reading
+        {
+            return;
+        }
+        let packed = u32::from(self.i2c_intflag)
+            | (u32::from(self.i2c_status) << 8)
+            | (u32::from(self.i2c_data) << 24);
+        self.controls.push((SERCOM_I2C_SNAP, packed));
+        self.controls.push((SERCOM_I2C_SNAP + 4, self.i2c_addr));
+        self.controls
+            .push((SERCOM_I2C_SNAP + 8, u32::from(self.i2c_reading)));
+    }
+
+    fn unstash_i2c(&mut self) {
+        let packed = self.ctrl_word(SERCOM_I2C_SNAP);
+        let addr = self.ctrl_word(SERCOM_I2C_SNAP + 4);
+        let reading = self.ctrl_word(SERCOM_I2C_SNAP + 8);
+        self.controls.retain(|(off, _)| *off < SERCOM_I2C_SNAP);
+        if packed == 0 && addr == 0 && reading == 0 {
+            self.i2c_intflag = 0;
+            self.i2c_status = 0;
+            self.i2c_addr = 0;
+            self.i2c_data = 0;
+            self.i2c_reading = false;
+            return;
+        }
+        self.i2c_intflag = packed as u8;
+        self.i2c_status = (packed >> 8) as u16;
+        self.i2c_data = (packed >> 24) as u8;
+        self.i2c_addr = addr;
+        self.i2c_reading = reading != 0;
     }
 
     fn sercom_spi_rxen(&self) -> bool {
@@ -6557,7 +6836,8 @@ impl Usart {
     }
 
     fn stash_spi_resp(&mut self) {
-        self.controls.retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP);
+        self.controls
+            .retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP || *off >= SERCOM_I2C_SNAP);
         let Some(resp) = self.spi_resp.as_ref() else {
             return;
         };
@@ -6576,7 +6856,8 @@ impl Usart {
 
     fn unstash_spi_resp(&mut self) {
         if self.spi_resp.is_none() {
-            self.controls.retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP);
+            self.controls
+                .retain(|(off, _)| *off < SERCOM_SPI_RESP_SNAP || *off >= SERCOM_I2C_SNAP);
             return;
         }
         let len = self.ctrl_word(SERCOM_SPI_RESP_SNAP) as usize;
@@ -6611,8 +6892,14 @@ impl Usart {
         if let Some(resp) = self.spi_resp.as_mut() {
             resp.reset();
         }
+        self.i2c_intflag = 0;
+        self.i2c_status = 0;
+        self.i2c_addr = 0;
+        self.i2c_data = 0;
+        self.i2c_reading = false;
         self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
         self.stash_spi_resp();
+        self.stash_i2c();
         self.armed = false;
         self.phase = PHASE_IDLE;
         self.txe = true;
@@ -8846,6 +9133,192 @@ mod tests {
         assert_eq!(eng.on_mmio_read(base, 4).unwrap() & 1, 0, "CTRLA.SWRST self-clears");
         assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "SWRST drops SPI RX");
         assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
+    }
+
+    fn sercom_i2c_master_ready(base: u32, irq: i32) -> Engine {
+        let mut eng = sercom_usart(base, irq);
+        assert!(matches!(eng.on_mmio_write(base, 4, 1), Effect::Done));
+        // CTRLA.ENABLE | MODE=0x5 (I2C master)
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, SERCOM_ENABLE | (SERCOM_MODE_I2C_MASTER << 2)),
+            Effect::Done
+        ));
+        eng
+    }
+
+    #[test]
+    fn sercom_i2c_master_write_sets_mb_owner_and_stop_idles() {
+        let base = 0x4200_1000u32;
+        let mut eng = sercom_i2c_master_ready(base, 11);
+
+        assert_eq!(
+            eng.on_mmio_read(base, 4),
+            Some(SERCOM_ENABLE | (SERCOM_MODE_I2C_MASTER << 2))
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 4), Some(0), "SYNCBUSY");
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_IDLE),
+            "BUSSTATE idle after ENABLE"
+        );
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x1A, 2, u32::from(SERCOM_I2C_IDLE)),
+            Effect::Done
+        ));
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_IDLE)
+        );
+
+        assert!(matches!(eng.on_mmio_write(base + 0x0C, 4, 0x1622), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x0C, 4), Some(0x1622), "BAUD");
+
+        assert!(matches!(eng.on_mmio_write(base + 0x24, 4, 0x50 << 1), Effect::Done));
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_OWNER)
+        );
+        let flag = eng.on_mmio_read(base + 0x18, 1).unwrap();
+        assert_ne!(flag & u32::from(SERCOM_I2C_MB), 0, "MB after ADDR write");
+        assert_eq!(flag & u32::from(SERCOM_I2C_SB), 0);
+        assert_ne!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_CLKHOLD),
+            0
+        );
+        assert_eq!(eng.copy_bytes(0, true, std::ptr::null_mut(), 0), 0, "no UART TX capture");
+
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0xA5), Effect::Done));
+        assert_ne!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_MB),
+            0,
+            "MB after DATA write"
+        );
+        assert_eq!(eng.copy_bytes(0, true, std::ptr::null_mut(), 0), 0);
+
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x04, 4, 0x3 << 16),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x04, 4).unwrap() & (0x3 << 16), 0, "CMD strobes");
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_IDLE),
+            "STOP returns IDLE"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x3, 0, "MB/SB clear on STOP");
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 4), Some(0));
+        assert_eq!(eng.usart_rx_active(0), (false, false, 0), "I2C polls are not UART RX");
+        assert_eq!(eng.spi_xfers(0), 0, "I2C traffic is not SPI");
+    }
+
+    #[test]
+    fn sercom_i2c_master_read_smen_and_cmd_paths() {
+        let base = 0x4200_1000u32;
+        let mut eng = sercom_i2c_master_ready(base, 11);
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        }
+
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, SERCOM_I2C_SMEN), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x24, 4, (0x50 << 1) | 1),
+            Effect::Done
+        ));
+        assert_ne!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_SB),
+            0,
+            "SB after ADDR read"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x11));
+        assert_ne!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_SB),
+            0,
+            "SMEN prepares the next byte"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x22));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x04, 4, SERCOM_I2C_SMEN | (0x3 << 16)),
+            Effect::Done
+        ));
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_IDLE)
+        );
+
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 0), Effect::Done));
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.clear();
+            uart.rx.extend_from_slice(&[0x33, 0x44]);
+        }
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x24, 4, (0x50 << 1) | 1),
+            Effect::Done
+        ));
+        assert_ne!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_SB),
+            0
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x33));
+        assert_eq!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_SB),
+            0,
+            "SMEN=0 clears SB until CMD"
+        );
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 0x2 << 16), Effect::Done));
+        assert_ne!(
+            eng.on_mmio_read(base + 0x18, 1).unwrap() & u32::from(SERCOM_I2C_SB),
+            0,
+            "CMD 0x2 sets SB"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x44));
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 0x3 << 16), Effect::Done));
+        assert_eq!(
+            eng.on_mmio_read(base + 0x1A, 2).unwrap() & u32::from(SERCOM_I2C_BUSSTATE),
+            u32::from(SERCOM_I2C_IDLE)
+        );
+
+        let mut empty = sercom_i2c_master_ready(base, 11);
+        assert!(matches!(
+            empty.on_mmio_write(base + 0x24, 4, (0x50 << 1) | 1),
+            Effect::Done
+        ));
+        assert_eq!(empty.on_mmio_read(base + 0x28, 1), Some(0), "idle RX byte");
+    }
+
+    #[test]
+    fn sercom_i2c_master_intflag_w1c_and_usart_spi_unchanged() {
+        let base = 0x4200_0800u32;
+        let mut i2c = sercom_i2c_master_ready(base, 9);
+        assert!(matches!(i2c.on_mmio_write(base + 0x24, 4, 0x20), Effect::Done));
+        assert_ne!(i2c.on_mmio_read(base + 0x18, 1).unwrap() & 0x1, 0);
+        assert!(matches!(i2c.on_mmio_write(base + 0x18, 1, 0x1), Effect::Done));
+        assert_eq!(i2c.on_mmio_read(base + 0x18, 1).unwrap() & 0x1, 0, "MB W1C");
+
+        let mut usart = sercom_usart(base, 9);
+        assert!(matches!(usart.on_mmio_write(base, 4, 0x6), Effect::Done));
+        assert!(matches!(
+            usart.on_mmio_write(base + 0x04, 4, 1 << 16 | 1 << 17),
+            Effect::Done
+        ));
+        assert_eq!(usart.on_mmio_read(base + 0x1A, 2), Some(0), "USART STATUS stays 0");
+        assert!(matches!(
+            usart.on_mmio_write(base + 0x28, 1, b'Q' as u32),
+            Effect::Done | Effect::Uart(_)
+        ));
+        let mut tx = [0u8; 4];
+        let n = usart.copy_bytes(0, true, tx.as_mut_ptr(), tx.len() as u32);
+        assert_eq!(&tx[..n as usize], b"Q");
+        let _ = usart.on_mmio_read(base + 0x18, 1);
+        let (receiver, _, polls) = usart.usart_rx_active(0);
+        assert!(receiver);
+        assert!(polls >= 1);
+
+        let mut spi = sercom_spi_master_ready(0x4200_1800, 13);
+        assert!(matches!(spi.on_mmio_write(0x4200_1828, 1, 0x5A), Effect::Done));
+        assert_ne!(spi.on_mmio_read(0x4200_1818, 1).unwrap() & 0x04, 0, "SPI RXC");
+        assert_eq!(spi.on_mmio_read(0x4200_1828, 1), Some(0));
+        assert_eq!(spi.usart_rx_active(0), (false, false, 0));
+        assert_eq!(spi.on_mmio_read(0x4200_181A, 2), Some(0), "SPI STATUS stays 0");
     }
 
     #[test]
