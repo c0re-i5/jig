@@ -43,7 +43,7 @@ from typing import BinaryIO
 
 from rehost.errors import ConfigError, FuzzInputError, RehostError
 from rehost.memory import access_mask
-from rehost.result import STATUS_HALTED, STATUS_LIMIT, STATUS_TIMEOUT, RunResult
+from rehost.result import STATUS_FAULT, STATUS_HALTED, STATUS_LIMIT, STATUS_TIMEOUT, RunResult
 
 logger = logging.getLogger(__name__)
 
@@ -662,7 +662,11 @@ class PersistentHarness:
             result = self.machine.run()
         finally:
             run.max_instructions = saved
-        if result.status != STATUS_LIMIT or result.instructions != spec.instructions:
+        reached = result.instructions >= spec.instructions and result.status not in (
+            STATUS_FAULT,
+            STATUS_HALTED,
+        )
+        if not reached:
             raise FuzzInputError(
                 f"instructions checkpoint stopped after {result.instructions} instructions "
                 f"({result.status}: {result.detail}), wanted {spec.instructions}. "

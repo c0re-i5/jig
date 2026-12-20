@@ -55,6 +55,24 @@ fn cold_boot_checkpoint_is_deterministic() {
 }
 
 #[test]
+fn instructions_checkpoint_at_the_run_limit_is_reached() {
+    let (mut cfg, image) = fixture();
+    let limit = 4_000u64;
+    cfg.run.max_instructions = limit as i64;
+    cfg.run.timeout_ms = 2_000;
+    let fuzz = cfg.fuzz.as_mut().expect("fuzz");
+    fuzz.checkpoint_mode = "instructions".into();
+    fuzz.checkpoint_instructions = Some(limit);
+    let campaign = Campaign::boot(&cfg, &image).expect("checkpoint at the run limit");
+    assert!(
+        campaign.boot.boot_instructions >= limit,
+        "{:?}",
+        campaign.boot
+    );
+    assert_ne!(campaign.boot.status, "fault", "{:?}", campaign.boot);
+}
+
+#[test]
 fn fuzz_smoke_grows_a_corpus() {
     let _guard = FUZZ_LOCK.lock().expect("lock");
     let (cfg, image) = fixture();

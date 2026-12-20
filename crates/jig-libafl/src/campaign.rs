@@ -15,8 +15,8 @@ use std::time::Instant;
 use jig_core::{
     Engine, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu,
     JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo, JigSpiState,
-    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbSnap,
-    DEFAULT_CONNECT_US, DEFAULT_IRQ,
+    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbFsSnap,
+    UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ,
 };
 use serde_yaml::Value;
 
@@ -81,6 +81,7 @@ enum DevKind {
     I2c,
     AdcF4,
     Usb,
+    UsbFs,
 }
 
 enum DevSnap {
@@ -116,6 +117,7 @@ enum DevSnap {
         cells: Vec<JigCell>,
     },
     Usb(Box<UsbSnap>),
+    UsbFs(Box<UsbFsSnap>),
 }
 
 struct GuestSnap {
@@ -236,17 +238,20 @@ impl Campaign {
                 pc: read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32,
             },
         };
-        if mode == "instructions"
-            && (stop.status != "instruction_limit"
-                || stop.instructions != fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0))
-        {
-            return Err(format!(
-                "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
-                stop.instructions,
-                stop.status,
-                stop.detail,
-                fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
-            ));
+        if mode == "instructions" {
+            let wanted = fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0);
+            // The run cap and the checkpoint can be the same count. Reaching
+            // that count is success even when the wall timeout expires on the
+            // same slice, as long as the guest did not fault or halt early.
+            let reached = stop.instructions >= wanted
+                && stop.status != "fault"
+                && stop.status != "halted";
+            if !reached {
+                return Err(format!(
+                    "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
+                    stop.instructions, stop.status, stop.detail, wanted
+                ));
+            }
         }
         if let Some(index) = campaign.usb {
             if !campaign.eng.usb_cdc_ready(index as usize) {
@@ -496,7 +501,7 @@ impl Campaign {
                 let Some(ordinal) = usbs.iter().position(|name| name == &dev.peripheral) else {
                     unsafe { uc_close(uc) };
                     return Err(format!(
-                        "fuzz.mode usb_cdc device {} is not attached to a USB OTG peripheral",
+                        "fuzz.mode usb_cdc device {} is not attached to a USB peripheral",
                         dev.name
                     ));
                 };
@@ -701,6 +706,11 @@ impl Campaign {
         }
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    /// True when firmware has written a USB connect register.
+    pub(crate) fn usb_touched(&self) -> bool {
+        (0..self.all_usbs.len()).any(|index| self.eng.usb_touched(index))
     }
 
     /// `(name, receiver_on, rx_irq, status_polls, rx_reads)` for every UART.
@@ -1278,6 +1288,15 @@ impl Campaign {
                     continue;
                 }
             }
+            if status != unicorn_ffi::UC_ERR_OK || self.eng.faulted() {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
+                if let Some(target) = self.eng.recover_exc_return_fetch(pc) {
+                    status = unicorn_ffi::UC_ERR_OK;
+                    start_pc = u64::from(target & !1) | 1;
+                    restarts = restarts.saturating_add(1);
+                    continue;
+                }
+            }
             let Some(target) = self.eng.take_redirect_restart() else {
                 break;
             };
@@ -1310,10 +1329,10 @@ impl Campaign {
                 "halted"
             } else if self.eng.faulted() || !detail.is_empty() || status != unicorn_ffi::UC_ERR_OK {
                 "fault"
-            } else if timed_out != 0 {
-                "timeout"
             } else if max_instructions != 0 && instructions >= max_instructions {
                 "instruction_limit"
+            } else if timed_out != 0 {
+                "timeout"
             } else {
                 "halted"
             };
@@ -1686,6 +1705,11 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     note(index, DevKind::Cells);
                 }
             }
+            Some("stm32_rng") => {
+                if let Some(index) = eng.add_rng(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
             Some("stm32_gpio")
                 if (f4_chip(config) || l1_chip(config) || ahb2_chip(config))
                     && !config.watched_gpio.contains(&region.name) =>
@@ -1759,6 +1783,21 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     .ok_or_else(|| format!("add_i2c rejected {}", region.name))?;
                 note(index, DevKind::I2c);
                 buses.push((region.name.clone(), index as u32));
+            }
+            Some("stm32_usb_fs") if flag(&region.config, "pma") => {}
+            Some("stm32_usb_fs") => {
+                let irq = num(&region.config, "irq")
+                    .map(|n| n as i32)
+                    .unwrap_or(20);
+                let packed = num(&region.config, "pma_stride").unwrap_or(16) != 32;
+                let connect = num(&region.config, "connect_after_us")
+                    .map(u64::from)
+                    .unwrap_or(1_000);
+                let index = eng
+                    .add_usb_fs(region.base, region.size, irq, packed, connect)
+                    .ok_or_else(|| format!("add_usb_fs rejected {}", region.name))?;
+                note(index, DevKind::UsbFs);
+                usbs.push(region.name.clone());
             }
             Some("stm32_otg") if flag(&region.config, "usb_cdc") => {
                 let irq = num(&region.config, "irq")
@@ -2338,6 +2377,9 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                     }
                 }
                 DevKind::Usb => DevSnap::Usb(Box::new(eng.usb_snap(index).expect("usb snapshot"))),
+                DevKind::UsbFs => {
+                    DevSnap::UsbFs(Box::new(eng.usb_fs_snap(index).expect("usb fs snapshot")))
+                }
             }
         })
         .collect()
@@ -2394,6 +2436,9 @@ fn restore_devices_inner(eng: &mut Engine, devices: &[DevSnap], preserve_backup_
             }
             DevSnap::Usb(snap) => {
                 eng.usb_restore(index, snap);
+            }
+            DevSnap::UsbFs(snap) => {
+                eng.usb_fs_restore(index, snap);
             }
         }
     }
@@ -2580,9 +2625,9 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
     match region.peripheral.as_deref() {
         Some(
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
-            | "dwt" | "stm32_exti" | "stm32_hsem" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
+            | "dwt" | "stm32_exti" | "stm32_hsem" | "stm32_rng" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
             | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
-            | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk",
+            | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk" | "stm32_usb_fs",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32l1_rcc") => l1_chip(config),

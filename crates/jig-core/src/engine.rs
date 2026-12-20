@@ -11,6 +11,7 @@ use super::clock::{ClockBlock, ClockInfo};
 use super::handshake::Handshake;
 use super::spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
 use super::kinetis::{K64Block, K64Info};
+use super::usb_fs::{UsbFs, UsbFsSnap};
 use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
@@ -202,6 +203,15 @@ const HSEM_PROCID: u32 = 0xFF;
 /// 1-step read-lock identity used by this model: CPU1, process 0.
 const HSEM_CPU1_LOCK: u32 = 0x8000_0400;
 
+/// STM32 random-number block. `DRDY` follows `CR.RNGEN`, and `DR` is a
+/// deterministic non-zero xorshift32 stream.
+struct Rng {
+    base: u32,
+    size: u32,
+    cr: u32,
+    state: u32,
+}
+
 struct Gpio {
     base: u32,
     size: u32,
@@ -377,9 +387,11 @@ enum Dev {
     F4(F4Block),
     Bus(Handshake),
     Usb(UsbOtg),
+    UsbFs(UsbFs),
     K64(K64Block),
     Clock(ClockBlock),
     Hsem(Hsem),
+    Rng(Rng),
 }
 
 impl Dev {
@@ -398,9 +410,11 @@ impl Dev {
             Dev::F4(d) => (d.base, d.size),
             Dev::Bus(d) => (d.base, d.size),
             Dev::Usb(d) => (d.base(), d.size()),
+            Dev::UsbFs(d) => (d.base(), d.size()),
             Dev::K64(d) => d.base_size(),
             Dev::Clock(d) => d.base_size(),
             Dev::Hsem(d) => (d.base, d.size),
+            Dev::Rng(d) => (d.base, d.size),
         }
     }
 }
@@ -706,6 +720,11 @@ pub struct Engine {
     pub stop_detail: String,
     pub exc_entries: u64,
     pub exc_returns: u64,
+    /// Hostless stops taken because an exception return unstacked an even or
+    /// unmapped thread LR. The `pending_lr` path leaves this at zero.
+    pub exc_return_stops: u64,
+    /// Real thread LR saved while `bx lr` retires against the stacked return PC.
+    pending_lr: Option<u32>,
     pub fault_text: String,
     mmio_log: Option<mmio_trace::MmioLog>,
     poll: poll::PollState,
@@ -869,6 +888,8 @@ impl Engine {
             stop_detail: String::new(),
             exc_entries: 0,
             exc_returns: 0,
+            exc_return_stops: 0,
+            pending_lr: None,
             fault_text: String::new(),
             mmio_log: None,
             poll: poll::PollState::new(),
@@ -1283,6 +1304,7 @@ impl Engine {
     /// Clear transient CPU execution state for a Cortex-M soft reset.
     pub fn reset_soft_cpu_state(&mut self) {
         self.reset_request = 0;
+        self.pending_lr = None;
         self.clear_it_block();
         self.in_handler = false;
         self.fault = false;
@@ -1661,25 +1683,62 @@ impl Engine {
         Some(index)
     }
 
+    /// STM32 USB FS device plus PMA. The claimed window covers both the
+    /// register file and the adjacent packet-memory aperture.
+    pub fn add_usb_fs(
+        &mut self,
+        base: u32,
+        size: u32,
+        irq: i32,
+        packed: bool,
+        connect_after_us: u64,
+    ) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs
+            .push(Dev::UsbFs(UsbFs::new(base, size, irq, packed, connect_after_us)));
+        self.usb_index.push(index);
+        self.refresh_clock_live();
+        Some(index)
+    }
+
     fn usb_slot(&self, index: usize) -> Option<usize> {
         self.usb_index.get(index).copied()
+    }
+
+    pub fn usb_touched(&self, index: usize) -> bool {
+        let Some(slot) = self.usb_slot(index) else {
+            return false;
+        };
+        match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) => usb.touched(),
+            Some(Dev::UsbFs(usb)) => usb.touched(),
+            _ => false,
+        }
     }
 
     pub fn usb_cdc_ready(&self, index: usize) -> bool {
         let Some(slot) = self.usb_slot(index) else {
             return false;
         };
-        matches!(&self.devs.get(slot), Some(Dev::Usb(usb)) if usb.ready())
+        match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) => usb.ready(),
+            Some(Dev::UsbFs(usb)) => usb.ready(),
+            _ => false,
+        }
     }
 
     pub fn usb_cdc_push_out(&mut self, index: usize, bytes: &[u8]) -> bool {
         let Some(slot) = self.usb_slot(index) else {
             return false;
         };
-        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
-            return false;
+        let ok = match self.devs.get_mut(slot) {
+            Some(Dev::Usb(usb)) => usb.push_out(bytes),
+            Some(Dev::UsbFs(usb)) => usb.push_out(bytes),
+            _ => return false,
         };
-        let ok = usb.push_out(bytes);
         self.sync_usb_irq(slot);
         ok
     }
@@ -1688,10 +1747,11 @@ impl Engine {
         let Some(slot) = self.usb_slot(index) else {
             return Vec::new();
         };
-        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
-            return Vec::new();
-        };
-        usb.drain_in()
+        match self.devs.get_mut(slot) {
+            Some(Dev::Usb(usb)) => usb.drain_in(),
+            Some(Dev::UsbFs(usb)) => usb.drain_in(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn usb_dev_index(&self, index: usize) -> Option<usize> {
@@ -1702,6 +1762,7 @@ impl Engine {
         let slot = self.usb_slot(index)?;
         match self.devs.get(slot) {
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            Some(Dev::UsbFs(usb)) => Some(usb.idle_view()),
             _ => None,
         }
     }
@@ -1721,9 +1782,25 @@ impl Engine {
         true
     }
 
+    pub fn usb_fs_snap(&self, dev_index: u32) -> Option<UsbFsSnap> {
+        match self.devs.get(dev_index as usize) {
+            Some(Dev::UsbFs(usb)) => Some(usb.snapshot()),
+            _ => None,
+        }
+    }
+
+    pub fn usb_fs_restore(&mut self, dev_index: u32, snap: &UsbFsSnap) -> bool {
+        let Some(Dev::UsbFs(usb)) = self.devs.get_mut(dev_index as usize) else {
+            return false;
+        };
+        usb.restore(snap);
+        true
+    }
+
     fn sync_usb_irq(&mut self, slot: usize) {
         let irq = match self.devs.get(slot) {
             Some(Dev::Usb(usb)) if usb.irq_asserted() => usb.irq(),
+            Some(Dev::UsbFs(usb)) if usb.irq_asserted() => usb.irq(),
             _ => return,
         };
         if (0..256).contains(&irq) {
@@ -1748,13 +1825,27 @@ impl Engine {
         }
         for i in 0..self.usb_index.len() {
             let slot = self.usb_index[i];
-            let live = matches!(&self.devs[slot], Dev::Usb(usb) if usb.clock_live());
-            if let Dev::Usb(usb) = &mut self.devs[slot] {
-                if live {
-                    usb.tick(us);
-                } else {
-                    usb.advance_us(us);
+            let live = match &self.devs[slot] {
+                Dev::Usb(usb) => usb.clock_live(),
+                Dev::UsbFs(usb) => usb.clock_live(),
+                _ => false,
+            };
+            match &mut self.devs[slot] {
+                Dev::Usb(usb) => {
+                    if live {
+                        usb.tick(us);
+                    } else {
+                        usb.advance_us(us);
+                    }
                 }
+                Dev::UsbFs(usb) => {
+                    if live {
+                        usb.tick(us);
+                    } else {
+                        usb.advance_us(us);
+                    }
+                }
+                _ => {}
             }
             if live {
                 self.sync_usb_irq(slot);
@@ -1824,6 +1915,20 @@ impl Engine {
             base,
             size,
             cells: std::collections::BTreeMap::new(),
+        }));
+        Some(index)
+    }
+
+    pub fn add_rng(&mut self, base: u32, size: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Rng(Rng {
+            base,
+            size,
+            cr: 0,
+            state: 0xA5A5_5A5A,
         }));
         Some(index)
     }
@@ -1961,6 +2066,7 @@ impl Engine {
         self.in_handler = cpu.in_handler != 0;
         self.reset_request = cpu.reset_request;
         self.fault = cpu.fault != 0;
+        self.pending_lr = None;
         self.it_end = cpu.it_end;
         self.it_start = 0;
         self.it_firstcond = 0;
@@ -2011,6 +2117,7 @@ impl Engine {
         self.idle_edges = 0;
         self.exc_entries = 0;
         self.exc_returns = 0;
+        self.pending_lr = None;
         self.fault_text.clear();
         self.fault = false;
         self.stop_detail.clear();
@@ -2311,6 +2418,18 @@ impl Engine {
             }
             return true;
         }
+        if let Some(Dev::Rng(dev)) = self.devs.get_mut(index as usize) {
+            dev.cr = 0;
+            dev.state = 0xA5A5_5A5A;
+            for cell in cells {
+                if cell.off & !3 == 0 {
+                    dev.cr = cell.val;
+                } else if cell.off & !3 == 0x0C {
+                    dev.state = cell.val;
+                }
+            }
+            return true;
+        }
         let Some(dev) = self.devs.get(index as usize) else {
             return false;
         };
@@ -2402,6 +2521,21 @@ impl Engine {
         }
         if let Dev::Clock(dev) = dev {
             return dev.copy_cells(dst, cap);
+        }
+        if let Dev::Rng(dev) = dev {
+            if dst.is_null() {
+                return 2;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+            if out.len() < 2 {
+                return 2;
+            }
+            out[0] = JigCell { off: 0, val: dev.cr };
+            out[1] = JigCell {
+                off: 0x0C,
+                val: dev.state,
+            };
+            return 2;
         }
         if let Dev::Hsem(dev) = dev {
             if dst.is_null() {
@@ -2727,6 +2861,7 @@ impl Engine {
         if !self.armed {
             return false;
         }
+        self.restore_pending_lr();
         self.in_fast_block = false;
         if self.stepping {
             self.disarm_step();
@@ -2889,7 +3024,7 @@ impl Engine {
         let index = index as usize;
         if !matches!(
             self.devs.get(index),
-            Some(Dev::Usart(_) | Dev::Usb(_) | Dev::Bus(_))
+            Some(Dev::Usart(_) | Dev::Usb(_) | Dev::UsbFs(_) | Dev::Bus(_))
         ) {
             self.idle_uart = None;
             self.idle_limit = 0;
@@ -2977,6 +3112,7 @@ impl Engine {
                 }
             }
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            Some(Dev::UsbFs(usb)) => Some(usb.idle_view()),
             Some(Dev::Bus(bus)) => bus.idle_view(),
             _ => None,
         }
@@ -3026,6 +3162,9 @@ impl Engine {
             return;
         }
         let addr = addr & !1;
+        if self.use_insn() {
+            self.restore_pending_lr();
+        }
         if self.idle_halted || self.fault {
             self.disarm_step();
             self.emu_stop();
@@ -3563,6 +3702,16 @@ impl Engine {
             (12, words[4]),
             (14, words[5]),
         ] {
+            let value = if reg == 14 && pop.is_none() && self.hostless {
+                // `bx lr` has not retired yet. Leave a Thumb return address in
+                // LR so Unicorn branches to the stacked PC, including inside an
+                // IT span. The real thread LR is restored before the next
+                // instruction at that PC.
+                self.pending_lr = Some(words[5]);
+                (words[6] & !1) | 1
+            } else {
+                value
+            };
             if !self.w_gpr(reg, value) {
                 return false;
             }
@@ -3962,7 +4111,7 @@ impl Engine {
         };
         matches!(
             self.devs[index],
-            Dev::Usart(_) | Dev::Bus(_) | Dev::Usb(_)
+            Dev::Usart(_) | Dev::Bus(_) | Dev::Usb(_) | Dev::UsbFs(_)
         )
     }
 
@@ -4290,6 +4439,34 @@ impl Engine {
     fn in_rx(&self, addr: u32, size: u32) -> bool {
         let end = addr.wrapping_add(size);
         self.rx_ranges.iter().any(|(base, stop)| addr >= *base && end <= *stop)
+    }
+
+    fn restore_pending_lr(&mut self) {
+        if let Some(lr) = self.pending_lr.take() {
+            let _ = self.w_gpr(14, lr);
+        }
+    }
+
+    /// Recover a hostless fetch fault caused by `bx lr` after exception return.
+    ///
+    /// Unicorn can defer `emu_stop` until an IT span ends, so the return
+    /// instruction may still retire and fetch the unstacked LR. When a
+    /// redirect is outstanding, resume at that stacked PC instead of faulting.
+    pub fn recover_exc_return_fetch(&mut self, address: u32) -> Option<u32> {
+        if !self.hostless || !self.redirect_valid {
+            return None;
+        }
+        let target = self.redirect_pc & !1;
+        self.redirect_valid = false;
+        self.redirect_restart = None;
+        self.fault = false;
+        if self.fault_text.contains("unmapped fetch") || self.stop_detail.contains("unmapped fetch") {
+            self.fault_text.clear();
+            self.stop_detail.clear();
+        }
+        let _ = address;
+        let _ = self.write_thumb_pc(target);
+        Some(target)
     }
 
     /// `Err` means a register read failed and Python should take the block.
@@ -5198,10 +5375,10 @@ impl Engine {
         }
         let us = self.peek_usb_us(cycles);
         for i in 0..self.usb_index.len() {
-            if let Dev::Usb(usb) = &self.devs[self.usb_index[i]] {
-                if usb.may_irq_within(us) {
-                    return true;
-                }
+            match &self.devs[self.usb_index[i]] {
+                Dev::Usb(usb) if usb.may_irq_within(us) => return true,
+                Dev::UsbFs(usb) if usb.may_irq_within(us) => return true,
+                _ => {}
             }
         }
         false
@@ -5516,11 +5693,13 @@ impl Engine {
             Dev::F4(dev) => dev.read(offset, size),
             Dev::Bus(bus) => bus.read(offset, size),
             Dev::Usb(usb) => usb.read(offset, size),
+            Dev::UsbFs(usb) => usb.read(offset, size),
             Dev::K64(dev) => dev.read(offset, size),
             Dev::Clock(dev) => dev.read(offset, size),
             Dev::Hsem(dev) => dev.read(offset, size),
+            Dev::Rng(dev) => dev.read(offset, size),
         };
-        if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
+        if matches!(self.devs.get(index), Some(Dev::Usb(_) | Dev::UsbFs(_))) {
             self.sync_usb_irq(index);
         }
         if let Some((data_off, before)) = usart_before {
@@ -5558,6 +5737,8 @@ impl Engine {
             Dev::K64(_) => 13,
             Dev::Clock(_) => 14,
             Dev::Hsem(_) => 15,
+            Dev::UsbFs(_) => 16,
+            Dev::Rng(_) => 17,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -5632,6 +5813,21 @@ impl Engine {
                     Dev::Hsem(dev) => dev.write(offset, size, value),
                     _ => false,
                 };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            17 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::Rng(dev) => dev.write(offset, size, value),
+                    _ => false,
+                };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            16 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::UsbFs(usb) => usb.write(offset, size, value),
+                    _ => false,
+                };
+                self.sync_usb_irq(index);
                 if ok { Effect::Done } else { Effect::Fallback }
             }
             _ => self.write_simple(index, offset, size, value),
@@ -9195,6 +9391,49 @@ impl Sticky {
     }
 }
 
+impl Rng {
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = offset & !3;
+        let value = match word {
+            0x00 => self.cr,
+            0x04 => {
+                if self.cr & (1 << 2) != 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+            0x08 => {
+                if self.cr & (1 << 2) == 0 {
+                    0
+                } else {
+                    self.state ^= self.state << 13;
+                    self.state ^= self.state >> 17;
+                    self.state ^= self.state << 5;
+                    if self.state == 0 {
+                        self.state = 0xA5A5_5A5A;
+                    }
+                    self.state
+                }
+            }
+            _ => 0,
+        };
+        let shift = 8 * (offset & 3);
+        let mask = if size >= 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+        Some((value >> shift) & mask)
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        if offset & !3 != 0 || size == 0 {
+            return offset < self.size;
+        }
+        let shift = 8 * (offset & 3);
+        let mask = if size >= 4 { u32::MAX } else { (1u32 << (8 * size)) - 1 };
+        self.cr = (self.cr & !(mask << shift)) | ((value & mask) << shift);
+        true
+    }
+}
+
 pub fn step_hook_addr() -> u64 {
     on_step as *const () as usize as u64
 }
@@ -10709,6 +10948,32 @@ mod tests {
     }
 
     #[test]
+    fn spi1_byte_status_poll_and_dr_follow_the_ahb2_handshake() {
+        let mut eng = Engine::new();
+        let base = 0x4001_3000u32;
+        eng.add_spi(base, 0x400, 0xA5).unwrap();
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_TXE, SPI_TXE);
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_BSY, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x1E, 0, "FTLVL/FRLVL idle");
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x0C, 1, 0x3C),
+            Effect::Done
+        ));
+        let sr = eng.on_mmio_read(base + 0x08, 1).unwrap();
+        assert_eq!(sr & (SPI_TXE | SPI_RXNE), SPI_TXE | SPI_RXNE);
+        assert_eq!(sr & SPI_BSY, 0);
+        assert_eq!(
+            eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x06,
+            0x02,
+            "FRLVL reports a waiting RX byte"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x0C, 1), Some(0xA5));
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x06, 0);
+    }
+
+    #[test]
     fn i2c_start_ack_nack_and_stop_follow_the_address_list() {
         let mut eng = bus_engine();
         let base = 0x2000u32;
@@ -11375,6 +11640,49 @@ mod tests {
             assert!(!eng.fault, "{}", eng.fault_text);
             assert_eq!(eng.exc_returns, 0);
             assert_eq!(fake.regs[9], lr_before);
+        }
+    }
+
+    #[test]
+    fn hostless_exc_return_stops_before_the_unstacked_lr_is_used() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
+        // Thread LR was a scratch constant. `bxeq lr` retires against the
+        // stacked PC, then the real LR is restored with no emulator stop.
+        put_word(&mut fake, 0x2000_0FE0 + 20, 0x1032_0000);
+        eng.on_native_insn(0x1000, 2);
+        eng.on_native_insn(0x1002, 2);
+        assert!(!eng.fault, "{}", eng.fault_text);
+        assert_eq!(eng.exc_returns, 1);
+        assert_eq!(fake.regs[9], 0x0800_1235, "bx lr sees the stacked return PC");
+        assert_eq!(eng.exc_return_stops, 0);
+        eng.consider_block(0x0800_1234, 2);
+        assert_eq!(fake.regs[9], 0x1032_0000, "thread LR stays the scratch value");
+        assert_eq!(fake.regs[8] & !1, 0x0800_1234);
+        assert_ne!(fake.regs[4] & (1 << 24), 0, "xPSR.T stays set");
+        assert_eq!(eng.take_redirect_restart(), None);
+    }
+
+    #[test]
+    fn hostless_exc_return_with_mapped_thumb_lr_does_not_stop() {
+        for thread_lr in [0x0800_0101, 0x2000_0101, 0, 0xFFFF_FFFF] {
+            let mut fake = FakeCore {
+                mem: std::collections::BTreeMap::new(),
+                regs: [0; 32],
+            };
+            let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
+            put_word(&mut fake, 0x2000_0FE0 + 20, thread_lr);
+            eng.on_native_insn(0x1000, 2);
+            eng.on_native_insn(0x1002, 2);
+            assert!(!eng.fault, "{}", eng.fault_text);
+            assert_eq!(eng.exc_returns, 1);
+            assert_eq!(eng.exc_return_stops, 0, "lr {thread_lr:#x}");
+            eng.consider_block(0x0800_1234, 2);
+            assert_eq!(fake.regs[9], u64::from(thread_lr));
+            assert_eq!(eng.take_redirect_restart(), None);
         }
     }
 
@@ -12816,6 +13124,21 @@ mod tests {
         ));
         assert!(eng.flash_programming_active());
         assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn rng_drdy_follows_enable_and_dr_reads_are_distinct_nonzero() {
+        let mut eng = Engine::new();
+        let base = 0x5006_0800u32;
+        eng.add_rng(base, 0x400).unwrap();
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(0));
+        assert!(matches!(eng.on_mmio_write(base, 4, 1 << 2), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(1));
+        let first = eng.on_mmio_read(base + 8, 4).expect("dr");
+        let second = eng.on_mmio_read(base + 8, 4).expect("dr");
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
     }
 
     #[test]

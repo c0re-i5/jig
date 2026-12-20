@@ -139,6 +139,25 @@ pub fn run_probe(
         .clone()
         .or_else(|| inspect.suggested_chip.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    let mut inspect = inspect;
+    if !inspect.has_usb_fs
+        && inspect.peripherals.iter().any(|hit| hit.base == 0x4000_5C00)
+        && matches!(
+            chip.as_str(),
+            "stm32f0"
+                | "stm32f030"
+                | "stm32f103"
+                | "stm32f103c8"
+                | "stm32f3"
+                | "stm32f303"
+                | "stm32l4"
+                | "stm32l476"
+                | "stm32l432"
+                | "stm32wb"
+        )
+    {
+        inspect.has_usb_fs = true;
+    }
 
     let mut campaign = Campaign::boot_raw(cfg, raw)?;
 
@@ -146,7 +165,7 @@ pub fn run_probe(
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
     let mut rx_uarts_seen: BTreeMap<String, RxUartTrack> = BTreeMap::new();
     let mut uart_step_prev: BTreeMap<String, (usize, u32)> = BTreeMap::new();
-    let mut spi_seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut spi_seen: BTreeMap<String, (u64, u64, u32)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
     let mut fault_detail: Option<String> = None;
@@ -199,8 +218,13 @@ pub fn run_probe(
         }
 
         for (name, xfers) in campaign.active_spi() {
-            let entry = spi_seen.entry(name).or_insert((total_instructions, xfers));
-            entry.1 = xfers;
+            let entry = spi_seen
+                .entry(name)
+                .or_insert((total_instructions, total_instructions, xfers));
+            if xfers > entry.2 {
+                entry.1 = total_instructions;
+                entry.2 = xfers;
+            }
         }
 
         for (name, ready, banner) in campaign.poll_usb_ready() {
@@ -243,7 +267,11 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && has_printable_uart_tx(&uarts) {
+        } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
+            && !campaign.usb_touched()
+            && has_printable_uart_tx(&uarts)
+        {
             let latest_tx = uarts
                 .values()
                 .filter(|u| uart_has_printable_banner(u))
@@ -255,6 +283,7 @@ pub fn run_probe(
                 break;
             }
         } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
             && !has_printable_uart_tx(&uarts)
             && !rx_uarts_seen.is_empty()
         {
@@ -268,6 +297,8 @@ pub fn run_probe(
                 break;
             }
         } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
+            && !campaign.usb_touched()
             && !has_printable_uart_tx(&uarts)
             && rx_uarts_seen.is_empty()
             && !spi_seen.is_empty()
@@ -297,7 +328,7 @@ pub fn run_probe(
         .collect();
     let uart_rx_active = rx_uarts_seen.values().any(RxUartTrack::genuine_rx);
     let uart_rx_seen = !rx_uarts_seen.is_empty();
-    let spi_active = spi_seen.values().any(|(_, xfers)| *xfers > 0);
+    let spi_active = spi_seen.values().any(|(_, _, xfers)| *xfers > 0);
 
     let pick_uart = |top: &UartActivity| {
         let ckpt = (top.last_tx_insn + 250_000).min(total_instructions.max(top.last_tx_insn));
@@ -332,10 +363,10 @@ pub fn run_probe(
             Some(ckpt),
         )
     };
-    let pick_spi = |spi_seen: BTreeMap<String, (u64, u32)>| {
+    let pick_spi = |spi_seen: BTreeMap<String, (u64, u64, u32)>| {
         let mut spi_list: Vec<(String, u64, u32)> = spi_seen
             .into_iter()
-            .map(|(k, (ins, xfers))| (k, ins, xfers))
+            .map(|(k, (ins, _, xfers))| (k, ins, xfers))
             .collect();
         spi_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
         let (periph, first_insn, transfers) = spi_list.remove(0);
@@ -368,9 +399,15 @@ pub fn run_probe(
                 pick_uart_rx(rx_uarts_seen)
             }
         } else if let Some(top) = printable_uarts.first() {
-            if spi_active {
-                // TX-wait status polls and idle RX interrupt enable must not
-                // hide an active SPI master bus.
+            let spi_last = spi_seen
+                .values()
+                .map(|(_, last, _)| *last)
+                .max()
+                .unwrap_or(0);
+            // SPI that stops after boot init must not hide a UART that kept
+            // printing. SPI remains the channel when the bus is still active
+            // after the UART banner and the UART never received.
+            if spi_active && !uart_rx_active && spi_last >= top.last_tx_insn {
                 pick_spi(spi_seen)
             } else {
                 pick_uart(top)
@@ -423,6 +460,8 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
         .ok_or("probe did not detect an active UART, USB CDC, or SPI channel")?;
     let include_usb = matches!(channel, ActiveChannel::UsbCdc { .. });
     let mut yaml = generate_init_yaml(&report.inspect, Some(&report.chip), name, include_usb)?;
+    let timeout_ms = probe_boot_timeout_ms(report.wall_ms);
+    yaml = yaml.replacen("  timeout_ms: 5000", &format!("  timeout_ms: {timeout_ms}"), 1);
     let ckpt = report
         .recommended_checkpoint
         .unwrap_or(report.total_instructions.max(250_000));
@@ -467,6 +506,14 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let _ = writeln!(yaml, "    idle_instructions: {}", report.recommended_idle);
     let _ = writeln!(yaml, "  hang_on_limit: false");
     Ok(yaml)
+}
+
+/// Checkpoint boot reuses `run.timeout_ms`. Keep 5000 for a fast probe, and
+/// give a slower probe three times its observed wall time, rounded up to 1s.
+fn probe_boot_timeout_ms(wall_ms: f64) -> u64 {
+    let scaled = (wall_ms.max(0.0) * 3.0).ceil() as u64;
+    let rounded = scaled.div_ceil(1000).saturating_mul(1000);
+    rounded.clamp(5000, 60_000)
 }
 
 const UART_PRINTABLE_MIN: usize = 1;
@@ -1128,6 +1175,30 @@ mod tests {
     }
 
     #[test]
+    fn probe_yaml_timeout_keeps_headroom_for_a_slow_probe() {
+        let fw = synthetic_uart_banner_f4();
+        let report = run_probe(
+            &fw,
+            None,
+            &ProbeOptions {
+                max_instructions: 2_500_000,
+                ..Default::default()
+            },
+        )
+        .expect("probe");
+        let mut fast = report.clone();
+        fast.wall_ms = 400.0;
+        let fast_yaml = generate_probe_yaml(&fast, "fast-probe").expect("fast yaml");
+        assert!(fast_yaml.contains("timeout_ms: 5000"), "{fast_yaml}");
+
+        let mut slow = report;
+        slow.wall_ms = 2500.0;
+        let slow_yaml = generate_probe_yaml(&slow, "slow-probe").expect("slow yaml");
+        assert!(slow_yaml.contains("timeout_ms: 8000"), "{slow_yaml}");
+        assert!(!slow_yaml.contains("timeout_ms: 5000"), "{slow_yaml}");
+    }
+
+    #[test]
     fn probe_stall_labels_follow_the_chip_profile() {
         let inspect = InspectReport {
             format: crate::firmware::FirmwareFormat::RawBin,
@@ -1139,6 +1210,7 @@ mod tests {
             peripherals: Vec::new(),
             suggested_chip: Some("stm32l4".to_string()),
             has_usb_otg_fs: false,
+            has_usb_fs: false,
         };
         let mut report = ProbeReport {
             inspect,

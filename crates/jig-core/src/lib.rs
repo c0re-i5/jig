@@ -18,6 +18,7 @@ mod irqpolicy;
 mod mmio_trace;
 mod poll;
 mod spi_resp;
+mod usb_fs;
 mod usb_otg;
 
 pub use spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
@@ -33,6 +34,7 @@ pub use engine::{
     F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
 };
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
+pub use usb_fs::{UsbFsSnap, USB_FS_BASE, USB_FS_PMA, USB_FS_WINDOW};
 pub use usb_otg::{CdcMap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ};
 use std::os::raw::{c_char, c_void};
 

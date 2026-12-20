@@ -236,6 +236,7 @@ pub struct UsbOtg {
     gccfg: u32,
     dieptxf: [u32; 3],
     dcfg: u32,
+    touched: bool,
     dctl: u32,
     diepmsk: u32,
     doepmsk: u32,
@@ -305,6 +306,7 @@ impl UsbOtg {
             gccfg: 0,
             dieptxf: [0; 3],
             dcfg: 0,
+            touched: false,
             // DCTL resets with soft-disconnect, global IN NAK, and global OUT NAK
             // clear. A stack that never writes DCTL still connects once the
             // global interrupt is enabled. A core reset restores this value.
@@ -364,6 +366,11 @@ impl UsbOtg {
 
     pub fn ready(&self) -> bool {
         self.ready
+    }
+
+    /// Firmware has written the connect registers. A mapped window alone is not enough.
+    pub fn touched(&self) -> bool {
+        self.touched
     }
 
     pub fn cdc_map(&self) -> Option<CdcMap> {
@@ -476,6 +483,9 @@ impl UsbOtg {
         let Some(word) = aligned(offset, size, self.size) else {
             return false;
         };
+        if word == GOTGCTL || word == DCFG {
+            self.touched = true;
+        }
         let old = self.peek_word(word);
         let merged = insert(old, offset, size, word, value);
         self.write_word(word, merged);
