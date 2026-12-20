@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use jig_libafl::campaign::Campaign;
 use jig_libafl::config::load_config;
 use jig_libafl::fuzz::{run, FuzzOptions};
+use jig_libafl::probe::{run_probe, ActiveChannel, ProbeOptions};
 
 static FUZZ_LOCK: Mutex<()> = Mutex::new(());
 
@@ -482,4 +483,128 @@ fn sigterm_stops_a_hanging_fuzz_run() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn samd_sercom0_syncbusy_dre_tx_is_the_probe_uart() {
+    for chip in ["samd21", "samr21"] {
+        let dir = work_dir(chip);
+        let image = samd_sercom0_tx(0x0000_0000);
+        let yaml = format!(
+            "\
+name: sercom
+arch: cortex-m
+chip: {chip}
+cpu: cortex-m0
+load:
+  base: 0x00000000
+boot:
+  mode: vector
+  vector_base: 0x00000000
+run:
+  execution: block
+  timeout_ms: 500
+  max_instructions: 200000
+  halt_on_bkpt: true
+"
+        );
+        let path = dir.join("machine.yaml");
+        fs::write(&path, yaml).unwrap();
+        let cfg = load_config(&path).expect(chip);
+        let report = run_probe(
+            &image,
+            Some(&cfg),
+            &ProbeOptions {
+                max_instructions: 8_000_000,
+                timeout_ms: 5_000,
+                chip_override: Some(chip.to_string()),
+                base_override: Some(0),
+                idle_instructions: Some(0),
+            },
+        )
+        .unwrap_or_else(|err| panic!("{chip}: {err}"));
+        match report.active_channel.as_ref() {
+            Some(ActiveChannel::Uart {
+                peripheral, banner, ..
+            }) => {
+                assert_eq!(peripheral, "sercom0", "{chip}: {report:?}");
+                assert!(
+                    banner.windows(2).any(|pair| pair == b"OK"),
+                    "{chip} banner {banner:?}"
+                );
+            }
+            other => panic!("{chip} expected sercom0 uart, got {other:?} status {}", report.status),
+        }
+        let _ = dir;
+    }
+}
+
+fn samd_sercom0_tx(base: u32) -> Vec<u8> {
+    let handler = base + 0x11;
+    let mut image = vec![0u8; 0x60];
+    image[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&handler.to_le_bytes());
+    // Reset and enable SERCOM0, poll SYNCBUSY, wait for INTFLAG.DRE, TX "OK".
+    image[0x10] = 0x0D;
+    image[0x11] = 0x48; // ldr r0, [pc, #52] -> CTRLA @ 0x48
+    image[0x12] = 0x01;
+    image[0x13] = 0x21; // movs r1, #1  CTRLA.SWRST
+    image[0x14] = 0x01;
+    image[0x15] = 0x60; // str r1, [r0]
+    image[0x16] = 0x0D;
+    image[0x17] = 0x4A; // ldr r2, [pc, #52] -> SYNCBUSY @ 0x4C
+    image[0x18] = 0x13;
+    image[0x19] = 0x68; // ldr r3, [r2]
+    image[0x1A] = 0x00;
+    image[0x1B] = 0x2B; // cmp r3, #0
+    image[0x1C] = 0xFC;
+    image[0x1D] = 0xD1; // bne 0x18
+    image[0x1E] = 0x06;
+    image[0x1F] = 0x21; // movs r1, #6  CTRLA.ENABLE | USART int clock
+    image[0x20] = 0x01;
+    image[0x21] = 0x60;
+    image[0x22] = 0x13;
+    image[0x23] = 0x68;
+    image[0x24] = 0x00;
+    image[0x25] = 0x2B;
+    image[0x26] = 0xFC;
+    image[0x27] = 0xD1; // bne 0x22
+    image[0x28] = 0x09;
+    image[0x29] = 0x49; // ldr r1, [pc, #36] -> TXEN @ 0x50
+    image[0x2A] = 0x41;
+    image[0x2B] = 0x60; // str r1, [r0, #4] CTRLB
+    image[0x2C] = 0x13;
+    image[0x2D] = 0x68;
+    image[0x2E] = 0x00;
+    image[0x2F] = 0x2B;
+    image[0x30] = 0xFC;
+    image[0x31] = 0xD1; // bne 0x2C
+    image[0x32] = 0x08;
+    image[0x33] = 0x4C; // ldr r4, [pc, #32] -> INTFLAG @ 0x54
+    image[0x34] = 0x23;
+    image[0x35] = 0x78; // ldrb r3, [r4]
+    image[0x36] = 0x01;
+    image[0x37] = 0x25; // movs r5, #1
+    image[0x38] = 0x2B;
+    image[0x39] = 0x42; // tst r3, r5
+    image[0x3A] = 0xFB;
+    image[0x3B] = 0xD0; // beq 0x34
+    image[0x3C] = 0x06;
+    image[0x3D] = 0x4E; // ldr r6, [pc, #24] -> DATA @ 0x58
+    image[0x3E] = 0x4F;
+    image[0x3F] = 0x21; // movs r1, #'O'
+    image[0x40] = 0x31;
+    image[0x41] = 0x70; // strb r1, [r6]
+    image[0x42] = 0x4B;
+    image[0x43] = 0x21; // movs r1, #'K'
+    image[0x44] = 0x31;
+    image[0x45] = 0x70;
+    image[0x46] = 0xFE;
+    image[0x47] = 0xE7; // b .
+    image[0x48..0x4C].copy_from_slice(&0x4200_0800u32.to_le_bytes());
+    image[0x4C..0x50].copy_from_slice(&0x4200_081Cu32.to_le_bytes());
+    image[0x50..0x54].copy_from_slice(&(1u32 << 16).to_le_bytes());
+    image[0x54..0x58].copy_from_slice(&0x4200_0818u32.to_le_bytes());
+    image[0x58..0x5C].copy_from_slice(&0x4200_0828u32.to_le_bytes());
+    image
 }

@@ -1035,6 +1035,12 @@ fn expand_samd(
         slot("wdt", 0x4000_1000, "stm32_mmio"),
         slot("eic", 0x4000_1800, "stm32_mmio"),
         slot("port", 0x4100_4400, "stm32_mmio"),
+        sercom_usart("sercom0", 0x4200_0800, 9),
+        sercom_usart("sercom1", 0x4200_0C00, 10),
+        sercom_usart("sercom2", 0x4200_1000, 11),
+        sercom_usart("sercom3", 0x4200_1400, 12),
+        sercom_usart("sercom4", 0x4200_1800, 13),
+        sercom_usart("sercom5", 0x4200_1C00, 14),
         periph(
             "dwt",
             0xE000_1000,
@@ -1624,6 +1630,33 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         dbg,
     ));
     regions
+}
+
+fn sercom_usart(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("data_offset".into(), Value::from(0x28));
+    config.insert("status_offset".into(), Value::from(0x18));
+    config.insert("tx_empty_mask".into(), Value::from(0x01));
+    config.insert("tx_complete_mask".into(), Value::from(0x02));
+    config.insert("rx_ready_mask".into(), Value::from(0x04));
+    config.insert("rx_irq".into(), Value::from(irq));
+    config.insert("cr1_offset".into(), Value::from(0x14));
+    config.insert("txeie_mask".into(), Value::from(0x01));
+    config.insert("tcie_mask".into(), Value::from(0x02));
+    config.insert("rx_ie_mask".into(), Value::from(0x04));
+    config.insert("rx_gate".into(), Value::from(true));
+    config.insert("rx_level".into(), Value::from(true));
+    config.insert("sercom".into(), Value::from(true));
+    config.insert(
+        "control_offsets".into(),
+        Value::Sequence(vec![
+            Value::from(0x00),
+            Value::from(0x04),
+            Value::from(0x0C),
+            Value::from(0x14),
+        ]),
+    );
+    periph(name, base, 0x400, "rw", "uart", config)
 }
 
 fn usart_l4(name: &str, base: u32, irq: i64) -> Region {
@@ -3478,6 +3511,15 @@ firmware: firmware.img
             Some("sam_sysctrl")
         );
         assert_eq!(region(&samd, "gclk").peripheral.as_deref(), Some("sam_gclk"));
+        assert_eq!(region(&samd, "sercom0").base, 0x4200_0800);
+        assert_eq!(region(&samd, "sercom5").base, 0x4200_1C00);
+        assert_eq!(
+            region(&samd, "sercom0").peripheral.as_deref(),
+            Some("uart")
+        );
+        assert_eq!(num_config(&region(&samd, "sercom0").config, "data_offset"), Some(0x28));
+        assert_eq!(num_config(&region(&samd, "sercom0").config, "status_offset"), Some(0x18));
+        assert_eq!(num_config(&region(&samd, "sercom0").config, "rx_irq"), Some(9));
     }
 
     #[test]

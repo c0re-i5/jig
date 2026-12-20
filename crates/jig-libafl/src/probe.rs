@@ -946,5 +946,9 @@ mod tests {
         let text = format_probe_text(&report);
         assert!(text.contains("(GCLK+0x0)"), "{text}");
         assert!(!text.contains("TIM5"), "{text}");
+
+        report.polled_mmio = vec![(0x4200_081C, 11)];
+        let text = format_probe_text(&report);
+        assert!(text.contains("(SERCOM0+0x1c)"), "{text}");
     }
 }

@@ -1521,6 +1521,9 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                         flag(&region.config, "rx_gate"),
                     );
                 }
+                if flag(&region.config, "sercom") && !eng.set_usart_sercom(index) {
+                    return Err(format!("set_usart_sercom rejected {}", region.name));
+                }
                 let index = index as u32;
                 uarts.push((region.name.clone(), index));
                 if want.as_deref() == Some(region.name.as_str()) {
