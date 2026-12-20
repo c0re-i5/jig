@@ -454,6 +454,17 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
             *counts.entry(aligned).or_insert(0) += 1;
         }
     }
+    // Thumb-2 `mov.w rX, #0x48000000` materializes AHB2 GPIOA without a
+    // literal-pool word, so the 4-byte scan above would miss it.
+    let mut off = 0usize;
+    while off + 4 <= loaded.image.len() {
+        let h1 = u16::from_le_bytes(loaded.image[off..off + 2].try_into().unwrap());
+        let h2 = u16::from_le_bytes(loaded.image[off + 2..off + 4].try_into().unwrap());
+        if h1 == 0xF04F && (h2 & 0xF0FF) == 0x4090 {
+            *counts.entry(0x4800_0000).or_insert(0) += 1;
+        }
+        off += 2;
+    }
 
     let suggested_chip = guess_chip(
         &counts,
@@ -928,7 +939,10 @@ fn guess_chip(
     if usart_isr {
         l4_score += 2;
     }
-    if !ahb2_gpio || has(0x4001_0800) || has(0x4002_0000) || has(0x4002_3800) {
+    // 0x40020000 is DMA1 on the F1-style AHB map, and GPIOA on F4/L1.
+    // Keep the L4/F0/F3 score when F1 RCC is present and F4 RCC is not.
+    let dma1_on_f1_map = has(0x4002_0000) && has(0x4002_1000) && !has(0x4002_3800);
+    if !ahb2_gpio || has(0x4001_0800) || (has(0x4002_0000) && !dma1_on_f1_map) || has(0x4002_3800) {
         l4_score = 0;
     }
     // F1 GPIO sits at 0x40010800. AHB2 GPIO plus F1 RCC is never an F1 part.
@@ -1059,11 +1073,14 @@ fn guess_chip(
     {
         return Some("samd21".to_string());
     }
+    let l4_cues = has(0x4000_8000) || (has(0x4000_7000) && has(0x4002_2000));
+    let f3_bus = (has(0x5000_0000) || has(0x4002_0000)) && !has(0x5000_4000);
+    let ahb2_or_v2_usart = ahb2_gpio || (usart_isr && !has(0x4001_0800));
     if l4_score >= 6 && l4_score >= f4_score && l4_score >= f1_score && l4_score >= l1_score {
         if cortex_m0_hint(cpu_arch, sp) {
             return Some("stm32f0".to_string());
         }
-        if has(0x5000_0000) && !has(0x4000_8000) && !has(0x5000_4000) {
+        if f3_bus && !l4_cues {
             return Some("stm32f3".to_string());
         }
         return Some("stm32l4".to_string());
@@ -1077,10 +1094,21 @@ fn guess_chip(
         if cortex_m0_hint(cpu_arch, sp) {
             return Some("stm32f0".to_string());
         }
-        if has(0x5000_0000) && !has(0x4000_8000) {
+        if f3_bus && !l4_cues {
             return Some("stm32f3".to_string());
         }
         return Some("stm32l4".to_string());
+    }
+    if stm32_image
+        && !cortex_m0_hint(cpu_arch, sp)
+        && has(0x4002_1000)
+        && !has(0x4001_0800)
+        && !has(0x4002_3800)
+        && ahb2_or_v2_usart
+        && f3_bus
+        && !l4_cues
+    {
+        return Some("stm32f3".to_string());
     }
     if l1_score >= 6 && l1_score >= f4_score && l1_score >= f1_score {
         return Some("stm32l152".to_string());
@@ -2094,6 +2122,43 @@ mod tests {
         ]);
         let report = inspect_firmware(&wl, None).expect("wl");
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
+    }
+
+    #[test]
+    fn inspect_detects_ahb2_gpio_from_movw_and_dma1_without_breaking_l4_or_f103() {
+        let mut f3 = blob_with_words(&[0x2001_0000, 0x0800_0101, 0x4002_1000, 0x4002_0000]);
+        f3.extend_from_slice(&0xF04Fu16.to_le_bytes());
+        f3.extend_from_slice(&0x4090u16.to_le_bytes());
+        let report = inspect_firmware(&f3, None).expect("f3 mov.w");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f3"));
+        assert!(report.peripherals.iter().any(|hit| hit.base == 0x4800_0000));
+
+        let l4 = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0000,
+            0x4000_8000,
+            0x4002_0000,
+        ]);
+        let report = inspect_firmware(&l4, None).expect("l4 dma1");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+
+        let mut f103 = blob_with_words(&[
+            0x2000_C000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_0800,
+            0x4002_0000,
+        ]);
+        f103.resize(80 * 1024, 0);
+        let report = inspect_firmware(&f103, None).expect("f103 dma1");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
     }
 
     #[test]
