@@ -181,6 +181,7 @@ pub struct Campaign {
     fpu: u32,
     hang_on_limit: bool,
     crash_pcs: Vec<u32>,
+    campaign_deadline: Option<Instant>,
     /// Non-zero while a tracing pass holds `UC_HOOK_CODE`. Havoc leaves this at 0.
     cmp_hook: u64,
     pub boot: BootReport,
@@ -278,20 +279,29 @@ impl Campaign {
         }
         if !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, kinetis_k64f, or mk64f12"
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, or mk64f12"
                     .to_string(),
             );
         }
         let loaded = crate::firmware::load_firmware(firmware, config.load_base)?;
         let load_base = loaded.base;
         let image = &loaded.image;
-        let vector_base = if loaded.format != crate::firmware::FirmwareFormat::RawBin
+        let mut vector_base = if loaded.format != crate::firmware::FirmwareFormat::RawBin
             && config.boot.vector_base == config.load_base
         {
             load_base
         } else {
             config.boot.vector_base
         };
+        if config.boot.mode == "vector"
+            && !crate::firmware::vector_table_valid(&loaded, vector_base)
+        {
+            if let Some(found) = crate::firmware::detect_vector_table(&loaded) {
+                if crate::firmware::vector_table_valid(&loaded, found.address) {
+                    vector_base = found.address;
+                }
+            }
+        }
         let mut uc = std::ptr::null_mut();
         let mode = unicorn_ffi::UC_MODE_THUMB
             | unicorn_ffi::UC_MODE_MCLASS
@@ -607,6 +617,7 @@ impl Campaign {
             fpu: u32::from(cpu.fpu),
             hang_on_limit,
             crash_pcs,
+            campaign_deadline: None,
             cmp_hook: 0,
             boot: BootReport {
                 checkpoint_pc: 0,
@@ -803,6 +814,30 @@ impl Campaign {
     /// Override the per-input idle-instruction early-exit window (`None` disables).
     pub fn set_exec_idle(&mut self, idle: Option<u64>) {
         self.exec_idle = idle.filter(|&n| n > 0);
+    }
+
+    /// UART, USB CDC, I2C, or SPI channel that idle-instruction halt can watch.
+    pub fn has_idle_channel(&self) -> bool {
+        self.uart.is_some() || self.usb.is_some() || self.bus.is_some()
+    }
+
+    /// Unicorn handle used by the campaign watchdog to interrupt a hung slice.
+    pub fn unicorn_handle(&self) -> usize {
+        self.uc as usize
+    }
+
+    /// Ask Unicorn to leave `uc_emu_start`. Safe to call from the watchdog thread.
+    pub fn interrupt_emulation(&self) {
+        if !self.uc.is_null() {
+            unsafe {
+                unicorn_ffi::uc_emu_stop(self.uc);
+            }
+        }
+    }
+
+    /// Wall-clock campaign deadline. `None` leaves per-exec timeouts unchanged.
+    pub fn set_campaign_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.campaign_deadline = deadline;
     }
 
     /// True only during [`Campaign::exec_traced`], while the code hook is installed.
@@ -1122,9 +1157,9 @@ impl Campaign {
                     .unwrap_or(0);
                 self.eng.set_idle(index as i32, limit, consumed, 0);
             } else {
-                return Err(
-                    "idle halt needs a fuzz USART, USB CDC, I2C, or SPI channel".to_string(),
-                );
+                // No watched channel: keep the instruction/time cap instead of
+                // failing the worker. CLI `--idle-instructions` warns first.
+                self.eng.set_idle(-1, 0, 0, 0);
             }
             if check_edges {
                 self.eng.set_idle_check_edges(true);
@@ -1139,7 +1174,11 @@ impl Campaign {
         // How many times this slice has already resumed at a redirect target.
         let mut restarts = 0u32;
         loop {
-            let timeout_us = match remaining_timeout_us(timeout_ms, wall) {
+            if campaign_deadline_passed(self.campaign_deadline) {
+                timed_out = 1;
+                break;
+            }
+            let timeout_us = match remaining_timeout_us(timeout_ms, wall, self.campaign_deadline) {
                 Some(us) => us,
                 None => {
                     timed_out = 1;
@@ -1374,14 +1413,46 @@ impl Campaign {
 
 /// Microseconds still left in `timeout_ms`, or `None` when the budget is spent.
 ///
-/// A zero timeout is unlimited, matching `uc_emu_start`.
-fn remaining_timeout_us(timeout_ms: u64, wall: Instant) -> Option<u64> {
-    if timeout_ms == 0 {
-        return Some(0);
+/// A zero timeout is unlimited, matching `uc_emu_start`. A campaign deadline
+/// still caps that unlimited slice so `--seconds` can retire a hung execution.
+fn remaining_timeout_us(
+    timeout_ms: u64,
+    wall: Instant,
+    campaign_deadline: Option<Instant>,
+) -> Option<u64> {
+    let exec_left = if timeout_ms == 0 {
+        None
+    } else {
+        let budget = timeout_ms.saturating_mul(1000);
+        let elapsed = wall.elapsed().as_micros() as u64;
+        let left = budget.checked_sub(elapsed)?;
+        if left == 0 {
+            return None;
+        }
+        Some(left)
+    };
+    let campaign_left = match campaign_deadline {
+        Some(deadline) => {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            Some(deadline.saturating_duration_since(now).as_micros() as u64)
+        }
+        None => None,
+    };
+    match (exec_left, campaign_left) {
+        (None, None) => Some(0),
+        (Some(exec), None) => Some(exec),
+        (None, Some(campaign)) => Some(campaign.max(1)),
+        (Some(exec), Some(campaign)) => Some(exec.min(campaign.max(1))),
     }
-    let budget = timeout_ms.saturating_mul(1000);
-    let elapsed = wall.elapsed().as_micros() as u64;
-    budget.checked_sub(elapsed)
+}
+
+fn campaign_deadline_passed(deadline: Option<Instant>) -> bool {
+    deadline
+        .map(|limit| Instant::now() >= limit)
+        .unwrap_or(false)
 }
 
 impl Drop for Campaign {
@@ -1552,7 +1623,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 }
             }
             Some("stm32_gpio")
-                if (f4_chip(config) || l1_chip(config))
+                if (f4_chip(config) || l1_chip(config) || l4_chip(config))
                     && !config.watched_gpio.contains(&region.name) =>
             {
                 let (level_set, level_bits) = gpio_levels(&region.config);
@@ -1649,9 +1720,14 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                     .ok_or_else(|| format!("add_adc_f4 rejected {}", region.name))?;
                 note(index, DevKind::AdcF4);
             }
-            Some(kind) if (f4_chip(config) || l1_chip(config)) && f4_kind(kind).is_some() => {
+            Some(kind)
+            if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                && f4_kind(kind).is_some() =>
+        {
                 let idcode = num(&region.config, "idcode").unwrap_or(if l1_chip(config) {
                     0x1008_6437
+                } else if l4_chip(config) {
+                    0x1007_6415
                 } else {
                     0x1007_6413
                 });
@@ -1662,7 +1738,12 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 };
                 note(index, DevKind::Cells);
             }
-            Some("stm32_mmio") if f4_chip(config) || l1_chip(config) => {
+            Some("stm32_mmio")
+                if f4_chip(config)
+                    || l1_chip(config)
+                    || l4_chip(config)
+                    || sam_chip(config) =>
+            {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
@@ -1671,6 +1752,32 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
+            }
+            Some("stm32l4_rcc") if l4_chip(config) => {
+                let index = eng.add_rcc(&JigRccInfo {
+                    base: region.base,
+                    size: region.size,
+                    kind: 3,
+                    hse: num(&region.config, "hse_hz").unwrap_or(8_000_000),
+                    hsi: num(&region.config, "hsi_hz").unwrap_or(16_000_000),
+                });
+                note(index, DevKind::Cells);
+                let cells = [JigCell {
+                    off: 0,
+                    val: 0x0000_0003,
+                }];
+                eng.set_cells(index as u32, &cells);
+            }
+            Some(kind) if clock_kind(kind).is_some() => {
+                let info = jig_core::ClockInfo {
+                    kind: clock_kind(kind).unwrap(),
+                    base: region.base,
+                    size: region.size,
+                };
+                let Some(index) = eng.add_clock(&info) else {
+                    return Err(format!("add_clock rejected {}", region.name));
+                };
+                note(index, DevKind::Cells);
             }
             Some(kind) if k64_kind(kind).is_some() => {
                 let kind = k64_kind(kind).unwrap();
@@ -2210,8 +2317,16 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "stm32f405"
                 | "stm32f407"
                 | "stm32f429"
-                | "stm32l152"
+                |             "stm32l152"
                 | "stm32l1"
+                | "stm32l4"
+                | "stm32l476"
+                | "stm32l432"
+                | "sam3x"
+                | "sam3x8e"
+                | "samd21"
+                | "samd"
+                | "samr21"
                 | "kinetis_k64f"
                 | "mk64f12",
         )
@@ -2239,6 +2354,29 @@ fn f4_chip(config: &MachineConfig) -> bool {
 
 fn l1_chip(config: &MachineConfig) -> bool {
     matches!(config.chip.as_deref(), Some("stm32l152" | "stm32l1"))
+}
+
+fn l4_chip(config: &MachineConfig) -> bool {
+    matches!(
+        config.chip.as_deref(),
+        Some("stm32l4" | "stm32l476" | "stm32l432")
+    )
+}
+
+fn sam_chip(config: &MachineConfig) -> bool {
+    matches!(
+        config.chip.as_deref(),
+        Some("sam3x" | "sam3x8e" | "samd21" | "samd" | "samr21")
+    )
+}
+
+fn clock_kind(peripheral: &str) -> Option<u32> {
+    Some(match peripheral {
+        "sam_pmc" => jig_core::CLK_SAM_PMC,
+        "sam_sysctrl" => jig_core::CLK_SAM_SYSCTRL,
+        "sam_gclk" => jig_core::CLK_SAM_GCLK,
+        _ => return None,
+    })
 }
 
 fn f4_kind(peripheral: &str) -> Option<u32> {
@@ -2270,16 +2408,26 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
             | "dwt" | "stm32_exti" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
             | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
-            | "kinetis_gpio",
+            | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32l1_rcc") => l1_chip(config),
+        Some("stm32l4_rcc") => l4_chip(config),
         Some("stm32_gpio") => {
-            (f4_chip(config) || l1_chip(config)) && !config.watched_gpio.contains(&region.name)
+            (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                && !config.watched_gpio.contains(&region.name)
         }
         Some("stm32_rcc") => f4_chip(config),
-        Some(kind) if (f4_chip(config) || l1_chip(config)) && f4_kind(kind).is_some() => true,
-        Some("stm32_mmio") if f4_chip(config) || l1_chip(config) => true,
+        Some(kind)
+            if (f4_chip(config) || l1_chip(config) || l4_chip(config)) && f4_kind(kind).is_some() =>
+        {
+            true
+        }
+        Some("stm32_mmio")
+            if f4_chip(config) || l1_chip(config) || l4_chip(config) || sam_chip(config) =>
+        {
+            true
+        }
         Some("stm32_mmio") => matches!(region.name.as_str(), "dac" | "flash_if" | "afio"),
         _ => false,
     }

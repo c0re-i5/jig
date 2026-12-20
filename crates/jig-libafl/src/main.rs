@@ -235,7 +235,14 @@ fn drive(args: &[String]) -> Result<(), String> {
     println!("boot_slow: {}", boot.boot_slow);
     println!("boot_ms: {:.3}", boot.boot_ms);
     if let Some(idle) = idle_instructions {
-        campaign.set_exec_idle(if idle == 0 { None } else { Some(idle) });
+        if idle > 0 && !campaign.has_idle_channel() {
+            eprintln!(
+                "jig-libafl: --idle-instructions {idle} ignored; this config has no UART, USB CDC, I2C, or SPI fuzz channel"
+            );
+            campaign.set_exec_idle(None);
+        } else {
+            campaign.set_exec_idle(if idle == 0 { None } else { Some(idle) });
+        }
     }
     let seed_dir = seeds.ok_or("pass --seeds <dir>")?;
     let files = read_seeds(&seed_dir)?;

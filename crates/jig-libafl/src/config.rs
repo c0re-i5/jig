@@ -489,12 +489,21 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     if l1_name(&chip_name) {
         return expand_l1(&chip_name, &options, root);
     }
+    if l4_name(&chip_name) {
+        return expand_l4(&chip_name, &options, root);
+    }
+    if sam3x_name(&chip_name) {
+        return expand_sam3x(&chip_name, &options, root);
+    }
+    if samd_name(&chip_name) {
+        return expand_samd(&chip_name, &options, root);
+    }
     let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
         "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
         "stm32f103c8" => (64, 20, 0x2003_6410, false),
         other => {
             return Err(format!(
-                "chip {other} is not an F1, GD32F103, STM32F4, STM32L1, or Kinetis K64 profile"
+                "chip {other} is not an F1, GD32F103, STM32F4, STM32L1, STM32L4, SAM3X, SAMD, or Kinetis K64 profile"
             ))
         }
     };
@@ -792,6 +801,18 @@ fn l1_name(name: &str) -> bool {
     matches!(name, "stm32l152" | "stm32l1")
 }
 
+fn l4_name(name: &str) -> bool {
+    matches!(name, "stm32l4" | "stm32l476" | "stm32l432")
+}
+
+fn sam3x_name(name: &str) -> bool {
+    matches!(name, "sam3x" | "sam3x8e")
+}
+
+fn samd_name(name: &str) -> bool {
+    matches!(name, "samd21" | "samd" | "samr21")
+}
+
 fn expand_l1(
     chip_name: &str,
     options: &ChipOptions,
@@ -868,6 +889,176 @@ fn expand_l1(
         flash_base: FLASH,
         regions,
         seeds,
+    }))
+}
+
+fn expand_l4(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(1024);
+    let sram_kb = options.sram_kb.unwrap_or(128);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let idcode = options.idcode.unwrap_or(0x1007_6415);
+    let hse = options.hse_hz.unwrap_or(8_000_000);
+    let hsi = options.hsi_hz.unwrap_or(16_000_000);
+    let mut regions = vec![
+        plain("flash", FLASH, flash_kb * 1024, "rx"),
+        plain("system_memory", 0x1FFF_0000, 0x8000, "r"),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        periph(
+            "sram_bitband",
+            BITBAND_SRAM,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(SRAM))]),
+        ),
+    ];
+    regions.extend(l4_peripherals(hse, hsi, idcode));
+    regions.push(periph(
+        "peripheral_bitband",
+        BITBAND_PERIPH,
+        0x0200_0000,
+        "rw",
+        "bitband",
+        BTreeMap::from([("target".into(), Value::from(0x4000_0000u32))]),
+    ));
+    regions.push(periph(
+        "dwt",
+        0xE000_1000,
+        0x1000,
+        "rw",
+        "dwt",
+        BTreeMap::new(),
+    ));
+    regions.push(periph(
+        "systick",
+        0xE000_E010,
+        0x10,
+        "rw",
+        "systick",
+        BTreeMap::new(),
+    ));
+    apply_pins(&mut regions, root, chip_name)?;
+    if options.flash_alias {
+        let occupied: Vec<(u32, u32)> = regions
+            .iter()
+            .map(|region| (region.base, region.size))
+            .collect();
+        if let Some((base, size)) =
+            jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
+        {
+            regions.insert(0, plain("flash_alias", base, size, "rx"));
+        }
+    }
+    let uid = options.uid.clone().unwrap_or_else(default_uid);
+    let seeds = vec![
+        (0x1FFF_7590, uid),
+        (0x1FFF_75E0, (flash_kb as u16).to_le_bytes().to_vec()),
+    ];
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m4f".to_string(),
+        flash_base: FLASH,
+        regions,
+        seeds,
+    }))
+}
+
+fn expand_sam3x(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(512);
+    let sram_kb = options.sram_kb.unwrap_or(96);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let mut regions = vec![
+        plain("flash", 0x0008_0000, flash_kb * 1024, "rx"),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        slot("pmc", 0x400E_0600, "sam_pmc"),
+        slot("uart", 0x400E_0800, "stm32_mmio"),
+        slot("pioa", 0x400E_0E00, "stm32_mmio"),
+        slot("piob", 0x400E_1000, "stm32_mmio"),
+        slot("pioc", 0x400E_1200, "stm32_mmio"),
+        slot("piod", 0x400E_1400, "stm32_mmio"),
+        slot("wdt", 0x400E_1A50, "stm32_mmio"),
+        periph(
+            "dwt",
+            0xE000_1000,
+            0x1000,
+            "rw",
+            "dwt",
+            BTreeMap::new(),
+        ),
+        periph(
+            "systick",
+            0xE000_E010,
+            0x10,
+            "rw",
+            "systick",
+            BTreeMap::new(),
+        ),
+    ];
+    apply_pins(&mut regions, root, chip_name)?;
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m3".to_string(),
+        flash_base: 0x0008_0000,
+        regions,
+        seeds: Vec::new(),
+    }))
+}
+
+fn expand_samd(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(256);
+    let sram_kb = options.sram_kb.unwrap_or(32);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let mut regions = vec![
+        plain("flash", 0x0000_0000, flash_kb * 1024, "rx"),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        slot("pm", 0x4000_0400, "stm32_mmio"),
+        slot("sysctrl", 0x4000_0800, "sam_sysctrl"),
+        slot("gclk", 0x4000_0C00, "sam_gclk"),
+        slot("wdt", 0x4000_1000, "stm32_mmio"),
+        slot("eic", 0x4000_1800, "stm32_mmio"),
+        slot("port", 0x4100_4400, "stm32_mmio"),
+        periph(
+            "dwt",
+            0xE000_1000,
+            0x1000,
+            "rw",
+            "dwt",
+            BTreeMap::new(),
+        ),
+        periph(
+            "systick",
+            0xE000_E010,
+            0x10,
+            "rw",
+            "systick",
+            BTreeMap::new(),
+        ),
+    ];
+    apply_pins(&mut regions, root, chip_name)?;
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m0".to_string(),
+        flash_base: 0x0000_0000,
+        regions,
+        seeds: Vec::new(),
     }))
 }
 
@@ -1389,6 +1580,71 @@ fn l1_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         dbg,
     ));
     regions
+}
+
+fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
+    let mut regions = vec![
+        slot("rtc", 0x4000_2800, "stm32_rtc"),
+        slot("wwdg", 0x4000_2C00, "stm32_wwdg"),
+        slot("iwdg", 0x4000_3000, "stm32_iwdg"),
+        usart_l4("usart2", 0x4000_4400, 38),
+        usart_l4("usart3", 0x4000_4800, 39),
+        slot("pwr", 0x4000_7000, "stm32_pwr"),
+        slot("syscfg", 0x4001_0000, "stm32_syscfg"),
+        slot("exti", 0x4001_0400, "stm32_exti"),
+        usart_l4("usart1", 0x4001_3800, 37),
+    ];
+    for (index, port) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+        regions.push(periph(
+            &format!("gpio{port}"),
+            0x4800_0000 + index as u32 * 0x400,
+            0x400,
+            "rw",
+            "stm32_gpio",
+            BTreeMap::new(),
+        ));
+    }
+    let mut rcc = BTreeMap::new();
+    rcc.insert("hse_hz".into(), Value::from(hse));
+    rcc.insert("hsi_hz".into(), Value::from(hsi));
+    regions.push(periph("rcc", 0x4002_1000, 0x400, "rw", "stm32l4_rcc", rcc));
+    regions.push(slot("flash_if", 0x4002_2000, "stm32_flash"));
+    regions.push(slot("crc", 0x4002_3000, "stm32_crc"));
+    let mut dbg = BTreeMap::new();
+    dbg.insert("idcode".into(), Value::from(idcode));
+    regions.push(periph(
+        "dbgmcu",
+        0xE004_2000,
+        0x400,
+        "rw",
+        "stm32_dbgmcu",
+        dbg,
+    ));
+    regions
+}
+
+fn usart_l4(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("data_offset".into(), Value::from(0x28));
+    config.insert("status_offset".into(), Value::from(0x1C));
+    config.insert("tx_empty_mask".into(), Value::from(0x80));
+    config.insert("tx_complete_mask".into(), Value::from(0x40));
+    config.insert("rx_ready_mask".into(), Value::from(0x20));
+    config.insert("rx_irq".into(), Value::from(irq));
+    config.insert("cr1_offset".into(), Value::from(0));
+    config.insert("txeie_mask".into(), Value::from(0x80));
+    config.insert("tcie_mask".into(), Value::from(0x40));
+    config.insert("rx_level".into(), Value::from(true));
+    config.insert(
+        "control_offsets".into(),
+        Value::Sequence(vec![
+            Value::from(0x00),
+            Value::from(0x04),
+            Value::from(0x08),
+            Value::from(0x0C),
+        ]),
+    );
+    periph(name, base, 0x400, "rw", "uart", config)
 }
 
 fn usart(name: &str, base: u32, irq: i64) -> Region {
@@ -3179,6 +3435,39 @@ firmware: firmware.img
         .unwrap();
         assert_eq!(alias.chip.as_deref(), Some("stm32l1"));
         assert_eq!(region(&alias, "rcc").peripheral.as_deref(), Some("stm32l1_rcc"));
+
+        let l4 = parse_config(
+            serde_yaml::from_str("name: l4\narch: cortex-m\nchip: stm32l4\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(l4.chip.as_deref(), Some("stm32l4"));
+        assert_eq!(l4.cpu.as_deref(), Some("cortex-m4f"));
+        assert_eq!(region(&l4, "flash").size, 1024 * 1024);
+        assert_eq!(region(&l4, "rcc").base, 0x4002_1000);
+        assert_eq!(region(&l4, "rcc").peripheral.as_deref(), Some("stm32l4_rcc"));
+        assert_eq!(region(&l4, "gpioa").base, 0x4800_0000);
+        assert_eq!(region(&l4, "usart1").base, 0x4001_3800);
+
+        let sam3 = parse_config(
+            serde_yaml::from_str("name: s3\narch: cortex-m\nchip: sam3x\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sam3.cpu.as_deref(), Some("cortex-m3"));
+        assert_eq!(region(&sam3, "flash").base, 0x0008_0000);
+        assert_eq!(region(&sam3, "pmc").peripheral.as_deref(), Some("sam_pmc"));
+        assert_eq!(region(&sam3, "pmc").base, 0x400E_0600);
+
+        let samd = parse_config(
+            serde_yaml::from_str("name: sd\narch: cortex-m\nchip: samr21\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(samd.cpu.as_deref(), Some("cortex-m0"));
+        assert_eq!(region(&samd, "flash").base, 0);
+        assert_eq!(
+            region(&samd, "sysctrl").peripheral.as_deref(),
+            Some("sam_sysctrl")
+        );
+        assert_eq!(region(&samd, "gclk").peripheral.as_deref(), Some("sam_gclk"));
     }
 
     #[test]

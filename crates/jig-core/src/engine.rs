@@ -7,6 +7,7 @@
 //! byte, so a GPIO ``ODR`` alias never enters Python. ``collect_dirty`` lists
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
+use super::clock::{ClockBlock, ClockInfo};
 use super::handshake::Handshake;
 use super::kinetis::{K64Block, K64Info};
 use super::usb_otg::{UsbOtg, UsbSnap};
@@ -169,7 +170,7 @@ struct Gpio {
 struct Rcc {
     base: u32,
     size: u32,
-    /// 0 = F1, 1 = F4, 2 = L1.
+    /// 0 = F1, 1 = F4, 2 = L1, 3 = L4.
     kind: u32,
     hse: u32,
     hsi: u32,
@@ -294,6 +295,7 @@ enum Dev {
     Bus(Handshake),
     Usb(UsbOtg),
     K64(K64Block),
+    Clock(ClockBlock),
 }
 
 impl Dev {
@@ -313,6 +315,7 @@ impl Dev {
             Dev::Bus(d) => (d.base, d.size),
             Dev::Usb(d) => (d.base(), d.size()),
             Dev::K64(d) => d.base_size(),
+            Dev::Clock(d) => d.base_size(),
         }
     }
 }
@@ -898,6 +901,13 @@ impl Engine {
         let block = K64Block::new(info)?;
         let index = self.devs.len();
         self.devs.push(Dev::K64(block));
+        Some(index)
+    }
+
+    pub fn add_clock(&mut self, info: &ClockInfo) -> Option<usize> {
+        let block = ClockBlock::new(info)?;
+        let index = self.devs.len();
+        self.devs.push(Dev::Clock(block));
         Some(index)
     }
 
@@ -1958,6 +1968,10 @@ impl Engine {
             dev.load_cells(cells);
             return true;
         }
+        if let Some(Dev::Clock(dev)) = self.devs.get_mut(index as usize) {
+            dev.load_cells(cells);
+            return true;
+        }
         let Some(dev) = self.devs.get(index as usize) else {
             return false;
         };
@@ -2044,6 +2058,9 @@ impl Engine {
             return copy_f4_cells(dev, dst, cap);
         }
         if let Dev::K64(dev) = dev {
+            return dev.copy_cells(dst, cap);
+        }
+        if let Dev::Clock(dev) = dev {
             return dev.copy_cells(dst, cap);
         }
         if let Dev::Sticky(dev) = dev {
@@ -4636,6 +4653,7 @@ impl Engine {
             Dev::Bus(bus) => bus.read(offset, size),
             Dev::Usb(usb) => usb.read(offset, size),
             Dev::K64(dev) => dev.read(offset, size),
+            Dev::Clock(dev) => dev.read(offset, size),
         };
         if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
             self.sync_usb_irq(index);
@@ -4673,6 +4691,7 @@ impl Engine {
             Dev::Bus(_) => 11,
             Dev::Usb(_) => 12,
             Dev::K64(_) => 13,
+            Dev::Clock(_) => 14,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -4731,6 +4750,13 @@ impl Engine {
             13 => {
                 let ok = match &mut self.devs[index] {
                     Dev::K64(dev) => dev.write(offset, size, value),
+                    _ => false,
+                };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            14 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::Clock(dev) => dev.write(offset, size, value),
                     _ => false,
                 };
                 if ok { Effect::Done } else { Effect::Fallback }
@@ -6291,6 +6317,7 @@ impl Rcc {
         match self.kind {
             1 => 0x74,
             2 => 0x34,
+            3 => 0x94,
             _ => 0x24,
         }
     }
@@ -6299,6 +6326,7 @@ impl Rcc {
         match self.kind {
             1 => matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74),
             2 => matches!(word, 0x00 | 0x08 | 0x34),
+            3 => matches!(word, 0x00 | 0x08 | 0x94),
             _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24),
         }
     }
@@ -6356,6 +6384,18 @@ impl Rcc {
                 if word == 0x34 { return follow(stored, &[(0, 1), (8, 9)]); }
                 stored
             }
+            3 => {
+                // L4 CR: MSIRDY, HSIRDY, HSERDY, PLLRDY, PLLSAI1RDY, PLLSAI2RDY.
+                if word == 0 {
+                    return follow(
+                        stored,
+                        &[(0, 1), (8, 9), (16, 17), (24, 25), (26, 27), (28, 29)],
+                    );
+                }
+                if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x94 { return follow(stored, &[(0, 1), (8, 9)]); }
+                stored
+            }
             _ => {
                 if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
                 if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
@@ -6369,6 +6409,7 @@ impl Rcc {
         let clocks = match self.kind {
             1 => clocks_f4(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
             2 => clocks_l1(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
+            3 => clocks_l4(self.cells.get(0), self.cells.get(8), self.hse, self.hsi),
             _ => clocks_f1(self.cells.get(0), self.cells.get(4), self.hse, self.hsi),
         };
         self.sysclk = clocks.0;
@@ -6433,6 +6474,31 @@ fn clocks_l1(cr: u32, icscr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u
         hse
     } else if sw == 3 {
         if pll == 0 { msi } else { pll }
+    } else {
+        msi
+    };
+    let hclk = sysclk >> AHB[((cfgr >> 4) & 0xF) as usize];
+    let ppre1 = APB[((cfgr >> 8) & 7) as usize];
+    let ppre2 = APB[((cfgr >> 11) & 7) as usize];
+    let pclk1 = hclk >> ppre1;
+    let pclk2 = hclk >> ppre2;
+    let tim1 = if ppre1 == 0 { pclk1 } else { pclk1.saturating_mul(2) };
+    let tim2 = if ppre2 == 0 { pclk2 } else { pclk2.saturating_mul(2) };
+    (sysclk.max(1), tim1.max(1), tim2.max(1))
+}
+
+fn clocks_l4(cr: u32, cfgr: u32, hse: u32, hsi: u32) -> (u32, u32, u32) {
+    let _ = cr;
+    let hse = if hse > 0 { hse } else { hsi };
+    let hsi = if hsi > 0 { hsi } else { 16_000_000 };
+    let msi = 4_000_000;
+    let sw = cfgr & 3;
+    let sysclk = if sw == 1 {
+        hsi
+    } else if sw == 2 {
+        hse
+    } else if sw == 3 {
+        hsi.saturating_mul(2)
     } else {
         msi
     };
@@ -9075,6 +9141,45 @@ mod tests {
             Effect::Done
         ));
         assert_eq!(eng.on_mmio_read(0x4002_3834, 4).unwrap() & (1 << 28), 0);
+    }
+
+    #[test]
+    fn l4_rcc_follows_hsi_hse_msi_and_pll_ready_bits() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_1000,
+            size: 0x400,
+            kind: 3,
+            hse: 8_000_000,
+            hsi: 16_000_000,
+        });
+        eng.set_cells(
+            0,
+            &[JigCell {
+                off: 0,
+                val: 0x0000_0003,
+            }],
+        );
+        let cr = eng.on_mmio_read(0x4002_1000, 4).unwrap();
+        assert_ne!(cr & (1 << 1), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_1000, 4, cr | (1 << 8) | (1 << 16) | (1 << 24)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x4002_1000, 4).unwrap();
+        assert_ne!(cr & (1 << 9), 0);
+        assert_ne!(cr & (1 << 17), 0);
+        assert_ne!(cr & (1 << 25), 0);
+        assert!(matches!(eng.on_mmio_write(0x4002_1008, 4, 1), Effect::Done));
+        assert_eq!((eng.on_mmio_read(0x4002_1008, 4).unwrap() >> 2) & 3, 1);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_1094, 4, 1 | (1 << 8)),
+            Effect::Done
+        ));
+        assert_eq!(
+            eng.on_mmio_read(0x4002_1094, 4).unwrap() & (0x3 | (0x3 << 8)),
+            0x3 | (0x3 << 8)
+        );
     }
 
     fn bind_fake(eng: &mut Engine, fake: &mut FakeCore) {

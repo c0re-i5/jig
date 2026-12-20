@@ -246,9 +246,11 @@ pub fn run(
     let raw = unique + count_prefixed(&crashes_dir, "raw-");
     page(counts).crashes().store(unique, Ordering::Relaxed);
     page(counts).raw_crashes().store(raw, Ordering::Relaxed);
+    let deadline = opts.seconds.map(|secs| started + Duration::from_secs(secs));
+    campaign.set_campaign_deadline(deadline);
     let shared = Shared {
         limit,
-        deadline: opts.seconds.map(|secs| started + Duration::from_secs(secs)),
+        deadline,
         started,
         counts,
         corpus_dir,
@@ -276,6 +278,8 @@ pub fn run(
             return Err(format!("fork: {}", std::io::Error::last_os_error()));
         }
         if pid == 0 {
+            arm_signals();
+            campaign.set_campaign_deadline(shared.deadline);
             let code = match worker(id as u64, &mut campaign, &inputs, &shared) {
                 Ok(()) => 0,
                 Err(err) => {
@@ -368,15 +372,31 @@ fn reap(pids: &[i32]) -> Vec<String> {
     let mut errors = Vec::new();
     for pid in pids {
         let mut status = 0i32;
-        let waited = unsafe { libc::waitpid(*pid, &mut status, 0) };
-        if waited < 0 {
-            errors.push(format!(
-                "waitpid {pid}: {}",
-                std::io::Error::last_os_error()
-            ));
-            continue;
+        let started = Instant::now();
+        loop {
+            let waited = unsafe { libc::waitpid(*pid, &mut status, libc::WNOHANG) };
+            if waited == *pid {
+                break;
+            }
+            if waited < 0 {
+                errors.push(format!(
+                    "waitpid {pid}: {}",
+                    std::io::Error::last_os_error()
+                ));
+                break;
+            }
+            if STOP.load(Ordering::Relaxed) && started.elapsed() > Duration::from_millis(250) {
+                unsafe { libc::kill(*pid, libc::SIGTERM) };
+            }
+            if started.elapsed() > Duration::from_secs(2) {
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+            continue;
+        }
+        if status == 0 {
             continue;
         }
         errors.push(format!("worker pid {pid} stopped ({status})"));
@@ -432,11 +452,47 @@ fn worker(
         dirty: &local_dirty as *const Cell<bool>,
         global_new: &global_new as *const RefCell<HashSet<u64>>,
         counts: shared.counts,
+        deadline: shared.deadline,
         hangs: shared.hangs_dir.clone(),
         crashes: shared.crashes_dir.clone(),
         keep_duplicates: shared.keep_duplicates,
         hangs_seen: Mutex::new(HashSet::new()),
         cmp_map: &mut cmp_map,
+    };
+    let watch_done = std::sync::Arc::new(AtomicBool::new(false));
+    let watch_flag = std::sync::Arc::clone(&watch_done);
+    let watch_uc = campaign.unicorn_handle();
+    let watch_counts = shared.counts as usize;
+    let watch_deadline = shared.deadline;
+    let watchdog = std::thread::spawn(move || {
+        while !watch_flag.load(Ordering::Relaxed) {
+            let halt = unsafe { (*(watch_counts as *mut SharedMem)).halt.load(Ordering::Relaxed) };
+            let expired = watch_deadline
+                .map(|limit| Instant::now() >= limit)
+                .unwrap_or(false);
+            if STOP.load(Ordering::Relaxed) || halt != 0 || expired {
+                unsafe {
+                    crate::unicorn_ffi::uc_emu_stop(watch_uc as *mut _);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    struct WatchGuard {
+        done: std::sync::Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let _watch = WatchGuard {
+        done: watch_done,
+        handle: Some(watchdog),
     };
     let mut harness = |input: &BytesInput| ctx.run(input, false);
     let mut executor = InProcessExecutor::new(
@@ -569,6 +625,7 @@ struct ExecCtx {
     dirty: *const Cell<bool>,
     global_new: *const RefCell<HashSet<u64>>,
     counts: *mut SharedMem,
+    deadline: Option<Instant>,
     hangs: PathBuf,
     crashes: PathBuf,
     keep_duplicates: bool,
@@ -581,12 +638,21 @@ impl ExecCtx {
         let bytes = input.target_bytes();
         let slice = bytes.as_slice();
         let campaign = unsafe { &mut *self.campaign };
+        let counts = page(self.counts);
+        if STOP.load(Ordering::Relaxed)
+            || counts.halt().load(Ordering::Relaxed) != 0
+            || self
+                .deadline
+                .map(|limit| Instant::now() >= limit)
+                .unwrap_or(false)
+        {
+            return libafl::executors::ExitKind::Ok;
+        }
         let (report, logged) = if trace {
             campaign.exec_traced(slice).expect("traced exec")
         } else {
             (campaign.exec_one(slice).expect("exec"), Vec::new())
         };
-        let counts = page(self.counts);
         if trace {
             unsafe { (*self.cmp_map).replace(&logged) };
             counts
