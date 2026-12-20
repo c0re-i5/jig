@@ -159,6 +159,8 @@ struct Usart {
     due_steps: u32,
     due_cycles: u32,
     rx_polls: u32,
+    /// UART data-register reads while the receiver is enabled.
+    rx_reads: u32,
     /// Control-word bits that mean the receiver is on. STM32 is `UE|RE`.
     rx_on: u32,
     /// Control-word bits that enable the RX interrupt. STM32 is `RXNEIE`.
@@ -903,6 +905,7 @@ impl Engine {
             due_steps: 0,
             due_cycles: 0,
             rx_polls: 0,
+            rx_reads: 0,
             rx_on: 0x2004,
             rx_ie: 0x20,
             gate_rx: false,
@@ -1208,6 +1211,20 @@ impl Engine {
                 (receiver, rx_irq, uart.rx_polls)
             }
             _ => (false, false, 0),
+        }
+    }
+
+    /// UART data-register reads while the receiver is enabled.
+    pub fn usart_rx_reads(&self, index: u32) -> u32 {
+        match self.devs.get(index as usize) {
+            Some(Dev::Usart(uart)) => {
+                if uart.sercom && (uart.sercom_spi_master() || uart.sercom_i2c_master()) {
+                    0
+                } else {
+                    uart.rx_reads
+                }
+            }
+            _ => 0,
         }
     }
 
@@ -6549,6 +6566,9 @@ impl Usart {
             return Some(self.cr1() & mask(size));
         }
         if offset == self.data_off {
+            if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
+                self.rx_reads = self.rx_reads.saturating_add(1);
+            }
             if self.rx.is_empty() { return Some(0); }
             let byte = self.rx.remove(0) as u32;
             if self.rx.is_empty() || self.rx_level { self.armed = false; }
@@ -6709,6 +6729,9 @@ impl Usart {
             return self.read_sercom_i2c(offset, size);
         }
         if offset == SERCOM_DATA {
+            if !self.sercom_spi_master() && self.ctrl_word(0x04) & SERCOM_RXEN != 0 {
+                self.rx_reads = self.rx_reads.saturating_add(1);
+            }
             return Some(self.pop_sercom_rx() & mask(size));
         }
         if offset == SERCOM_INTFLAG {
@@ -7267,6 +7290,7 @@ impl Usart {
         self.quiet = false;
         self.edge = false;
         self.rx_polls = 0;
+        self.rx_reads = 0;
     }
 
     fn note_tx_edges(&mut self) {
