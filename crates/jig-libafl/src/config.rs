@@ -1205,7 +1205,19 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
     } else {
         (37, 38, 70)
     };
+    regions.push(slot("spi2", 0x4000_3800, "stm32_spi"));
     regions.push(usart_l4("usart2", 0x4000_4400, usart2_irq));
+    if !wl {
+        let (irq, packed) = if wb {
+            (20, true)
+        } else if m4 {
+            (20, false)
+        } else {
+            (31, true)
+        };
+        regions.extend(usb_fs_windows(irq, packed));
+    }
+    regions.push(slot("spi1", 0x4001_3000, "stm32_spi"));
     regions.push(usart_l4("usart1", 0x4001_3800, usart1_irq));
     if rcc_base == 0x5800_0000 {
         regions.push(usart_l4("lpuart1", 0x4000_8000, lpuart_irq));
@@ -1743,7 +1755,7 @@ fn f1_peripherals(hse: u32, hsi: u32, idcode: u32, dma2: bool) -> Vec<Region> {
     regions.push(usart("uart5", 0x4000_5000, 53));
     regions.push(i2c("i2c1", 0x4000_5400, 31, 32));
     regions.push(i2c("i2c2", 0x4000_5800, 33, 34));
-    regions.push(slot("usb", 0x4000_5C00, "stm32_mmio"));
+    regions.extend(usb_fs_windows(20, false));
     regions.push(slot("can1", 0x4000_6400, "stm32_mmio"));
     regions.push(slot("bkp", 0x4000_6C00, "stm32_mmio"));
     regions.push(slot("pwr", 0x4000_7000, "stm32_mmio"));
@@ -1872,6 +1884,7 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         slot("rtc", 0x4000_2800, "stm32_rtc"),
         slot("wwdg", 0x4000_2C00, "stm32_wwdg"),
         slot("iwdg", 0x4000_3000, "stm32_iwdg"),
+        slot("spi2", 0x4000_3800, "stm32_spi"),
         usart_l4("usart2", 0x4000_4400, 38),
         usart_l4("usart3", 0x4000_4800, 39),
         usart_l4("uart4", 0x4000_4C00, 52),
@@ -1880,8 +1893,10 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         usart_l4("lpuart1", 0x4000_8000, 70),
         slot("syscfg", 0x4001_0000, "stm32_syscfg"),
         slot("exti", 0x4001_0400, "stm32_exti"),
+        slot("spi1", 0x4001_3000, "stm32_spi"),
         usart_l4("usart1", 0x4001_3800, 37),
     ];
+    regions.extend(usb_fs_windows(67, true));
     for (index, port) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
         regions.push(periph(
             &format!("gpio{port}"),
@@ -2047,6 +2062,18 @@ fn dma(name: &str, base: u32, channels: i64, irq_base: i64) -> Region {
 
 fn slot(name: &str, base: u32, peripheral: &str) -> Region {
     periph(name, base, 0x400, "rw", peripheral, BTreeMap::new())
+}
+
+fn usb_fs_windows(irq: i64, packed: bool) -> [Region; 2] {
+    let mut usb = BTreeMap::new();
+    usb.insert("irq".into(), Value::from(irq));
+    usb.insert("pma_stride".into(), Value::from(if packed { 16 } else { 32 }));
+    let mut pma = BTreeMap::new();
+    pma.insert("pma".into(), Value::from(true));
+    [
+        periph("usb", 0x4000_5C00, 0x400, "rw", "stm32_usb_fs", usb),
+        periph("usb_pma", 0x4000_6000, 0x400, "rw", "stm32_usb_fs", pma),
+    ]
 }
 
 fn plain(name: &str, base: u32, size: u32, perms: &str) -> Region {
@@ -3400,9 +3427,18 @@ fn apply_devices(regions: &mut [Region], devices: &[Device]) -> Result<(), Strin
             }
             "usb_cdc" => {
                 let region = device_region(regions, device)?;
-                if region.peripheral.as_deref() != Some("stm32_otg") {
+                if !matches!(
+                    region.peripheral.as_deref(),
+                    Some("stm32_otg" | "stm32_usb_fs")
+                ) {
                     return Err(format!(
-                        "device {} is attached to {}, which is not a USB OTG peripheral",
+                        "device {} is attached to {}, which is not a USB peripheral",
+                        device.name, device.peripheral
+                    ));
+                }
+                if region.config.get("pma").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "device {} is attached to {}, which is packet memory rather than the USB controller",
                         device.name, device.peripheral
                     ));
                 }
@@ -4034,6 +4070,12 @@ firmware: firmware.img
         assert_eq!(region(&l4, "uart4").base, 0x4000_4C00);
         assert_eq!(region(&l4, "uart5").base, 0x4000_5000);
         assert_eq!(region(&l4, "lpuart1").base, 0x4000_8000);
+        assert_eq!(region(&l4, "spi1").base, 0x4001_3000);
+        assert_eq!(region(&l4, "spi2").base, 0x4000_3800);
+        assert_eq!(region(&l4, "usb").peripheral.as_deref(), Some("stm32_usb_fs"));
+        assert_eq!(region(&l4, "usb_pma").base, 0x4000_6000);
+        assert_eq!(num_config(&region(&l4, "usb").config, "irq"), Some(67));
+        assert_eq!(num_config(&region(&l4, "usb").config, "pma_stride"), Some(16));
 
         let f3 = parse_config(
             serde_yaml::from_str("name: f3\narch: cortex-m\nchip: stm32f3\n").unwrap(),
@@ -4047,6 +4089,10 @@ firmware: firmware.img
             region(&f3, "dma1").peripheral.as_deref(),
             Some("stm32f1_dma")
         );
+        assert_eq!(region(&f3, "spi1").peripheral.as_deref(), Some("stm32_spi"));
+        assert_eq!(region(&f3, "spi2").base, 0x4000_3800);
+        assert_eq!(num_config(&region(&f3, "usb").config, "irq"), Some(20));
+        assert_eq!(num_config(&region(&f3, "usb").config, "pma_stride"), Some(32));
         assert_eq!(
             region(&l4, "uart4").config.get("status_offset"),
             Some(&Value::from(0x1C))
@@ -4318,7 +4364,7 @@ devices:
             "name: bad\narch: cortex-m\nchip: stm32f407\ndevices:\n  - {name: no, kind: usb_cdc, peripheral: spi1}\n",
         ).unwrap())
         .unwrap_err();
-        assert!(err.contains("not a USB OTG"), "{err}");
+        assert!(err.contains("not a USB peripheral"), "{err}");
     }
 
     #[test]
@@ -4627,6 +4673,10 @@ devices:
         assert_eq!(num_config(&region(&wb, "usart1").config, "rx_irq"), Some(36));
         assert_eq!(num_config(&region(&wb, "usart2").config, "rx_irq"), Some(38));
         assert_eq!(num_config(&region(&wb, "lpuart1").config, "rx_irq"), Some(37));
+        assert_eq!(region(&wb, "spi1").base, 0x4001_3000);
+        assert_eq!(region(&wb, "spi2").base, 0x4000_3800);
+        assert_eq!(num_config(&region(&wb, "usb").config, "irq"), Some(20));
+        assert_eq!(num_config(&region(&wb, "usb").config, "pma_stride"), Some(16));
         assert!(region(&wb, "exti").base <= 0x5800_0880);
         assert!(0x5800_0880 < region(&wb, "exti").base + region(&wb, "exti").size);
 
@@ -4651,6 +4701,9 @@ devices:
             num_config(&region(&wb, "usart1").config, "data_offset"),
             Some(0x28)
         );
+        assert_eq!(region(&wl, "spi1").base, 0x4001_3000);
+        assert_eq!(region(&wl, "spi2").base, 0x4000_3800);
+        assert!(wl.memory.iter().all(|region| region.name != "usb"));
 
         let f3 = parse_config(
             serde_yaml::from_str("name: f3\narch: cortex-m\nchip: stm32f3\n").unwrap(),
@@ -4664,6 +4717,16 @@ devices:
             num_config(&region(&f3, "usart1").config, "rx_data_offset"),
             Some(0x24)
         );
+
+        let f0 = parse_config(
+            serde_yaml::from_str("name: f0\narch: cortex-m\nchip: stm32f0\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(region(&f0, "spi1").base, 0x4001_3000);
+        assert_eq!(region(&f0, "spi2").base, 0x4000_3800);
+        assert_eq!(num_config(&region(&f0, "usb").config, "irq"), Some(31));
+        assert_eq!(num_config(&region(&f0, "usb").config, "pma_stride"), Some(16));
+        assert_eq!(region(&f0, "usb_pma").base, 0x4000_6000);
     }
 
     #[test]

@@ -15,8 +15,8 @@ use std::time::Instant;
 use jig_core::{
     Engine, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu,
     JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo, JigSpiState,
-    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbSnap,
-    DEFAULT_CONNECT_US, DEFAULT_IRQ,
+    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbFsSnap,
+    UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ,
 };
 use serde_yaml::Value;
 
@@ -81,6 +81,7 @@ enum DevKind {
     I2c,
     AdcF4,
     Usb,
+    UsbFs,
 }
 
 enum DevSnap {
@@ -116,6 +117,7 @@ enum DevSnap {
         cells: Vec<JigCell>,
     },
     Usb(Box<UsbSnap>),
+    UsbFs(Box<UsbFsSnap>),
 }
 
 struct GuestSnap {
@@ -496,7 +498,7 @@ impl Campaign {
                 let Some(ordinal) = usbs.iter().position(|name| name == &dev.peripheral) else {
                     unsafe { uc_close(uc) };
                     return Err(format!(
-                        "fuzz.mode usb_cdc device {} is not attached to a USB OTG peripheral",
+                        "fuzz.mode usb_cdc device {} is not attached to a USB peripheral",
                         dev.name
                     ));
                 };
@@ -1760,6 +1762,21 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 note(index, DevKind::I2c);
                 buses.push((region.name.clone(), index as u32));
             }
+            Some("stm32_usb_fs") if flag(&region.config, "pma") => {}
+            Some("stm32_usb_fs") => {
+                let irq = num(&region.config, "irq")
+                    .map(|n| n as i32)
+                    .unwrap_or(20);
+                let packed = num(&region.config, "pma_stride").unwrap_or(16) != 32;
+                let connect = num(&region.config, "connect_after_us")
+                    .map(u64::from)
+                    .unwrap_or(1_000);
+                let index = eng
+                    .add_usb_fs(region.base, region.size, irq, packed, connect)
+                    .ok_or_else(|| format!("add_usb_fs rejected {}", region.name))?;
+                note(index, DevKind::UsbFs);
+                usbs.push(region.name.clone());
+            }
             Some("stm32_otg") if flag(&region.config, "usb_cdc") => {
                 let irq = num(&region.config, "irq")
                     .map(|n| n as i32)
@@ -2338,6 +2355,9 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                     }
                 }
                 DevKind::Usb => DevSnap::Usb(Box::new(eng.usb_snap(index).expect("usb snapshot"))),
+                DevKind::UsbFs => {
+                    DevSnap::UsbFs(Box::new(eng.usb_fs_snap(index).expect("usb fs snapshot")))
+                }
             }
         })
         .collect()
@@ -2394,6 +2414,9 @@ fn restore_devices_inner(eng: &mut Engine, devices: &[DevSnap], preserve_backup_
             }
             DevSnap::Usb(snap) => {
                 eng.usb_restore(index, snap);
+            }
+            DevSnap::UsbFs(snap) => {
+                eng.usb_fs_restore(index, snap);
             }
         }
     }
@@ -2582,7 +2605,7 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
             | "dwt" | "stm32_exti" | "stm32_hsem" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
             | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
-            | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk",
+            | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk" | "stm32_usb_fs",
         ) => true,
         Some("stm32f1_gpio") => !config.watched_gpio.contains(&region.name),
         Some("stm32l1_rcc") => l1_chip(config),

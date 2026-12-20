@@ -11,6 +11,7 @@ use super::clock::{ClockBlock, ClockInfo};
 use super::handshake::Handshake;
 use super::spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
 use super::kinetis::{K64Block, K64Info};
+use super::usb_fs::{UsbFs, UsbFsSnap};
 use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
@@ -377,6 +378,7 @@ enum Dev {
     F4(F4Block),
     Bus(Handshake),
     Usb(UsbOtg),
+    UsbFs(UsbFs),
     K64(K64Block),
     Clock(ClockBlock),
     Hsem(Hsem),
@@ -398,6 +400,7 @@ impl Dev {
             Dev::F4(d) => (d.base, d.size),
             Dev::Bus(d) => (d.base, d.size),
             Dev::Usb(d) => (d.base(), d.size()),
+            Dev::UsbFs(d) => (d.base(), d.size()),
             Dev::K64(d) => d.base_size(),
             Dev::Clock(d) => d.base_size(),
             Dev::Hsem(d) => (d.base, d.size),
@@ -1661,6 +1664,27 @@ impl Engine {
         Some(index)
     }
 
+    /// STM32 USB FS device plus PMA. The claimed window covers both the
+    /// register file and the adjacent packet-memory aperture.
+    pub fn add_usb_fs(
+        &mut self,
+        base: u32,
+        size: u32,
+        irq: i32,
+        packed: bool,
+        connect_after_us: u64,
+    ) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs
+            .push(Dev::UsbFs(UsbFs::new(base, size, irq, packed, connect_after_us)));
+        self.usb_index.push(index);
+        self.refresh_clock_live();
+        Some(index)
+    }
+
     fn usb_slot(&self, index: usize) -> Option<usize> {
         self.usb_index.get(index).copied()
     }
@@ -1669,17 +1693,22 @@ impl Engine {
         let Some(slot) = self.usb_slot(index) else {
             return false;
         };
-        matches!(&self.devs.get(slot), Some(Dev::Usb(usb)) if usb.ready())
+        match self.devs.get(slot) {
+            Some(Dev::Usb(usb)) => usb.ready(),
+            Some(Dev::UsbFs(usb)) => usb.ready(),
+            _ => false,
+        }
     }
 
     pub fn usb_cdc_push_out(&mut self, index: usize, bytes: &[u8]) -> bool {
         let Some(slot) = self.usb_slot(index) else {
             return false;
         };
-        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
-            return false;
+        let ok = match self.devs.get_mut(slot) {
+            Some(Dev::Usb(usb)) => usb.push_out(bytes),
+            Some(Dev::UsbFs(usb)) => usb.push_out(bytes),
+            _ => return false,
         };
-        let ok = usb.push_out(bytes);
         self.sync_usb_irq(slot);
         ok
     }
@@ -1688,10 +1717,11 @@ impl Engine {
         let Some(slot) = self.usb_slot(index) else {
             return Vec::new();
         };
-        let Some(Dev::Usb(usb)) = self.devs.get_mut(slot) else {
-            return Vec::new();
-        };
-        usb.drain_in()
+        match self.devs.get_mut(slot) {
+            Some(Dev::Usb(usb)) => usb.drain_in(),
+            Some(Dev::UsbFs(usb)) => usb.drain_in(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn usb_dev_index(&self, index: usize) -> Option<usize> {
@@ -1702,6 +1732,7 @@ impl Engine {
         let slot = self.usb_slot(index)?;
         match self.devs.get(slot) {
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            Some(Dev::UsbFs(usb)) => Some(usb.idle_view()),
             _ => None,
         }
     }
@@ -1721,9 +1752,25 @@ impl Engine {
         true
     }
 
+    pub fn usb_fs_snap(&self, dev_index: u32) -> Option<UsbFsSnap> {
+        match self.devs.get(dev_index as usize) {
+            Some(Dev::UsbFs(usb)) => Some(usb.snapshot()),
+            _ => None,
+        }
+    }
+
+    pub fn usb_fs_restore(&mut self, dev_index: u32, snap: &UsbFsSnap) -> bool {
+        let Some(Dev::UsbFs(usb)) = self.devs.get_mut(dev_index as usize) else {
+            return false;
+        };
+        usb.restore(snap);
+        true
+    }
+
     fn sync_usb_irq(&mut self, slot: usize) {
         let irq = match self.devs.get(slot) {
             Some(Dev::Usb(usb)) if usb.irq_asserted() => usb.irq(),
+            Some(Dev::UsbFs(usb)) if usb.irq_asserted() => usb.irq(),
             _ => return,
         };
         if (0..256).contains(&irq) {
@@ -1748,13 +1795,27 @@ impl Engine {
         }
         for i in 0..self.usb_index.len() {
             let slot = self.usb_index[i];
-            let live = matches!(&self.devs[slot], Dev::Usb(usb) if usb.clock_live());
-            if let Dev::Usb(usb) = &mut self.devs[slot] {
-                if live {
-                    usb.tick(us);
-                } else {
-                    usb.advance_us(us);
+            let live = match &self.devs[slot] {
+                Dev::Usb(usb) => usb.clock_live(),
+                Dev::UsbFs(usb) => usb.clock_live(),
+                _ => false,
+            };
+            match &mut self.devs[slot] {
+                Dev::Usb(usb) => {
+                    if live {
+                        usb.tick(us);
+                    } else {
+                        usb.advance_us(us);
+                    }
                 }
+                Dev::UsbFs(usb) => {
+                    if live {
+                        usb.tick(us);
+                    } else {
+                        usb.advance_us(us);
+                    }
+                }
+                _ => {}
             }
             if live {
                 self.sync_usb_irq(slot);
@@ -2889,7 +2950,7 @@ impl Engine {
         let index = index as usize;
         if !matches!(
             self.devs.get(index),
-            Some(Dev::Usart(_) | Dev::Usb(_) | Dev::Bus(_))
+            Some(Dev::Usart(_) | Dev::Usb(_) | Dev::UsbFs(_) | Dev::Bus(_))
         ) {
             self.idle_uart = None;
             self.idle_limit = 0;
@@ -2977,6 +3038,7 @@ impl Engine {
                 }
             }
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
+            Some(Dev::UsbFs(usb)) => Some(usb.idle_view()),
             Some(Dev::Bus(bus)) => bus.idle_view(),
             _ => None,
         }
@@ -3199,6 +3261,15 @@ impl Engine {
                     self.clear_it_block();
                 }
                 self.disarm_step();
+                // Unicorn's instruction hook runs before `bx lr` / `bxeq lr`.
+                // `exception_return` has already unstacked the thread LR, so
+                // letting that return instruction retire would branch through
+                // whatever scratch value the thread left in LR. Stop here and
+                // resume at the stacked PC through the hostless redirect path.
+                if self.hostless && !self.fault && self.redirect_valid {
+                    self.redirect_restart = Some(self.redirect_pc);
+                    self.emu_stop();
+                }
                 return;
             }
             ReturnAction::Fallback => {
@@ -3962,7 +4033,7 @@ impl Engine {
         };
         matches!(
             self.devs[index],
-            Dev::Usart(_) | Dev::Bus(_) | Dev::Usb(_)
+            Dev::Usart(_) | Dev::Bus(_) | Dev::Usb(_) | Dev::UsbFs(_)
         )
     }
 
@@ -5198,10 +5269,10 @@ impl Engine {
         }
         let us = self.peek_usb_us(cycles);
         for i in 0..self.usb_index.len() {
-            if let Dev::Usb(usb) = &self.devs[self.usb_index[i]] {
-                if usb.may_irq_within(us) {
-                    return true;
-                }
+            match &self.devs[self.usb_index[i]] {
+                Dev::Usb(usb) if usb.may_irq_within(us) => return true,
+                Dev::UsbFs(usb) if usb.may_irq_within(us) => return true,
+                _ => {}
             }
         }
         false
@@ -5516,11 +5587,12 @@ impl Engine {
             Dev::F4(dev) => dev.read(offset, size),
             Dev::Bus(bus) => bus.read(offset, size),
             Dev::Usb(usb) => usb.read(offset, size),
+            Dev::UsbFs(usb) => usb.read(offset, size),
             Dev::K64(dev) => dev.read(offset, size),
             Dev::Clock(dev) => dev.read(offset, size),
             Dev::Hsem(dev) => dev.read(offset, size),
         };
-        if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
+        if matches!(self.devs.get(index), Some(Dev::Usb(_) | Dev::UsbFs(_))) {
             self.sync_usb_irq(index);
         }
         if let Some((data_off, before)) = usart_before {
@@ -5558,6 +5630,7 @@ impl Engine {
             Dev::K64(_) => 13,
             Dev::Clock(_) => 14,
             Dev::Hsem(_) => 15,
+            Dev::UsbFs(_) => 16,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -5632,6 +5705,14 @@ impl Engine {
                     Dev::Hsem(dev) => dev.write(offset, size, value),
                     _ => false,
                 };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            16 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::UsbFs(usb) => usb.write(offset, size, value),
+                    _ => false,
+                };
+                self.sync_usb_irq(index);
                 if ok { Effect::Done } else { Effect::Fallback }
             }
             _ => self.write_simple(index, offset, size, value),
@@ -10709,6 +10790,32 @@ mod tests {
     }
 
     #[test]
+    fn spi1_byte_status_poll_and_dr_follow_the_ahb2_handshake() {
+        let mut eng = Engine::new();
+        let base = 0x4001_3000u32;
+        eng.add_spi(base, 0x400, 0xA5).unwrap();
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_TXE, SPI_TXE);
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_BSY, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x1E, 0, "FTLVL/FRLVL idle");
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x0C, 1, 0x3C),
+            Effect::Done
+        ));
+        let sr = eng.on_mmio_read(base + 0x08, 1).unwrap();
+        assert_eq!(sr & (SPI_TXE | SPI_RXNE), SPI_TXE | SPI_RXNE);
+        assert_eq!(sr & SPI_BSY, 0);
+        assert_eq!(
+            eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x06,
+            0x02,
+            "FRLVL reports a waiting RX byte"
+        );
+        assert_eq!(eng.on_mmio_read(base + 0x0C, 1), Some(0xA5));
+        assert_eq!(eng.on_mmio_read(base + 0x08, 1).unwrap() & SPI_RXNE, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x09, 1).unwrap() & 0x06, 0);
+    }
+
+    #[test]
     fn i2c_start_ack_nack_and_stop_follow_the_address_list() {
         let mut eng = bus_engine();
         let base = 0x2000u32;
@@ -11376,6 +11483,27 @@ mod tests {
             assert_eq!(eng.exc_returns, 0);
             assert_eq!(fake.regs[9], lr_before);
         }
+    }
+
+    #[test]
+    fn hostless_exc_return_stops_before_the_unstacked_lr_is_used() {
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        let mut eng = predicated_exc_return_engine(&mut fake, 0xFFFF_FFF9, true);
+        // Thread LR was a scratch constant. After unstack it must stay that
+        // value, and the hostless path must ask the caller to resume at the
+        // stacked PC instead of retiring `bxeq lr`.
+        put_word(&mut fake, 0x2000_0FE0 + 20, 0x1032_0000);
+        eng.on_native_insn(0x1000, 2);
+        eng.on_native_insn(0x1002, 2);
+        assert!(!eng.fault, "{}", eng.fault_text);
+        assert_eq!(eng.exc_returns, 1);
+        assert_eq!(fake.regs[9], 0x1032_0000, "thread LR stays the scratch value");
+        assert_eq!(fake.regs[8] & !1, 0x0800_1234);
+        assert_ne!(fake.regs[4] & (1 << 24), 0, "xPSR.T stays set");
+        assert_eq!(eng.take_redirect_restart(), Some(0x0800_1234));
     }
 
     #[test]

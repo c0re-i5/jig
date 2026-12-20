@@ -1,0 +1,1197 @@
+/* SPDX-License-Identifier: MIT */
+//! STM32 full-speed USB device controller and packet memory.
+//!
+//! The register file sits at `0x4000_5C00` and the packet memory area at
+//! `0x4000_6000`. Two PMA views are selected by the chip profile:
+//! 16-bit packed words for some families, and 32-bit AHB slots that carry
+//! one 16-bit PMA halfword each for others. A virtual host enumerates the
+//! device after firmware leaves power-down and reset, then delivers OUT
+//! payloads into the endpoint the configuration descriptor names.
+
+use std::collections::VecDeque;
+
+pub const USB_FS_BASE: u32 = 0x4000_5C00;
+pub const USB_FS_PMA: u32 = 0x4000_6000;
+pub const USB_FS_WINDOW: u32 = 0x400;
+
+const EP_COUNT: usize = 8;
+const PMA_BYTES: usize = 512;
+
+const CNTR: u32 = 0x40;
+const ISTR: u32 = 0x44;
+const FNR: u32 = 0x48;
+const DADDR: u32 = 0x4C;
+const BTABLE: u32 = 0x50;
+const LPMCSR: u32 = 0x54;
+const BCDR: u32 = 0x58;
+
+const CNTR_FRES: u16 = 1 << 0;
+const CNTR_PDWN: u16 = 1 << 1;
+const CNTR_RESETM: u16 = 1 << 10;
+const CNTR_CTRM: u16 = 1 << 15;
+
+const ISTR_EP_ID: u16 = 0xF;
+const ISTR_DIR: u16 = 1 << 4;
+const ISTR_SOF: u16 = 1 << 9;
+const ISTR_RESET: u16 = 1 << 10;
+const ISTR_CTR: u16 = 1 << 15;
+const ISTR_RC_W0: u16 = 0x7F00;
+
+const DADDR_EF: u16 = 1 << 7;
+const BCDR_DPPU: u16 = 1 << 15;
+
+const EP_CTR_RX: u16 = 1 << 15;
+const EP_DTOG_RX: u16 = 1 << 14;
+const EP_STAT_RX: u16 = 0b11 << 12;
+const EP_SETUP: u16 = 1 << 11;
+const EP_TYPE: u16 = 0b11 << 9;
+const EP_KIND: u16 = 1 << 8;
+const EP_CTR_TX: u16 = 1 << 7;
+const EP_DTOG_TX: u16 = 1 << 6;
+const EP_STAT_TX: u16 = 0b11 << 4;
+const EP_EA: u16 = 0xF;
+const EP_TOGGLE: u16 = EP_DTOG_RX | EP_STAT_RX | EP_DTOG_TX | EP_STAT_TX;
+const EP_RW: u16 = EP_TYPE | EP_KIND | EP_EA;
+const EP_RC_W0: u16 = EP_CTR_RX | EP_CTR_TX;
+
+const STAT_NAK: u16 = 2;
+const STAT_VALID: u16 = 3;
+
+const GET_DESCRIPTOR: u8 = 6;
+const SET_ADDRESS: u8 = 5;
+const SET_CONFIGURATION: u8 = 9;
+const SET_LINE_CODING: u8 = 0x20;
+const SET_CONTROL_LINE: u8 = 0x22;
+const DEV_DESC: u16 = 0x0100;
+const CFG_DESC: u16 = 0x0200;
+const CDC_CLASS: u8 = 0x02;
+const BULK: u8 = 0x02;
+const INTERRUPT: u8 = 0x03;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Wait,
+    Reset,
+    Enum,
+    Run,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    DevDesc(u16),
+    SetAddr,
+    CfgDesc(u16),
+    SetCfg,
+    LineCoding,
+    LineState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ctrl {
+    Idle,
+    Setup,
+    DataIn { left: u16 },
+    DataOut { left: u16 },
+    StatusIn,
+    StatusOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbFs {
+    base: u32,
+    size: u32,
+    irq: i32,
+    packed: bool,
+    pullup_required: bool,
+    connect_after_us: u64,
+    now_us: u64,
+    connected_at: Option<u64>,
+    ep: [u16; EP_COUNT],
+    cntr: u16,
+    istr: u16,
+    fnr: u16,
+    daddr: u16,
+    btable: u16,
+    lpmcsr: u16,
+    bcdr: u16,
+    pma: [u8; PMA_BYTES],
+    link: Link,
+    steps: VecDeque<Step>,
+    current: Option<Step>,
+    ctrl: Ctrl,
+    setup: [u8; 8],
+    in_data: Vec<u8>,
+    ready: bool,
+    saw_cdc: bool,
+    comm_if: u8,
+    config_value: u8,
+    out_ep: Option<u8>,
+    out_mps: u16,
+    in_ep: Option<u8>,
+    bulk_q: VecDeque<u8>,
+    in_drain: Vec<u8>,
+    pending_out: bool,
+}
+
+/// Snapshot of one USB FS controller. Campaign restore clones this value.
+pub type UsbFsSnap = UsbFs;
+
+impl UsbFs {
+    pub fn new(base: u32, size: u32, irq: i32, packed: bool, connect_after_us: u64) -> Self {
+        Self {
+            base,
+            size,
+            irq,
+            packed,
+            pullup_required: packed,
+            connect_after_us,
+            now_us: 0,
+            connected_at: None,
+            ep: [0; EP_COUNT],
+            cntr: CNTR_FRES | CNTR_PDWN,
+            istr: 0,
+            fnr: 0,
+            daddr: 0,
+            btable: 0,
+            lpmcsr: 0,
+            bcdr: 0,
+            pma: [0; PMA_BYTES],
+            link: Link::Wait,
+            steps: VecDeque::new(),
+            current: None,
+            ctrl: Ctrl::Idle,
+            setup: [0; 8],
+            in_data: Vec::new(),
+            ready: false,
+            saw_cdc: false,
+            comm_if: 0,
+            config_value: 1,
+            out_ep: None,
+            out_mps: 64,
+            in_ep: None,
+            bulk_q: VecDeque::new(),
+            in_drain: Vec::new(),
+            pending_out: false,
+        }
+    }
+
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    /// Register window plus the adjacent PMA window.
+    pub fn size(&self) -> u32 {
+        self.size.saturating_add(USB_FS_WINDOW)
+    }
+
+    pub fn irq(&self) -> i32 {
+        self.irq
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn snapshot(&self) -> UsbFsSnap {
+        self.clone()
+    }
+
+    pub fn restore(&mut self, snap: &UsbFsSnap) {
+        *self = snap.clone();
+    }
+
+    pub fn push_out(&mut self, bytes: &[u8]) -> bool {
+        if !self.ready || self.out_ep.is_none() {
+            return false;
+        }
+        self.bulk_q.extend(bytes);
+        self.poll();
+        true
+    }
+
+    pub fn drain_in(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.in_drain)
+    }
+
+    pub fn idle_view(&self) -> (u32, bool) {
+        let busy = self.pending_out || !self.bulk_q.is_empty();
+        (self.in_drain.len() as u32, !busy)
+    }
+
+    pub fn tick(&mut self, us: u64) {
+        self.now_us = self.now_us.saturating_add(us);
+        self.fnr = self.fnr.wrapping_add((us / 1000) as u16) & 0x7FF;
+        self.poll();
+    }
+
+    pub fn advance_us(&mut self, us: u64) {
+        self.now_us = self.now_us.saturating_add(us);
+    }
+
+    pub fn clock_live(&self) -> bool {
+        !matches!(self.link, Link::Wait) || self.attached() || self.irq_asserted()
+    }
+
+    pub fn may_irq_within(&self, us: u64) -> bool {
+        if self.irq_asserted() {
+            return true;
+        }
+        if matches!(self.link, Link::Wait) {
+            return self.attached()
+                && self
+                    .connected_at
+                    .map(|since| self.now_us.saturating_add(us).saturating_sub(since) >= self.connect_after_us)
+                    .unwrap_or(self.connect_after_us == 0);
+        }
+        true
+    }
+
+    pub fn irq_asserted(&self) -> bool {
+        let mask = self.cntr;
+        let istr = self.istr_view();
+        (mask & CNTR_CTRM != 0 && istr & ISTR_CTR != 0)
+            || (mask & CNTR_RESETM != 0 && istr & ISTR_RESET != 0)
+            || (mask & (1 << 9) != 0 && istr & ISTR_SOF != 0)
+            || (mask & (1 << 11) != 0 && istr & (1 << 11) != 0)
+            || (mask & (1 << 12) != 0 && istr & (1 << 12) != 0)
+            || (mask & (1 << 13) != 0 && istr & (1 << 13) != 0)
+            || (mask & (1 << 14) != 0 && istr & (1 << 14) != 0)
+            || (mask & (1 << 8) != 0 && istr & (1 << 8) != 0)
+    }
+
+    pub fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        if offset >= USB_FS_WINDOW {
+            return self.pma_read(offset - USB_FS_WINDOW, size);
+        }
+        let word = aligned(offset, size, USB_FS_WINDOW)?;
+        let full = self.read_reg(word);
+        let value = extract(full, offset, size, word);
+        self.poll();
+        Some(value)
+    }
+
+    pub fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        if offset >= USB_FS_WINDOW {
+            let ok = self.pma_write(offset - USB_FS_WINDOW, size, value);
+            if ok {
+                self.poll();
+            }
+            return ok;
+        }
+        let Some(word) = aligned(offset, size, USB_FS_WINDOW) else {
+            return false;
+        };
+        let old = u32::from(self.peek_reg(word));
+        let merged = insert(old, offset, size, word, value);
+        self.write_reg(word, merged);
+        self.poll();
+        true
+    }
+
+    fn attached(&self) -> bool {
+        if self.cntr & (CNTR_FRES | CNTR_PDWN) != 0 {
+            return false;
+        }
+        if self.pullup_required && self.bcdr & BCDR_DPPU == 0 {
+            return false;
+        }
+        self.cntr & (CNTR_CTRM | CNTR_RESETM) != 0
+    }
+
+    fn poll(&mut self) {
+        for _ in 0..24 {
+            if !self.progress() {
+                break;
+            }
+        }
+        self.refresh_ctr();
+    }
+
+    fn progress(&mut self) -> bool {
+        match self.link {
+            Link::Wait => {
+                if !self.attached() {
+                    self.connected_at = None;
+                    return false;
+                }
+                let since = *self.connected_at.get_or_insert(self.now_us);
+                if self.now_us.saturating_sub(since) < self.connect_after_us {
+                    return false;
+                }
+                self.bus_reset();
+                true
+            }
+            Link::Reset => {
+                if self.istr & ISTR_RESET != 0 {
+                    return false;
+                }
+                if self.daddr & DADDR_EF == 0 {
+                    return false;
+                }
+                self.begin_enum();
+                true
+            }
+            Link::Enum => self.enum_progress(),
+            Link::Run => self.run_progress(),
+        }
+    }
+
+    fn bus_reset(&mut self) {
+        self.ep = [0; EP_COUNT];
+        self.daddr = 0;
+        self.istr |= ISTR_RESET;
+        self.link = Link::Reset;
+        self.ready = false;
+        self.ctrl = Ctrl::Idle;
+        self.current = None;
+        self.steps.clear();
+    }
+
+    fn begin_enum(&mut self) {
+        self.link = Link::Enum;
+        self.steps.clear();
+        self.steps.push_back(Step::DevDesc(64));
+        self.steps.push_back(Step::SetAddr);
+        self.steps.push_back(Step::CfgDesc(9));
+        self.steps.push_back(Step::SetCfg);
+        self.ctrl = Ctrl::Idle;
+        self.current = None;
+    }
+
+    fn enum_progress(&mut self) -> bool {
+        match self.ctrl {
+            Ctrl::Idle => self.start_step(),
+            Ctrl::Setup => self.deliver_setup(),
+            Ctrl::DataIn { .. } => self.take_ep0_in(),
+            Ctrl::DataOut { .. } => self.deliver_ep0_out(),
+            Ctrl::StatusIn => self.take_ep0_in(),
+            Ctrl::StatusOut => self.deliver_ep0_out(),
+        }
+    }
+
+    fn run_progress(&mut self) -> bool {
+        if self.take_data_in() {
+            return true;
+        }
+        self.deliver_bulk_out()
+    }
+
+    fn start_step(&mut self) -> bool {
+        let Some(step) = self.steps.pop_front() else {
+            self.finish_enum();
+            return true;
+        };
+        self.current = Some(step);
+        self.setup = packet_for(step, self.config_value, self.comm_if);
+        self.in_data.clear();
+        self.ctrl = Ctrl::Setup;
+        self.deliver_setup()
+    }
+
+    fn deliver_setup(&mut self) -> bool {
+        if !self.ep_rx_valid(0) || self.ep[0] & EP_CTR_RX != 0 {
+            return false;
+        }
+        let setup = self.setup;
+        if !self.write_rx(0, &setup) {
+            return false;
+        }
+        self.ep[0] |= EP_SETUP | EP_CTR_RX;
+        self.set_stat_rx(0, STAT_NAK);
+        self.note_ctr(0, true);
+        let len = u16::from_le_bytes([setup[6], setup[7]]);
+        let dir_in = setup[0] & 0x80 != 0;
+        self.ctrl = if len == 0 {
+            Ctrl::StatusIn
+        } else if dir_in {
+            Ctrl::DataIn { left: len }
+        } else {
+            Ctrl::DataOut { left: len }
+        };
+        true
+    }
+
+    fn take_ep0_in(&mut self) -> bool {
+        if self.ep[0] & EP_CTR_RX != 0 {
+            return false;
+        }
+        if !self.ep_tx_valid(0) {
+            return false;
+        }
+        let data = self.read_tx(0);
+        self.ep[0] |= EP_CTR_TX;
+        self.set_stat_tx(0, STAT_NAK);
+        self.note_ctr(0, false);
+        match self.ctrl {
+            Ctrl::DataIn { left } => {
+                self.in_data.extend_from_slice(&data);
+                // A short packet, or enough bytes for the request, ends the
+                // control IN stage. COUNT_TX is the packet length, not the
+                // endpoint max packet size.
+                if data.len() < 64 || self.in_data.len() >= left as usize {
+                    self.ctrl = Ctrl::StatusOut;
+                }
+                true
+            }
+            Ctrl::StatusIn => {
+                self.finish_step();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn deliver_ep0_out(&mut self) -> bool {
+        if self.ep[0] & EP_CTR_TX != 0 || self.ep[0] & EP_CTR_RX != 0 {
+            return false;
+        }
+        if !self.ep_rx_valid(0) {
+            return false;
+        }
+        let payload = match self.ctrl {
+            Ctrl::DataOut { .. } => line_coding_or_empty(self.current),
+            Ctrl::StatusOut => Vec::new(),
+            _ => return false,
+        };
+        if !self.write_rx(0, &payload) {
+            return false;
+        }
+        self.ep[0] = (self.ep[0] | EP_CTR_RX) & !EP_SETUP;
+        self.set_stat_rx(0, STAT_NAK);
+        self.note_ctr(0, true);
+        match self.ctrl {
+            Ctrl::DataOut { .. } => {
+                self.ctrl = Ctrl::StatusIn;
+                true
+            }
+            Ctrl::StatusOut => {
+                self.finish_step();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn finish_step(&mut self) {
+        let data = std::mem::take(&mut self.in_data);
+        if let Some(step) = self.current.take() {
+            self.on_step_done(step, &data);
+        }
+        self.ctrl = Ctrl::Idle;
+    }
+
+    fn on_step_done(&mut self, step: Step, data: &[u8]) {
+        match step {
+            Step::DevDesc(_) => {}
+            Step::CfgDesc(len) => {
+                let total = if data.len() >= 4 {
+                    u16::from_le_bytes([data[2], data[3]])
+                } else {
+                    0
+                };
+                if len <= 9 && total > 9 {
+                    self.steps.push_front(Step::CfgDesc(total));
+                    // SET_CONFIGURATION was queued after the short request.
+                    if !self.steps.iter().any(|item| matches!(item, Step::SetCfg)) {
+                        self.steps.push_back(Step::SetCfg);
+                    }
+                } else {
+                    self.absorb_config(data);
+                    self.queue_class_steps();
+                }
+            }
+            Step::SetAddr | Step::SetCfg | Step::LineCoding | Step::LineState => {}
+        }
+    }
+
+    fn queue_class_steps(&mut self) {
+        if self.saw_cdc
+            && !self
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::LineCoding | Step::LineState))
+        {
+            self.steps.push_back(Step::LineCoding);
+            self.steps.push_back(Step::LineState);
+        }
+    }
+
+    fn finish_enum(&mut self) {
+        self.ready = self.out_ep.is_some() || self.saw_cdc;
+        if self.out_ep.is_none() {
+            // Configuration with no OUT endpoint still counts as enumerated
+            // once SET_CONFIGURATION completed; payload injection then fails
+            // closed until an OUT endpoint exists.
+            self.ready = true;
+        }
+        self.link = Link::Run;
+    }
+
+    fn absorb_config(&mut self, data: &[u8]) {
+        if data.len() >= 6 && data[1] == 2 {
+            self.config_value = data[5];
+        }
+        let mut index = 0usize;
+        let mut bulk_out = None;
+        let mut irq_out = None;
+        let mut bulk_in = None;
+        while index + 1 < data.len() {
+            let len = data[index] as usize;
+            if len < 2 || index + len > data.len() {
+                break;
+            }
+            let kind = data[index + 1];
+            if kind == 4 && len >= 9 && data[index + 5] == CDC_CLASS {
+                self.saw_cdc = true;
+                self.comm_if = data[index + 2];
+            } else if kind == 5 && len >= 7 {
+                let addr = data[index + 2];
+                let num = addr & 0x0F;
+                let attr = data[index + 3] & 0x03;
+                let mps = u16::from_le_bytes([data[index + 4], data[index + 5]]).max(1);
+                if (1..EP_COUNT as u8).contains(&num) {
+                    if addr & 0x80 != 0 {
+                        if bulk_in.is_none() && attr == BULK {
+                            bulk_in = Some(num);
+                        }
+                    } else if attr == BULK && bulk_out.is_none() {
+                        bulk_out = Some((num, mps));
+                    } else if attr == INTERRUPT && irq_out.is_none() {
+                        irq_out = Some((num, mps));
+                    }
+                }
+            }
+            index += len;
+        }
+        if let Some((ep, mps)) = bulk_out.or(irq_out) {
+            self.out_ep = Some(ep);
+            self.out_mps = mps;
+        }
+        self.in_ep = bulk_in;
+    }
+
+    fn take_data_in(&mut self) -> bool {
+        let Some(ep) = self.in_ep else {
+            return false;
+        };
+        let index = ep as usize;
+        if index >= EP_COUNT || !self.ep_tx_valid(index) || self.ep[index] & EP_CTR_TX != 0 {
+            return false;
+        }
+        let data = self.read_tx(index);
+        self.in_drain.extend(data);
+        self.ep[index] |= EP_CTR_TX;
+        self.set_stat_tx(index, STAT_NAK);
+        self.note_ctr(index, false);
+        true
+    }
+
+    fn deliver_bulk_out(&mut self) -> bool {
+        let Some(ep) = self.out_ep else {
+            return false;
+        };
+        let index = ep as usize;
+        if index >= EP_COUNT || self.bulk_q.is_empty() {
+            self.pending_out = false;
+            return false;
+        }
+        if !self.ep_rx_valid(index) || self.ep[index] & EP_CTR_RX != 0 {
+            self.pending_out = true;
+            return false;
+        }
+        let mps = self.out_mps.max(1) as usize;
+        let n = self.bulk_q.len().min(mps);
+        let mut payload = Vec::with_capacity(n);
+        for _ in 0..n {
+            payload.push(self.bulk_q.pop_front().unwrap());
+        }
+        if !self.write_rx(index, &payload) {
+            for byte in payload.into_iter().rev() {
+                self.bulk_q.push_front(byte);
+            }
+            return false;
+        }
+        self.ep[index] |= EP_CTR_RX;
+        self.set_stat_rx(index, STAT_NAK);
+        self.note_ctr(index, true);
+        self.pending_out = !self.bulk_q.is_empty();
+        true
+    }
+
+    fn note_ctr(&mut self, ep: usize, dir_out: bool) {
+        self.istr |= ISTR_CTR;
+        self.istr = (self.istr & !ISTR_EP_ID) | (ep as u16 & ISTR_EP_ID);
+        if dir_out {
+            self.istr |= ISTR_DIR;
+        } else {
+            self.istr &= !ISTR_DIR;
+        }
+    }
+
+    fn refresh_ctr(&mut self) {
+        let pending = self.ep.iter().any(|reg| reg & (EP_CTR_RX | EP_CTR_TX) != 0);
+        if pending {
+            self.istr |= ISTR_CTR;
+        } else {
+            self.istr &= !ISTR_CTR;
+        }
+    }
+
+    fn istr_view(&self) -> u16 {
+        let mut value = self.istr;
+        if self.ep.iter().any(|reg| reg & (EP_CTR_RX | EP_CTR_TX) != 0) {
+            value |= ISTR_CTR;
+        }
+        value
+    }
+
+    fn read_reg(&mut self, word: u32) -> u32 {
+        u32::from(self.peek_reg(word))
+    }
+
+    fn peek_reg(&self, word: u32) -> u16 {
+        match word {
+            0x00..=0x1C if word % 4 == 0 => self.ep[(word / 4) as usize],
+            CNTR => self.cntr,
+            ISTR => self.istr_view(),
+            FNR => self.fnr,
+            DADDR => self.daddr,
+            BTABLE => self.btable,
+            LPMCSR => self.lpmcsr,
+            BCDR => self.bcdr,
+            _ => 0,
+        }
+    }
+
+    fn write_reg(&mut self, word: u32, value: u32) {
+        let value = value as u16;
+        match word {
+            0x00..=0x1C if word % 4 == 0 => {
+                let ep = (word / 4) as usize;
+                self.ep[ep] = merge_ep(self.ep[ep], value);
+            }
+            CNTR => {
+                let was_reset = self.cntr & CNTR_FRES != 0;
+                self.cntr = value;
+                if was_reset && value & CNTR_FRES == 0 && self.link != Link::Wait {
+                    // Firmware leaving reset is observed by `attached`.
+                }
+                if value & (CNTR_FRES | CNTR_PDWN) != 0 {
+                    self.link = Link::Wait;
+                    self.connected_at = None;
+                    self.ready = false;
+                }
+            }
+            ISTR => {
+                // rc_w0: a written 0 clears the bit, a written 1 leaves it.
+                let clear = ISTR_RC_W0 & !value;
+                self.istr &= !clear;
+            }
+            FNR => {}
+            DADDR => self.daddr = value & (DADDR_EF | 0x7F),
+            BTABLE => self.btable = value & 0xFFF8,
+            LPMCSR => self.lpmcsr = value,
+            BCDR => self.bcdr = value,
+            _ => {}
+        }
+    }
+
+    fn pma_read(&self, ahb: u32, size: u32) -> Option<u32> {
+        if size != 1 && size != 2 && size != 4 {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..size {
+            let byte = self.pma_cpu_byte(ahb + i)?;
+            value |= u32::from(byte) << (8 * i);
+        }
+        Some(value)
+    }
+
+    fn pma_write(&mut self, ahb: u32, size: u32, value: u32) -> bool {
+        if size != 1 && size != 2 && size != 4 {
+            return false;
+        }
+        for i in 0..size {
+            let byte = ((value >> (8 * i)) & 0xFF) as u8;
+            if !self.set_pma_cpu_byte(ahb + i, byte) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pma_cpu_byte(&self, ahb: u32) -> Option<u8> {
+        match self.pma_index(ahb)? {
+            None => Some(0),
+            Some(index) => self.pma.get(index).copied(),
+        }
+    }
+
+    fn set_pma_cpu_byte(&mut self, ahb: u32, byte: u8) -> bool {
+        match self.pma_index(ahb) {
+            Some(None) => true,
+            Some(Some(index)) => {
+                if let Some(slot) = self.pma.get_mut(index) {
+                    *slot = byte;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// `Some(None)` is an unused upper half of a strided 32-bit slot.
+    fn pma_index(&self, ahb: u32) -> Option<Option<usize>> {
+        if self.packed {
+            if ahb as usize >= PMA_BYTES {
+                return None;
+            }
+            Some(Some(ahb as usize))
+        } else if ahb >= USB_FS_WINDOW {
+            None
+        } else if ahb & 2 != 0 {
+            Some(None)
+        } else {
+            let index = ((ahb >> 2) * 2 + (ahb & 1)) as usize;
+            if index >= PMA_BYTES {
+                None
+            } else {
+                Some(Some(index))
+            }
+        }
+    }
+
+    fn bdt_offset(&self, ep: usize, field: u32) -> u16 {
+        let stride = if self.packed { 8 } else { 8 };
+        self.btable.wrapping_add((ep as u16).wrapping_mul(stride)).wrapping_add(field as u16 * 2)
+    }
+
+    fn pma_u16(&self, pma_off: u16) -> u16 {
+        let i = pma_off as usize;
+        if i + 1 >= PMA_BYTES {
+            return 0;
+        }
+        u16::from_le_bytes([self.pma[i], self.pma[i + 1]])
+    }
+
+    fn set_pma_u16(&mut self, pma_off: u16, value: u16) {
+        let i = pma_off as usize;
+        if i + 1 >= PMA_BYTES {
+            return;
+        }
+        let bytes = value.to_le_bytes();
+        self.pma[i] = bytes[0];
+        self.pma[i + 1] = bytes[1];
+    }
+
+    fn addr_tx(&self, ep: usize) -> u16 {
+        self.pma_u16(self.bdt_offset(ep, 0))
+    }
+    fn count_tx(&self, ep: usize) -> u16 {
+        self.pma_u16(self.bdt_offset(ep, 1)) & 0x3FF
+    }
+    fn addr_rx(&self, ep: usize) -> u16 {
+        self.pma_u16(self.bdt_offset(ep, 2))
+    }
+    fn set_count_rx_len(&mut self, ep: usize, len: u16) {
+        let off = self.bdt_offset(ep, 3);
+        let keep = self.pma_u16(off) & !0x3FF;
+        self.set_pma_u16(off, keep | (len & 0x3FF));
+    }
+
+    fn read_tx(&self, ep: usize) -> Vec<u8> {
+        let addr = self.addr_tx(ep) as usize;
+        let n = self.count_tx(ep) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            if addr + i < PMA_BYTES {
+                out.push(self.pma[addr + i]);
+            }
+        }
+        out
+    }
+
+    fn write_rx(&mut self, ep: usize, data: &[u8]) -> bool {
+        let addr = self.addr_rx(ep) as usize;
+        if addr.saturating_add(data.len()) > PMA_BYTES {
+            return false;
+        }
+        for (i, byte) in data.iter().enumerate() {
+            self.pma[addr + i] = *byte;
+        }
+        self.set_count_rx_len(ep, data.len() as u16);
+        true
+    }
+
+    fn ep_rx_valid(&self, ep: usize) -> bool {
+        (self.ep[ep] & EP_STAT_RX) >> 12 == STAT_VALID
+    }
+
+    fn ep_tx_valid(&self, ep: usize) -> bool {
+        (self.ep[ep] & EP_STAT_TX) >> 4 == STAT_VALID
+    }
+
+    fn set_stat_rx(&mut self, ep: usize, stat: u16) {
+        self.ep[ep] = (self.ep[ep] & !EP_STAT_RX) | ((stat & 3) << 12);
+    }
+
+    fn set_stat_tx(&mut self, ep: usize, stat: u16) {
+        self.ep[ep] = (self.ep[ep] & !EP_STAT_TX) | ((stat & 3) << 4);
+    }
+}
+
+fn merge_ep(old: u16, written: u16) -> u16 {
+    let mut next = old;
+    next = (next & !EP_RW) | (written & EP_RW);
+    // rc_w0: writing 0 clears CTR bits; writing 1 leaves them.
+    next &= written | !EP_RC_W0;
+    // toggle-on-1
+    next ^= written & EP_TOGGLE;
+    // SETUP is read-only
+    (next & !EP_SETUP) | (old & EP_SETUP)
+}
+
+fn packet_for(step: Step, config_value: u8, comm_if: u8) -> [u8; 8] {
+    let (bm, req, value, index, length) = match step {
+        Step::DevDesc(len) => (0x80, GET_DESCRIPTOR, DEV_DESC, 0, len),
+        Step::SetAddr => (0x00, SET_ADDRESS, 7, 0, 0),
+        Step::CfgDesc(len) => (0x80, GET_DESCRIPTOR, CFG_DESC, 0, len),
+        Step::SetCfg => (0x00, SET_CONFIGURATION, u16::from(config_value), 0, 0),
+        Step::LineCoding => (0x21, SET_LINE_CODING, 0, u16::from(comm_if), 7),
+        Step::LineState => (0x21, SET_CONTROL_LINE, 0x0003, u16::from(comm_if), 0),
+    };
+    let mut raw = [0u8; 8];
+    raw[0] = bm;
+    raw[1] = req;
+    raw[2..4].copy_from_slice(&value.to_le_bytes());
+    raw[4..6].copy_from_slice(&index.to_le_bytes());
+    raw[6..8].copy_from_slice(&length.to_le_bytes());
+    raw
+}
+
+fn line_coding_or_empty(step: Option<Step>) -> Vec<u8> {
+    if matches!(step, Some(Step::LineCoding)) {
+        let mut raw = vec![0u8; 7];
+        raw[..4].copy_from_slice(&115_200u32.to_le_bytes());
+        raw[6] = 8;
+        raw
+    } else {
+        Vec::new()
+    }
+}
+
+fn aligned(offset: u32, size: u32, limit: u32) -> Option<u32> {
+    if size != 1 && size != 2 && size != 4 {
+        return None;
+    }
+    if offset.checked_add(size)? > limit {
+        return None;
+    }
+    let word = offset & !3;
+    if offset + size > word + 4 {
+        return None;
+    }
+    Some(word)
+}
+
+fn mask(size: u32) -> u32 {
+    if size >= 4 {
+        0xFFFF_FFFF
+    } else {
+        (1u32 << (8 * size)) - 1
+    }
+}
+
+fn extract(word: u32, offset: u32, size: u32, word_off: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    (word >> shift) & mask(size)
+}
+
+fn insert(word: u32, offset: u32, size: u32, word_off: u32, value: u32) -> u32 {
+    let shift = 8 * (offset - word_off);
+    let field = mask(size) << shift;
+    (word & !field) | ((value & mask(size)) << shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packed() -> UsbFs {
+        UsbFs::new(USB_FS_BASE, USB_FS_WINDOW, 31, true, 0)
+    }
+
+    fn strided() -> UsbFs {
+        UsbFs::new(USB_FS_BASE, USB_FS_WINDOW, 20, false, 0)
+    }
+
+    fn wr(usb: &mut UsbFs, off: u32, value: u32) {
+        assert!(usb.write(off, 2, value));
+    }
+
+    fn rd(usb: &mut UsbFs, off: u32) -> u32 {
+        usb.read(off, 2).unwrap()
+    }
+
+    fn pma_wr16(usb: &mut UsbFs, pma_off: u32, value: u16) {
+        let ahb = if usb.packed { pma_off } else { pma_off * 2 };
+        assert!(usb.write(USB_FS_WINDOW + ahb, 2, u32::from(value)));
+    }
+
+    fn pma_rd16(usb: &mut UsbFs, pma_off: u32) -> u16 {
+        let ahb = if usb.packed { pma_off } else { pma_off * 2 };
+        usb.read(USB_FS_WINDOW + ahb, 2).unwrap() as u16
+    }
+
+    fn pma_write_bytes(usb: &mut UsbFs, pma_off: u32, data: &[u8]) {
+        for (i, byte) in data.iter().enumerate() {
+            let off = pma_off + i as u32;
+            let ahb = if usb.packed { off } else { (off & !1) * 2 + (off & 1) };
+            assert!(usb.write(USB_FS_WINDOW + ahb, 1, u32::from(*byte)));
+        }
+    }
+
+    fn pma_read_bytes(usb: &mut UsbFs, pma_off: u32, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                let off = pma_off + i as u32;
+                let ahb = if usb.packed { off } else { (off & !1) * 2 + (off & 1) };
+                usb.read(USB_FS_WINDOW + ahb, 1).unwrap() as u8
+            })
+            .collect()
+    }
+
+    fn set_stat_rx(usb: &mut UsbFs, ep: u32, want: u16) {
+        let cur = (rd(usb, ep * 4) as u16 & EP_STAT_RX) >> 12;
+        let toggle = cur ^ want;
+        let mut value = rd(usb, ep * 4) as u16;
+        value |= EP_CTR_RX | EP_CTR_TX;
+        value = (value & !EP_STAT_RX) | (toggle << 12);
+        wr(usb, ep * 4, u32::from(value));
+    }
+
+    fn set_stat_tx(usb: &mut UsbFs, ep: u32, want: u16) {
+        let cur = (rd(usb, ep * 4) as u16 & EP_STAT_TX) >> 4;
+        let toggle = cur ^ want;
+        let mut value = rd(usb, ep * 4) as u16;
+        value |= EP_CTR_RX | EP_CTR_TX;
+        value = (value & !EP_STAT_TX) | (toggle << 4);
+        wr(usb, ep * 4, u32::from(value));
+    }
+
+    fn clear_ctr_rx(usb: &mut UsbFs, ep: u32) {
+        let mut value = rd(usb, ep * 4) as u16;
+        value &= !EP_CTR_RX;
+        value |= EP_CTR_TX;
+        value &= !(EP_TOGGLE);
+        wr(usb, ep * 4, u32::from(value));
+    }
+
+    fn clear_ctr_tx(usb: &mut UsbFs, ep: u32) {
+        let mut value = rd(usb, ep * 4) as u16;
+        value &= !EP_CTR_TX;
+        value |= EP_CTR_RX;
+        value &= !EP_TOGGLE;
+        wr(usb, ep * 4, u32::from(value));
+    }
+
+    fn arm_ep0(usb: &mut UsbFs) {
+        wr(usb, BTABLE, 0);
+        pma_wr16(usb, 0, 0x40); // ADDR_TX
+        pma_wr16(usb, 2, 0);
+        pma_wr16(usb, 4, 0x80); // ADDR_RX
+        pma_wr16(usb, 6, (1 << 10) | 64); // COUNT_RX, 64-byte block
+        wr(usb, DADDR, u32::from(DADDR_EF));
+        set_stat_rx(usb, 0, STAT_VALID);
+        set_stat_tx(usb, 0, STAT_NAK);
+    }
+
+    fn attach(usb: &mut UsbFs) {
+        wr(usb, CNTR, u32::from(CNTR_CTRM | CNTR_RESETM));
+        if usb.packed {
+            wr(usb, BCDR, u32::from(BCDR_DPPU));
+        }
+        usb.tick(0);
+    }
+
+    fn reply_in(usb: &mut UsbFs, data: &[u8]) {
+        pma_write_bytes(usb, 0x40, data);
+        pma_wr16(usb, 2, data.len() as u16);
+        clear_ctr_rx(usb, 0);
+        set_stat_tx(usb, 0, STAT_VALID);
+        usb.tick(0);
+        clear_ctr_tx(usb, 0);
+        set_stat_rx(usb, 0, STAT_VALID);
+        usb.tick(0);
+    }
+
+    fn ack_out(usb: &mut UsbFs) {
+        clear_ctr_rx(usb, 0);
+        set_stat_tx(usb, 0, STAT_VALID);
+        pma_wr16(usb, 2, 0);
+        usb.tick(0);
+        clear_ctr_tx(usb, 0);
+        set_stat_rx(usb, 0, STAT_VALID);
+        usb.tick(0);
+    }
+
+    fn device_desc() -> Vec<u8> {
+        let mut d = vec![0u8; 18];
+        d[0] = 18;
+        d[1] = 1;
+        d[2] = 0x00;
+        d[3] = 0x02;
+        d[7] = 64;
+        d
+    }
+
+    fn config_desc(cdc: bool) -> Vec<u8> {
+        if cdc {
+            let mut d = vec![
+                9, 2, 9 + 9 + 9 + 7 + 7, 0, 2, 1, 0, 0x80, 50, // config
+                9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0, // comm
+                9, 4, 1, 0, 2, 0x0A, 0, 0, 0, // data
+                7, 5, 0x81, 0x02, 64, 0, 0, // bulk in
+                7, 5, 0x01, 0x02, 64, 0, 0, // bulk out
+            ];
+            let total = d.len() as u16;
+            d[2] = total as u8;
+            d[3] = (total >> 8) as u8;
+            d
+        } else {
+            let mut d = vec![
+                9, 2, 9 + 9 + 7, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 0xFF, 0, 0, 0, 7, 5, 0x02,
+                0x02, 64, 0, 0,
+            ];
+            let total = d.len() as u16;
+            d[2] = total as u8;
+            d[3] = (total >> 8) as u8;
+            d
+        }
+    }
+
+    fn handle_setup(usb: &mut UsbFs, cdc: bool) {
+        let setup = pma_read_bytes(usb, 0x80, 8);
+        let req = setup[1];
+        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+        match req {
+            GET_DESCRIPTOR => {
+                let data = if setup[3] == 1 {
+                    device_desc()
+                } else {
+                    config_desc(cdc)
+                };
+                let n = data.len().min(length);
+                reply_in(usb, &data[..n]);
+            }
+            SET_ADDRESS | SET_CONFIGURATION | SET_CONTROL_LINE => ack_out(usb),
+            SET_LINE_CODING => {
+                clear_ctr_rx(usb, 0);
+                set_stat_rx(usb, 0, STAT_VALID);
+                usb.tick(0);
+                ack_out(usb);
+            }
+            _ => ack_out(usb),
+        }
+    }
+
+    fn enumerate(usb: &mut UsbFs, cdc: bool) {
+        attach(usb);
+        assert_ne!(rd(usb, ISTR) & u32::from(ISTR_RESET), 0);
+        wr(usb, ISTR, 0);
+        arm_ep0(usb);
+        usb.tick(0);
+        for _ in 0..16 {
+            if usb.ready() {
+                break;
+            }
+            if rd(usb, ISTR) & u32::from(ISTR_CTR) != 0 {
+                handle_setup(usb, cdc);
+            } else {
+                usb.tick(1);
+            }
+        }
+        assert!(usb.ready(), "enumeration did not complete");
+    }
+
+    #[test]
+    fn packed_and_strided_pma_round_trip_bdt_fields() {
+        for mut usb in [packed(), strided()] {
+            pma_wr16(&mut usb, 0, 0x40);
+            pma_wr16(&mut usb, 2, 0x12);
+            pma_wr16(&mut usb, 4, 0x80);
+            pma_wr16(&mut usb, 6, 0x20);
+            assert_eq!(pma_rd16(&mut usb, 0), 0x40);
+            assert_eq!(pma_rd16(&mut usb, 2), 0x12);
+            assert_eq!(pma_rd16(&mut usb, 4), 0x80);
+            assert_eq!(pma_rd16(&mut usb, 6), 0x20);
+            pma_write_bytes(&mut usb, 0x40, &[1, 2, 3, 4]);
+            assert_eq!(pma_read_bytes(&mut usb, 0x40, 4), vec![1, 2, 3, 4]);
+            if !usb.packed {
+                assert_eq!(usb.read(USB_FS_WINDOW + 2, 1), Some(0), "unused half reads as 0");
+                assert_eq!(usb.read(USB_FS_WINDOW, 4), Some(0x40));
+            }
+        }
+    }
+
+    #[test]
+    fn epnr_toggle_and_rc_w0_match_the_device_contract() {
+        let mut usb = packed();
+        wr(&mut usb, 0, 0);
+        // STAT_RX DISABLED -> VALID toggles both bits.
+        wr(&mut usb, 0, u32::from(EP_CTR_RX | EP_CTR_TX | EP_STAT_RX));
+        assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_RX) >> 12, STAT_VALID);
+        // CTR_RX stays set when software writes 1.
+        usb.ep[0] |= EP_CTR_RX;
+        wr(&mut usb, 0, u32::from(EP_CTR_RX | EP_CTR_TX));
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+        // Writing 0 clears CTR_RX.
+        wr(&mut usb, 0, u32::from(EP_CTR_TX));
+        assert_eq!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+        usb.ep[0] |= EP_SETUP;
+        wr(&mut usb, 0, u32::from(EP_CTR_RX | EP_CTR_TX | EP_SETUP));
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_SETUP, 0, "SETUP is read-only");
+        wr(&mut usb, 0, u32::from(EP_CTR_RX | EP_CTR_TX | 0x5));
+        assert_eq!(rd(&mut usb, 0) as u16 & EP_EA, 0x5);
+    }
+
+    #[test]
+    fn istr_status_bits_clear_only_when_written_zero() {
+        let mut usb = packed();
+        usb.istr = ISTR_RESET | ISTR_SOF;
+        wr(&mut usb, ISTR, u32::from(ISTR_RESET | ISTR_SOF));
+        assert_eq!(rd(&mut usb, ISTR) as u16 & (ISTR_RESET | ISTR_SOF), ISTR_RESET | ISTR_SOF);
+        wr(&mut usb, ISTR, u32::from(ISTR_SOF));
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_RESET, 0);
+        assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_SOF, 0);
+    }
+
+    #[test]
+    fn cdc_and_vendor_bulk_enumeration_then_out_payload() {
+        for packed_layout in [true, false] {
+            for cdc in [true, false] {
+                let mut usb = if packed_layout { packed() } else { strided() };
+                enumerate(&mut usb, cdc);
+                let out = usb.out_ep.expect("OUT endpoint");
+                assert_eq!(out, if cdc { 1 } else { 2 });
+                wr(&mut usb, BTABLE, 0);
+                let bdt = u32::from(out) * 8;
+                pma_wr16(&mut usb, bdt + 4, 0xC0);
+                pma_wr16(&mut usb, bdt + 6, (1 << 10) | 64);
+                set_stat_rx(&mut usb, u32::from(out), STAT_VALID);
+                assert!(usb.push_out(b"fuzz"));
+                usb.tick(0);
+                assert_ne!(rd(&mut usb, u32::from(out) * 4) as u16 & EP_CTR_RX, 0);
+                assert_eq!(pma_rd16(&mut usb, bdt + 6) & 0x3FF, 4);
+                assert_eq!(pma_read_bytes(&mut usb, 0xC0, 4), b"fuzz");
+                assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_CTR, 0);
+                assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_DIR, 0);
+                assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_EP_ID, u16::from(out));
+                assert!(usb.irq_asserted());
+            }
+        }
+    }
+}

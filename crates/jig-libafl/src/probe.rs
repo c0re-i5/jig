@@ -243,7 +243,7 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && has_printable_uart_tx(&uarts) {
+        } else if !inspect.has_usb_otg_fs && !inspect.has_usb_fs && has_printable_uart_tx(&uarts) {
             let latest_tx = uarts
                 .values()
                 .filter(|u| uart_has_printable_banner(u))
@@ -255,6 +255,7 @@ pub fn run_probe(
                 break;
             }
         } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
             && !has_printable_uart_tx(&uarts)
             && !rx_uarts_seen.is_empty()
         {
@@ -268,6 +269,7 @@ pub fn run_probe(
                 break;
             }
         } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
             && !has_printable_uart_tx(&uarts)
             && rx_uarts_seen.is_empty()
             && !spi_seen.is_empty()
@@ -1139,6 +1141,7 @@ mod tests {
             peripherals: Vec::new(),
             suggested_chip: Some("stm32l4".to_string()),
             has_usb_otg_fs: false,
+            has_usb_fs: false,
         };
         let mut report = ProbeReport {
             inspect,

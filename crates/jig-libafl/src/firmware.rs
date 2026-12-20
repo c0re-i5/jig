@@ -70,6 +70,7 @@ pub struct InspectReport {
     pub peripherals: Vec<PeripheralHit>,
     pub suggested_chip: Option<String>,
     pub has_usb_otg_fs: bool,
+    pub has_usb_fs: bool,
 }
 
 /// Infer a page-aligned STM32 flash load base for a raw `.bin` whose vector
@@ -476,6 +477,11 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
     );
     let family = chip_family(suggested_chip.as_deref());
     let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
+    let has_usb_fs = counts.contains_key(&0x4000_5C00)
+        && matches!(
+            family,
+            ChipFamily::F0 | ChipFamily::F1 | ChipFamily::F3 | ChipFamily::L4 | ChipFamily::Wb
+        );
 
     let mut peripherals: Vec<PeripheralHit> = counts
         .into_iter()
@@ -497,6 +503,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         peripherals,
         suggested_chip,
         has_usb_otg_fs,
+        has_usb_fs,
     })
 }
 
@@ -1182,8 +1189,12 @@ fn label_wb_wl(base: u32) -> Option<&'static str> {
         0x4000_0000 => Some("TIM2"),
         0x4000_0400 => Some("TIM3"),
         0x4000_2800 => Some("RTC"),
+        0x4000_3800 => Some("SPI2"),
         0x4000_4400 => Some("USART2"),
+        0x4000_5C00 => Some("USB"),
+        0x4000_6000 => Some("USB_PMA"),
         0x4000_8000 => Some("LPUART1"),
+        0x4001_3000 => Some("SPI1"),
         0x4001_3800 => Some("USART1"),
         0x4800_0000 => Some("GPIOA"),
         0x4800_0400 => Some("GPIOB"),
@@ -1199,7 +1210,11 @@ fn label_f0_f3(base: u32) -> Option<&'static str> {
     match base {
         0x4000_0000 => Some("TIM2"),
         0x4000_0400 => Some("TIM3"),
+        0x4000_3800 => Some("SPI2"),
         0x4000_4400 => Some("USART2"),
+        0x4000_5C00 => Some("USB"),
+        0x4000_6000 => Some("USB_PMA"),
+        0x4001_3000 => Some("SPI1"),
         0x4001_3800 => Some("USART1"),
         0x4002_1000 => Some("RCC"),
         0x4002_2000 => Some("FLASH"),
@@ -1219,11 +1234,15 @@ fn label_l4(base: u32) -> Option<&'static str> {
         0x4000_4400 => Some("USART2"),
         0x4000_4800 => Some("USART3"),
         0x4000_4C00 => Some("UART4"),
+        0x4000_3800 => Some("SPI2"),
         0x4000_5000 => Some("UART5"),
+        0x4000_5C00 => Some("USB"),
+        0x4000_6000 => Some("USB_PMA"),
         0x4000_7000 => Some("PWR"),
         0x4000_8000 => Some("LPUART1"),
         0x4001_0000 => Some("SYSCFG"),
         0x4001_0400 => Some("EXTI"),
+        0x4001_3000 => Some("SPI1"),
         0x4001_3800 => Some("USART1"),
         0x4002_1000 => Some("RCC"),
         0x4002_2000 => Some("FLASH"),
@@ -1327,6 +1346,8 @@ pub fn label_peripheral(base: u32, is_f1: bool) -> Option<&'static str> {
             0x4000_4800 => Some("USART3"),
             0x4000_5400 => Some("I2C1"),
             0x4000_5800 => Some("I2C2"),
+            0x4000_5C00 => Some("USB"),
+            0x4000_6000 => Some("USB_PMA"),
             0x4000_7000 => Some("PWR"),
             0x4000_7400 => Some("DAC"),
             0x4001_0000 => Some("AFIO"),
@@ -1439,6 +1460,7 @@ pub fn format_inspect_text(report: &InspectReport) -> String {
         report.suggested_chip.as_deref().unwrap_or("unknown")
     );
     let _ = writeln!(out, "usb_otg_fs: {}", report.has_usb_otg_fs);
+    let _ = writeln!(out, "usb_fs: {}", report.has_usb_fs);
     let _ = writeln!(
         out,
         "peripherals ({} unique 1 KiB windows):",
@@ -1504,6 +1526,7 @@ pub fn format_inspect_json(report: &InspectReport) -> String {
         }
     }
     let _ = writeln!(out, "  \"usb_otg_fs\": {},", report.has_usb_otg_fs);
+    let _ = writeln!(out, "  \"usb_fs\": {},", report.has_usb_fs);
     out.push_str("  \"peripherals\": [");
     for (i, hit) in report.peripherals.iter().take(32).enumerate() {
         if i > 0 {
@@ -1588,6 +1611,13 @@ pub fn generate_init_yaml(
         let _ = writeln!(
             out,
             "  - {{name: usb_cdc, kind: usb_cdc, peripheral: otg_fs}}"
+        );
+    } else if report.has_usb_fs && (include_usb_cdc || report.has_usb_fs) {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "devices:");
+        let _ = writeln!(
+            out,
+            "  - {{name: usb_cdc, kind: usb_cdc, peripheral: usb}}"
         );
     }
     let _ = writeln!(out);

@@ -13,6 +13,11 @@ use super::{JigAdcF4State, JigCell, JigI2cState, JigSpiState};
 const SPI_RXNE: u32 = 1 << 0;
 const SPI_TXE: u32 = 1 << 1;
 const SPI_BSY: u32 = 1 << 7;
+/// `SPI_SR.FRLVL` occupies bits 10:9. `01` means one quarter of the RX FIFO.
+const SPI_FRLVL_QUARTER: u32 = 0b01 << 9;
+const SPI_FRLVL_MASK: u32 = 0b11 << 9;
+/// `SPI_SR.FTLVL` occupies bits 12:11. Empty is `00`.
+const SPI_FTLVL_MASK: u32 = 0b11 << 11;
 
 const I2C_SB: u32 = 1 << 0;
 const I2C_ADDR: u32 = 1 << 1;
@@ -505,10 +510,13 @@ impl Handshake {
 fn spi_read(cells: &BTreeMap<u32, u32>, spi: &mut SpiBody, word: u32, stored: u32) -> u32 {
     if word == 0x08 {
         // TXE stays set. RXNE and BSY are forced, then RXNE is added after a DR write.
-        let status = SPI_RXNE | SPI_TXE | SPI_BSY;
+        // FTLVL stays empty while TXE is set. FRLVL reports a quarter-full RX
+        // FIFO once a byte is waiting, so 8-bit polls of SR+1 observe the same
+        // handshake as a 16-bit or 32-bit SR read.
+        let status = SPI_RXNE | SPI_TXE | SPI_BSY | SPI_FRLVL_MASK | SPI_FTLVL_MASK;
         let mut value = (stored & !status) | SPI_TXE;
         if cells.contains_key(&0x0C) && spi.rx_pending {
-            value |= SPI_RXNE;
+            value |= SPI_RXNE | SPI_FRLVL_QUARTER;
         }
         return value;
     }
