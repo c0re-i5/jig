@@ -146,7 +146,7 @@ fn l4_pmc_and_gclk_ready_bits_release_clock_polls() {
             0x0800_0000u32,
             0x4002_1000u32,
             1 << 8,
-            1 << 9,
+            1 << 10,
             "cortex-m4f",
         ),
         (
@@ -165,6 +165,14 @@ fn l4_pmc_and_gclk_ready_bits_release_clock_polls() {
             1 << 0,
             "cortex-m0",
         ),
+        (
+            "samr21",
+            0x0000_0000,
+            0x4000_0C00,
+            1 << 0,
+            1 << 0,
+            "cortex-m0",
+        ),
     ];
     for (chip, base, periph, enable, ready, cpu) in cases {
         let dir = work_dir(chip);
@@ -172,6 +180,8 @@ fn l4_pmc_and_gclk_ready_bits_release_clock_polls() {
             sam3x_pmc_poll(base)
         } else if chip == "samd21" {
             samd_sysctrl_poll(base)
+        } else if chip == "samr21" {
+            samd_gclk_swrst_poll(base)
         } else {
             poll_image(base, periph, enable, ready)
         };
@@ -213,6 +223,30 @@ fn sam3x_pmc_poll(base: u32) -> Vec<u8> {
 
 fn samd_sysctrl_poll(base: u32) -> Vec<u8> {
     sam_poll_two(base, 0x4000_0810, 1 << 1, 0x4000_080C, 1 << 0)
+}
+
+fn samd_gclk_swrst_poll(base: u32) -> Vec<u8> {
+    let handler = base + 0x11;
+    let mut image = vec![0u8; 0x40];
+    image[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&handler.to_le_bytes());
+    // ldr r0, [pc, #20] -> GCLK CTRL @ 0x28
+    image[0x10] = 0x05;
+    image[0x11] = 0x48;
+    image[0x12] = 0x01;
+    image[0x13] = 0x21; // movs r1, #1  (CTRL.SWRST)
+    image[0x14] = 0x01;
+    image[0x15] = 0x70; // strb r1, [r0]
+    image[0x16] = 0x01;
+    image[0x17] = 0x78; // ldrb r1, [r0]
+    image[0x18] = 0x01;
+    image[0x19] = 0x29; // cmp r1, #1
+    image[0x1A] = 0xFC;
+    image[0x1B] = 0xD0; // beq poll
+    image[0x1C] = 0x00;
+    image[0x1D] = 0xBE;
+    image[0x28..0x2C].copy_from_slice(&0x4000_0C00u32.to_le_bytes());
+    image
 }
 
 fn sam_poll_two(base: u32, ctrl: u32, enable: u32, status: u32, ready: u32) -> Vec<u8> {

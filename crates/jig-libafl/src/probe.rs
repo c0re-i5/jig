@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::campaign::Campaign;
 use crate::config::{parse_config, MachineConfig};
-use crate::firmware::{generate_init_yaml, inspect_firmware, label_peripheral, InspectReport};
+use crate::firmware::{generate_init_yaml, inspect_firmware, label_for_chip, InspectReport};
 
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 30_000_000;
 /// Idle window written into a ready probe YAML. Override with `--idle-instructions`.
@@ -369,7 +369,6 @@ fn escape_json(text: &str) -> String {
 }
 
 pub fn format_probe_text(report: &ProbeReport) -> String {
-    let is_f1 = report.chip.starts_with("stm32f1") || report.chip.starts_with("gd32f1");
     let mut out = String::new();
     let _ = writeln!(out, "format: {}", report.inspect.format.as_str());
     let _ = writeln!(out, "chip: {}", report.chip);
@@ -472,7 +471,7 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
         for (addr, hits) in &report.polled_mmio {
             let base = addr & !0x3FF;
             let off = addr & 0x3FF;
-            match label_peripheral(base, is_f1) {
+            match label_for_chip(&report.chip, base) {
                 Some(label) => {
                     let _ = writeln!(out, "  {addr:#010x}  {hits} reads  ({label}+{off:#x})");
                 }
@@ -905,5 +904,47 @@ mod tests {
             parsed.fuzz.as_ref().unwrap().exec_idle,
             Some(DEFAULT_IDLE_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn probe_stall_labels_follow_the_chip_profile() {
+        let inspect = InspectReport {
+            format: crate::firmware::FirmwareFormat::RawBin,
+            base: 0x0800_0000,
+            size: 16,
+            segments: vec![(0x0800_0000, 0x0800_0010)],
+            entry: None,
+            vector: None,
+            peripherals: Vec::new(),
+            suggested_chip: Some("stm32l4".to_string()),
+            has_usb_otg_fs: false,
+        };
+        let mut report = ProbeReport {
+            inspect,
+            chip: "stm32l4".to_string(),
+            status: "stalled".to_string(),
+            total_instructions: 12,
+            wall_ms: 1.0,
+            active_channel: None,
+            uart_activity: Vec::new(),
+            recommended_checkpoint: None,
+            recommended_idle: 0,
+            fault_detail: None,
+            fault_pc: None,
+            fallbacks: Vec::new(),
+            hot_pcs: Vec::new(),
+            polled_mmio: vec![(0x4002_1000, 9)],
+        };
+        let text = format_probe_text(&report);
+        assert!(text.contains("(RCC+0x0)"), "{text}");
+        assert!(!text.contains("GPIOE"), "{text}");
+
+        report.chip = "samd21".to_string();
+        report.inspect.base = 0;
+        report.inspect.suggested_chip = Some("samd21".to_string());
+        report.polled_mmio = vec![(0x4000_0C00, 7)];
+        let text = format_probe_text(&report);
+        assert!(text.contains("(GCLK+0x0)"), "{text}");
+        assert!(!text.contains("TIM5"), "{text}");
     }
 }
