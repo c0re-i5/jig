@@ -329,6 +329,8 @@ struct F4Block {
     key_stage: u8,
     idcode: u32,
     pending_erase: Option<(u32, u32)>,
+    /// 0: F4 KEYR+0x04/CR+0x10/LOCK31, 1: F1/F0/F3 LOCK7, 2: L4/WB/WL KEYR+0x08/CR+0x14.
+    flash_layout: u32,
 }
 
 /// Sticky register file for an unmodeled window (`stm32_mmio`).
@@ -397,6 +399,39 @@ pub const F4_DBGMCU: u32 = 10;
 
 /// Sentinel cell that carries FLASH KEYR stage through a snapshot.
 const F4_KEY_STAGE: u32 = 0xFFFF_FFF0;
+const COUNTER_POLL_THRESHOLD: u32 = 8;
+
+fn flash_lock_bits(layout: u32) -> (u32, u32) {
+    match layout {
+        1 => (0x10, 7),
+        2 => (0x14, 31),
+        _ => (0x10, 31),
+    }
+}
+
+fn flash_key_off(layout: u32) -> u32 {
+    if layout == 2 {
+        0x08
+    } else {
+        0x04
+    }
+}
+
+fn flash_sr_off(layout: u32) -> u32 {
+    if layout == 2 {
+        0x10
+    } else {
+        0x0C
+    }
+}
+
+fn flash_cr_off(layout: u32) -> u32 {
+    if layout == 2 {
+        0x14
+    } else {
+        0x10
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FpuState {
@@ -660,6 +695,8 @@ pub struct Engine {
     soft_reset_pending: bool,
     flash_pending_erase: Option<(u32, u32)>,
     flash_skip_erase_pc: Option<u32>,
+    counter_poll_addr: u32,
+    counter_polls: u32,
 }
 
 impl Engine {
@@ -818,6 +855,8 @@ impl Engine {
             soft_reset_pending: false,
             flash_pending_erase: None,
             flash_skip_erase_pc: None,
+            counter_poll_addr: 0,
+            counter_polls: 0,
         }
     }
 
@@ -862,7 +901,7 @@ impl Engine {
     }
 
     pub fn add_ram(&mut self, base: u32, size: u32) -> Option<usize> {
-        if self.rams.len() >= 4 || size == 0 {
+        if self.rams.len() >= 8 || size == 0 {
             return None;
         }
         let ngranules = ((size + GRANULE - 1) / GRANULE) as usize;
@@ -1084,6 +1123,7 @@ impl Engine {
             key_stage: 0,
             idcode,
             pending_erase: None,
+            flash_layout: 0,
         };
         block.reset();
         let index = self.devs.len();
@@ -1132,6 +1172,15 @@ impl Engine {
         Some((start as u32, (end - start) as u32))
     }
 
+    pub fn set_flash_layout(&mut self, index: usize, layout: u32) {
+        if let Some(Dev::F4(block)) = self.devs.get_mut(index) {
+            if block.kind == F4_FLASH {
+                block.flash_layout = layout;
+                block.reset();
+            }
+        }
+    }
+
     /// True when a flash controller is unlocked (LOCK == 0).
     pub fn flash_unlocked(&self) -> bool {
         self.devs.iter().any(|dev| {
@@ -1141,7 +1190,8 @@ impl Engine {
             if block.kind != F4_FLASH {
                 return false;
             }
-            (block.word_value(0x10) & (1 << 31)) == 0
+            let (cr_off, lock_bit) = flash_lock_bits(block.flash_layout);
+            (block.word_value(cr_off) & (1 << lock_bit)) == 0
         })
     }
 
@@ -1154,8 +1204,9 @@ impl Engine {
             if block.kind != F4_FLASH {
                 return false;
             }
-            let cr = block.word_value(0x10);
-            (cr & (1 << 31)) == 0 && (cr & 1) != 0
+            let (cr_off, lock_bit) = flash_lock_bits(block.flash_layout);
+            let cr = block.word_value(cr_off);
+            (cr & (1 << lock_bit)) == 0 && (cr & 1) != 0
         })
     }
 
@@ -1906,6 +1957,8 @@ impl Engine {
         self.disarm_step();
         self.reset_link_clocks();
         self.stacks_need_align = true;
+        self.counter_polls = 0;
+        self.counter_poll_addr = 0;
         self.refresh_clock_live();
     }
 
@@ -3771,6 +3824,7 @@ impl Engine {
         if self.delegate {
             return None;
         }
+        self.note_counter_poll(addr);
         // Bit-band aliases of these windows stay on the Python poll path.
         // A direct access is answered here, including the ready-bit satisfier.
         if !self.in_bitband(addr) {
@@ -3784,6 +3838,108 @@ impl Engine {
         self.dev_read(addr, size)
     }
 
+    fn note_counter_poll(&mut self, addr: u32) {
+        if self.counter_io_addr(addr) {
+            self.counter_polls = 0;
+            self.counter_poll_addr = 0;
+            return;
+        }
+        let Some(key) = self.counter_poll_key(addr) else {
+            return;
+        };
+        if self.counter_poll_addr == key {
+            self.counter_polls = self.counter_polls.saturating_add(1);
+        } else {
+            self.counter_poll_addr = key;
+            self.counter_polls = 1;
+        }
+        if self.counter_polls > COUNTER_POLL_THRESHOLD {
+            self.fast_forward_counter(key);
+        }
+    }
+
+    fn counter_io_addr(&self, addr: u32) -> bool {
+        let Some(index) = self.find_dev(addr) else {
+            return false;
+        };
+        matches!(
+            self.devs[index],
+            Dev::Usart(_) | Dev::Bus(_) | Dev::Usb(_)
+        )
+    }
+
+    fn counter_timer_alarm_write(&self, addr: u32) -> bool {
+        let Some(index) = self.find_dev(addr) else {
+            return false;
+        };
+        let Dev::Tim(tim) = &self.devs[index] else {
+            return false;
+        };
+        let offset = addr.wrapping_sub(tim.base);
+        offset == 0x0C || (0x34..=0x40).contains(&offset)
+    }
+
+    fn counter_poll_key(&self, addr: u32) -> Option<u32> {
+        if addr == 0xE000_E010 || addr == 0xE000_E018 {
+            return Some(0xE000_E010);
+        }
+        let index = self.find_dev(addr)?;
+        let Dev::Tim(tim) = &self.devs[index] else {
+            return None;
+        };
+        if addr.wrapping_sub(tim.base) == 0x24 && tim.cells.get(0) & 1 != 0 {
+            Some(tim.base + 0x24)
+        } else {
+            None
+        }
+    }
+
+    fn fast_forward_counter(&mut self, key: u32) {
+        let shift = (self.counter_polls - COUNTER_POLL_THRESHOLD).min(12);
+        let ticks = 1u32 << shift;
+        if key == 0xE000_E010 {
+            if let Some(index) = self.systick_index {
+                self.systick_chunk(index, ticks);
+            }
+            return;
+        }
+        let Some(index) = self.find_dev(key) else {
+            return;
+        };
+        let (cpu_hz, tim_hz, div, ticks) = {
+            let Dev::Tim(tim) = &self.devs[index] else {
+                return;
+            };
+            let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
+            let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
+            let mut ticks = ticks;
+            let dier = tim.cells.get(0x0C);
+            let cnt = tim.cells.get(0x24);
+            for channel in 0..4 {
+                if dier & (1 << (channel + 1)) == 0 {
+                    continue;
+                }
+                let ccr = tim.ccr[channel];
+                if ccr > cnt {
+                    ticks = ticks.min(ccr - cnt);
+                } else {
+                    ticks = 0;
+                }
+            }
+            (cpu_hz.max(1), tim_hz.max(1), div.max(1), ticks)
+        };
+        if ticks == 0 {
+            return;
+        }
+        let cycles = ((ticks as u64)
+            .saturating_mul(cpu_hz as u64)
+            .saturating_mul(div as u64)
+            / tim_hz as u64)
+            .max(1)
+            .min(u32::MAX as u64) as u32;
+        self.tim_chunk(index, ticks, cycles);
+    }
+
     /// Guest store. False when the access is outside a claimed window.
     pub fn guest_write(&mut self, addr: u32, size: u32, value: u32) -> bool {
         !matches!(self.on_mmio_write(addr, size, value), Effect::Fallback)
@@ -3792,6 +3948,10 @@ impl Engine {
     fn on_mmio_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
         if self.delegate {
             return Effect::Fallback;
+        }
+        if self.counter_io_addr(addr) || self.counter_timer_alarm_write(addr) {
+            self.counter_polls = 0;
+            self.counter_poll_addr = 0;
         }
         if !self.in_bitband(addr) {
             if let Some(index) = self.sticky_at(addr) {
@@ -7561,6 +7721,7 @@ impl Rcc {
             1 => 0x74,
             2 => 0x34,
             3 => 0x94,
+            4 => 0x94,
             _ => 0x24,
         }
     }
@@ -7570,6 +7731,7 @@ impl Rcc {
             1 => matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74),
             2 => matches!(word, 0x00 | 0x08 | 0x34),
             3 => matches!(word, 0x00 | 0x08 | 0x94),
+            4 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x108),
             _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24),
         }
     }
@@ -7640,6 +7802,22 @@ impl Rcc {
                 if word == 0x94 { return follow(stored, &[(0, 1), (8, 9)]); }
                 stored
             }
+            4 => {
+                // 0x58000000 RCC: CR ready bits, CFGR SWS, BDCR LSERDY, EXTCFGR flags.
+                if word == 0 {
+                    return follow(stored, &[(0, 1), (8, 10), (16, 17), (24, 25)]);
+                }
+                if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x90 { return follow(stored, &[(0, 1)]); }
+                if word == 0x108 {
+                    let mut value = stored | (1 << 16) | (1 << 17);
+                    if stored & 0xF == 0 {
+                        value |= 1 << 16;
+                    }
+                    return value;
+                }
+                stored
+            }
             _ => {
                 if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
                 if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
@@ -7654,6 +7832,7 @@ impl Rcc {
             1 => clocks_f4(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
             2 => clocks_l1(self.cells.get(0), self.cells.get(4), self.cells.get(8), self.hse, self.hsi),
             3 => clocks_l4(self.cells.get(0), self.cells.get(8), self.hse, self.hsi),
+            4 => clocks_l4(self.cells.get(0), self.cells.get(8), self.hse, self.hsi),
             _ => clocks_f1(self.cells.get(0), self.cells.get(4), self.hse, self.hsi),
         };
         self.sysclk = clocks.0;
@@ -8219,7 +8398,8 @@ impl F4Block {
     fn reset(&mut self) {
         match self.kind {
             F4_FLASH => {
-                self.cells.insert(0x10, 1 << 31);
+                let (cr_off, lock_bit) = flash_lock_bits(self.flash_layout);
+                self.cells.insert(cr_off, 1 << lock_bit);
             }
             F4_RTC => {
                 self.cells.insert(0x0C, 0x27);
@@ -8240,6 +8420,9 @@ impl F4Block {
     fn modeled(&self, word: u32) -> bool {
         match self.kind {
             F4_PWR => matches!(word, 0x00 | 0x04),
+            F4_FLASH if self.flash_layout == 2 => {
+                matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14)
+            }
             F4_FLASH => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10),
             F4_SYSCFG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x20),
             F4_IWDG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
@@ -8310,8 +8493,8 @@ impl F4Block {
                 }
                 value
             }
-            F4_FLASH if word == 0x04 || word == 0x08 => 0,
-            F4_FLASH if word == 0x0C => stored & !(1 << 16),
+            F4_FLASH if word == flash_key_off(self.flash_layout) || (self.flash_layout != 2 && word == 0x08) || (self.flash_layout == 2 && (word == 0x04 || word == 0x0C)) => 0,
+            F4_FLASH if word == flash_sr_off(self.flash_layout) => stored & !(1 << 16),
             F4_SYSCFG if word == 0x20 => follow(stored, &[(0, 8)]),
             F4_IWDG if word == 0x00 || word == 0x0C => 0,
             F4_RTC if word == 0x0C => {
@@ -8333,40 +8516,50 @@ impl F4Block {
 
     fn transform_write(&mut self, word: u32, old: u32, new: u32) -> u32 {
         match self.kind {
-            F4_FLASH if word == 0x04 => {
+            F4_FLASH if word == flash_key_off(self.flash_layout) => {
                 const KEY1: u32 = 0x4567_0123;
                 const KEY2: u32 = 0xCDEF_89AB;
+                let (cr_off, lock_bit) = flash_lock_bits(self.flash_layout);
                 if self.key_stage == 0 && new == KEY1 {
                     self.key_stage = 1;
                 } else if self.key_stage == 1 && new == KEY2 {
-                    let cr = self.word_value(0x10) & !(1 << 31);
-                    self.cells.insert(0x10, cr);
+                    let cr = self.word_value(cr_off) & !(1 << lock_bit);
+                    self.cells.insert(cr_off, cr);
                     self.key_stage = 0;
                 } else {
                     self.key_stage = 0;
                 }
                 0
             }
-            F4_FLASH if word == 0x0C => old & !new & !(1 << 16),
-            F4_FLASH if word == 0x10 => {
-                const LOCK: u32 = 1 << 31;
-                const STRT: u32 = 1 << 16;
-                const SER: u32 = 1 << 1;
+            F4_FLASH if word == flash_sr_off(self.flash_layout) => old & !new & !(1 << 16),
+            F4_FLASH if word == flash_cr_off(self.flash_layout) => {
+                let (_, lock_bit) = flash_lock_bits(self.flash_layout);
+                let lock = 1 << lock_bit;
+                let strt = if self.flash_layout == 1 { 1 << 6 } else { 1 << 16 };
+                const PER: u32 = 1 << 1;
                 const MER: u32 = 1 << 2;
-                if old & LOCK != 0 {
+                if old & lock != 0 {
                     return old;
                 }
-                if new & LOCK != 0 {
-                    return (new | LOCK) & !STRT;
+                if new & lock != 0 {
+                    return (new | lock) & !strt;
                 }
-                if new & STRT != 0 {
-                    if new & SER != 0 {
-                        let snb = (new >> 3) & 0xF;
-                        self.pending_erase = Some(f4_flash_sector(snb));
+                if new & strt != 0 {
+                    if new & PER != 0 {
+                        if self.flash_layout == 0 {
+                            let snb = (new >> 3) & 0xF;
+                            self.pending_erase = Some(f4_flash_sector(snb));
+                        } else if self.flash_layout == 2 {
+                            let page = (new >> 3) & 0xFF;
+                            self.pending_erase = Some((0x0800_0000 + page * 0x800, 0x800));
+                        } else {
+                            let page = (new >> 3) & 0x7F;
+                            self.pending_erase = Some((0x0800_0000 + page * 0x400, 0x400));
+                        }
                     } else if new & MER != 0 {
                         self.pending_erase = Some((0x0800_0000, u32::MAX));
                     }
-                    return new & !STRT;
+                    return new & !strt;
                 }
                 new
             }
@@ -11625,5 +11818,141 @@ mod tests {
         ));
         eng.clock_chunk(2, 2);
         assert_eq!(eng.ext_pending[37], 0);
+    }
+
+    #[test]
+    fn rcc_5800_follows_ready_sws_bdcr_and_extcfgr() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x5800_0000,
+            size: 0x400,
+            kind: 4,
+            hse: 32_000_000,
+            hsi: 16_000_000,
+        });
+        eng.set_cells(
+            0,
+            &[JigCell {
+                off: 0,
+                val: 0x0000_0003,
+            }],
+        );
+        let cr = eng.on_mmio_read(0x5800_0000, 4).unwrap();
+        assert_ne!(cr & (1 << 1), 0, "MSIRDY");
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0000, 4, cr | (1 << 8) | (1 << 16) | (1 << 24)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x5800_0000, 4).unwrap();
+        assert_ne!(cr & (1 << 10), 0, "HSIRDY");
+        assert_ne!(cr & (1 << 17), 0, "HSERDY");
+        assert_ne!(cr & (1 << 25), 0, "PLLRDY");
+        assert!(matches!(eng.on_mmio_write(0x5800_0008, 4, 1), Effect::Done));
+        assert_eq!((eng.on_mmio_read(0x5800_0008, 4).unwrap() >> 2) & 3, 1);
+        assert!(matches!(
+            eng.on_mmio_write(0x5800_0090, 4, 1 | (1 << 8)),
+            Effect::Done
+        ));
+        let bdcr = eng.on_mmio_read(0x5800_0090, 4).unwrap();
+        assert_ne!(bdcr & (1 << 1), 0, "LSERDY follows LSEON");
+        assert_eq!((bdcr >> 8) & 3, 1, "RTCSEL sticks");
+        let ext = eng.on_mmio_read(0x5800_0108, 4).unwrap();
+        assert_ne!(ext & (1 << 16), 0);
+        assert_ne!(ext & (1 << 17), 0);
+    }
+
+    #[test]
+    fn consecutive_tim_cnt_and_systick_polls_fast_forward() {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32: 1,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.ext_enabled[28] = 1;
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF_FFFF));
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        eng.refresh_clock_live();
+        for _ in 0..4 {
+            assert_eq!(eng.on_mmio_read(0x4000_0024, 4), Some(0));
+        }
+        let mut last = 0;
+        for _ in 0..24 {
+            last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        }
+        assert!(last > 0x40, "delay-loop CNT polls must advance, got {last}");
+
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0034, 4, 0x40));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x03));
+        eng.ext_pending[28] = 0;
+        for _ in 0..24 {
+            last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        }
+        assert!(last <= 0x40, "compare-armed CNT jump must land at CCR, got {last}");
+        assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT reaches CCR1");
+
+        let before = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        for step in 0..16 {
+            assert!(eng.guest_write(0x4000_0034, 4, before.saturating_add(8 + step)));
+            let now = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            assert!(
+                now <= before.saturating_add(1),
+                "alarm rewrite must not fast-forward CNT, before={before} now={now}"
+            );
+        }
+
+        let mut eng = systick_engine();
+        program_systick(&mut eng, 8);
+        eng.clock_chunk(1, 1);
+        for _ in 0..4 {
+            let _ = eng.on_mmio_read(SYST_CVR, 4);
+        }
+        for _ in 0..20 {
+            let _ = eng.on_mmio_read(SYST_CVR, 4);
+        }
+        assert_ne!(
+            eng.on_mmio_read(SYST_CSR, 4).unwrap() & SYST_COUNTFLAG,
+            0,
+            "COUNTFLAG sets on wrap"
+        );
+        assert!(matches!(
+            eng.on_mmio_write(SYST_CSR, 4, 0),
+            Effect::Done
+        ));
+        assert_eq!(
+            eng.on_mmio_read(SYST_CSR, 4).unwrap() & SYST_COUNTFLAG,
+            0,
+            "COUNTFLAG clears on CSR read"
+        );
+        assert!(eng.systick_nvic);
+    }
+
+    #[test]
+    fn f1_flash_layout_unlocks_pg_with_lock_bit_7() {
+        let mut eng = Engine::new();
+        let index = eng.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
+        eng.set_flash_layout(index, 1);
+        assert_ne!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & (1 << 7), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2004, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2004, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & (1 << 7), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2010, 4, 1),
+            Effect::Done
+        ));
+        assert!(eng.flash_programming_active());
+        assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
     }
 }
