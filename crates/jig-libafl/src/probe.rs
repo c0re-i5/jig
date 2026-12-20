@@ -42,6 +42,26 @@ impl Default for ProbeOptions {
     }
 }
 
+/// Per-UART RX telemetry accumulated across probe steps.
+///
+/// Status-register reads that occur only while TX bytes are still being
+/// emitted are TX-wait polls. Genuine RX activity is an RX data-register
+/// read, or a status poll in a step where TX did not increase.
+#[derive(Debug, Clone, Default)]
+struct RxUartTrack {
+    first_insn: u64,
+    rxneie: bool,
+    polls: u32,
+    reads: u32,
+    quiet_tx_polls: u32,
+}
+
+impl RxUartTrack {
+    fn genuine_rx(&self) -> bool {
+        self.reads > 0 || self.quiet_tx_polls > 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UartActivity {
     pub peripheral: String,
@@ -124,7 +144,8 @@ pub fn run_probe(
 
     let mut total_instructions: u64 = 0;
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
-    let mut rx_uarts_seen: BTreeMap<String, (u64, bool, u32, u32)> = BTreeMap::new();
+    let mut rx_uarts_seen: BTreeMap<String, RxUartTrack> = BTreeMap::new();
+    let mut uart_step_prev: BTreeMap<String, (usize, u32)> = BTreeMap::new();
     let mut spi_seen: BTreeMap<String, (u64, u32)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
@@ -156,13 +177,25 @@ pub fn run_probe(
             }
         }
 
-        for (name, rxneie, polls, reads) in campaign.active_rx_uarts() {
-            let entry = rx_uarts_seen
-                .entry(name)
-                .or_insert((total_instructions, rxneie, polls, reads));
-            entry.1 |= rxneie;
-            entry.2 = polls;
-            entry.3 = reads;
+        for (name, receiver, rxneie, polls, reads) in campaign.uart_rx_snapshot() {
+            let tx_bytes = uarts.get(&name).map(|u| u.total_bytes).unwrap_or(0);
+            let (last_tx_bytes, last_polls) = uart_step_prev.get(&name).copied().unwrap_or((0, 0));
+            let tx_delta = tx_bytes.saturating_sub(last_tx_bytes);
+            let polls_delta = polls.saturating_sub(last_polls);
+            uart_step_prev.insert(name.clone(), (tx_bytes, polls));
+            if !receiver || !(rxneie || polls > 0 || reads > 0) {
+                continue;
+            }
+            let entry = rx_uarts_seen.entry(name).or_insert_with(|| RxUartTrack {
+                first_insn: total_instructions,
+                ..RxUartTrack::default()
+            });
+            entry.rxneie |= rxneie;
+            if tx_delta == 0 && polls_delta > 0 {
+                entry.quiet_tx_polls = entry.quiet_tx_polls.saturating_add(polls_delta);
+            }
+            entry.polls = polls;
+            entry.reads = reads;
         }
 
         for (name, xfers) in campaign.active_spi() {
@@ -227,7 +260,7 @@ pub fn run_probe(
         {
             let earliest_rx = rx_uarts_seen
                 .values()
-                .map(|v| v.0)
+                .map(|v| v.first_insn)
                 .min()
                 .unwrap_or(total_instructions);
             if total_instructions.saturating_sub(earliest_rx) >= UART_RX_QUIET_SETTLE {
@@ -262,9 +295,7 @@ pub fn run_probe(
         .iter()
         .filter(|u| uart_has_printable_banner(u))
         .collect();
-    let uart_rx_active = rx_uarts_seen
-        .values()
-        .any(|(_, _, polls, reads)| *polls > 0 || *reads > 0);
+    let uart_rx_active = rx_uarts_seen.values().any(RxUartTrack::genuine_rx);
     let uart_rx_seen = !rx_uarts_seen.is_empty();
     let spi_active = spi_seen.values().any(|(_, xfers)| *xfers > 0);
 
@@ -280,25 +311,23 @@ pub fn run_probe(
             Some(ckpt),
         )
     };
-    let pick_uart_rx = |rx_uarts_seen: BTreeMap<String, (u64, bool, u32, u32)>| {
-        let mut rx_list: Vec<(String, u64, bool, u32, u32)> = rx_uarts_seen
-            .into_iter()
-            .map(|(k, (ins, rxneie, polls, reads))| (k, ins, rxneie, polls, reads))
-            .collect();
+    let pick_uart_rx = |rx_uarts_seen: BTreeMap<String, RxUartTrack>| {
+        let mut rx_list: Vec<(String, RxUartTrack)> = rx_uarts_seen.into_iter().collect();
         rx_list.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.4.cmp(&a.4))
-                .then_with(|| a.1.cmp(&b.1))
+            b.1.rxneie
+                .cmp(&a.1.rxneie)
+                .then_with(|| b.1.polls.cmp(&a.1.polls))
+                .then_with(|| b.1.reads.cmp(&a.1.reads))
+                .then_with(|| a.1.first_insn.cmp(&b.1.first_insn))
         });
-        let (periph, first_rx_insn, rxneie, status_polls, _) = rx_list.remove(0);
-        let ckpt = (first_rx_insn + 500_000).min(total_instructions.max(first_rx_insn));
+        let (periph, track) = rx_list.remove(0);
+        let ckpt = (track.first_insn + 500_000).min(total_instructions.max(track.first_insn));
         (
             Some(ActiveChannel::UartRx {
                 peripheral: periph,
-                first_rx_insn,
-                rxneie,
-                status_polls,
+                first_rx_insn: track.first_insn,
+                rxneie: track.rxneie,
+                status_polls: track.polls,
             }),
             Some(ckpt),
         )
@@ -332,7 +361,7 @@ pub fn run_probe(
                 Some(ckpt),
             )
         } else if uart_rx_active {
-            // Status polls or RX data reads keep the UART fuzz channel.
+            // RX data reads or quiet-TX status polls keep the UART fuzz channel.
             if let Some(top) = printable_uarts.first() {
                 pick_uart(top)
             } else {
@@ -340,7 +369,8 @@ pub fn run_probe(
             }
         } else if let Some(top) = printable_uarts.first() {
             if spi_active {
-                // Idle RX interrupt enable must not hide an active SPI master bus.
+                // TX-wait status polls and idle RX interrupt enable must not
+                // hide an active SPI master bus.
                 pick_spi(spi_seen)
             } else {
                 pick_uart(top)
@@ -1200,9 +1230,6 @@ mod tests {
             let insn = ldr_pc(&img, 1, pool + 12);
             push_u16(&mut img, insn);
             push_u16(&mut img, 0x60E1);
-            if poll_uart_rx {
-                push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
-            }
         }
         let insn = ldr_pc(&img, 5, pool + 4);
         push_u16(&mut img, insn); // r5 = SPI
@@ -1210,7 +1237,12 @@ mod tests {
         push_u16(&mut img, 0x60E8); // str r0, [r5, #0x0C]
         push_u16(&mut img, 0x209F);
         push_u16(&mut img, 0x60E8);
-        push_u16(&mut img, 0xE7FE);
+        if poll_uart_rx {
+            push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
+            push_u16(&mut img, 0xE7FD); // b .-4
+        } else {
+            push_u16(&mut img, 0xE7FE);
+        }
         while img.len() < pool {
             push_u16(&mut img, 0xBF00);
         }
@@ -1218,6 +1250,50 @@ mod tests {
         push_u32(&mut img, 0x4001_3000); // dedicated SPI controller
         push_u32(&mut img, 0x4002_3800);
         push_u32(&mut img, 0x0000_202C);
+        img
+    }
+
+    /// Polling `putc()` UART banner plus SPI master transfers.
+    /// Each TX byte is preceded by two status-register reads. When
+    /// `post_banner_rx_poll` is set, firmware keeps polling UART status after
+    /// TX stops.
+    fn synthetic_polling_putc_uart_and_spi(post_banner_rx_poll: bool) -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000);
+        push_u32(&mut img, 0x0800_0009);
+        let pool = 0x50usize;
+        let insn = ldr_pc(&img, 4, pool);
+        push_u16(&mut img, insn); // r4 = UART
+        let insn = ldr_pc(&img, 1, pool + 12);
+        push_u16(&mut img, insn); // r1 = UE|TE|RE
+        push_u16(&mut img, 0x60E1); // str r1, [r4, #0x0C]
+        push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
+        push_u16(&mut img, 0x6820);
+        push_u16(&mut img, 0x214F); // movs r1, #'O'
+        push_u16(&mut img, 0x6061); // str r1, [r4, #4]
+        push_u16(&mut img, 0x6820);
+        push_u16(&mut img, 0x6820);
+        push_u16(&mut img, 0x214B); // movs r1, #'K'
+        push_u16(&mut img, 0x6061);
+        let insn = ldr_pc(&img, 5, pool + 4);
+        push_u16(&mut img, insn); // r5 = SPI
+        push_u16(&mut img, 0x209F);
+        push_u16(&mut img, 0x60E8);
+        push_u16(&mut img, 0x209F);
+        push_u16(&mut img, 0x60E8);
+        if post_banner_rx_poll {
+            push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
+            push_u16(&mut img, 0xE7FD); // b .-4
+        } else {
+            push_u16(&mut img, 0xE7FE);
+        }
+        while img.len() < pool {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4001_1000); // UART
+        push_u32(&mut img, 0x4001_3000); // dedicated SPI controller
+        push_u32(&mut img, 0x4002_3800);
+        push_u32(&mut img, 0x0000_200C); // UE|TE|RE
         img
     }
 
@@ -1407,6 +1483,65 @@ run:
         assert!(yaml.contains("peripheral: spi1"), "{yaml}");
         let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
         assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "spi");
+    }
+
+    #[test]
+    fn polling_putc_tx_only_uart_banner_with_active_spi_selects_spi() {
+        let fw = synthetic_polling_putc_uart_and_spi(false);
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("polling putc spi probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("spi") {
+            ActiveChannel::Spi {
+                peripheral,
+                transfers,
+            } => {
+                assert_eq!(peripheral, "spi1");
+                assert!(*transfers > 0, "{report:?}");
+            }
+            other => panic!("expected spi because UART polls were TX-wait only, got {other:?}"),
+        }
+        assert!(
+            report
+                .uart_activity
+                .iter()
+                .any(|u| u.sample.windows(2).any(|p| p == b"OK")),
+            "debug UART banner should still be recorded: {report:?}"
+        );
+        let text = format_probe_text(&report);
+        assert!(text.contains("active_channel: spi"), "{text}");
+        assert!(text.contains("uart_banner:"), "{text}");
+        let yaml = generate_probe_yaml(&report, "polling-putc-spi").expect("yaml");
+        assert!(yaml.contains("kind: spi"), "{yaml}");
+        assert!(yaml.contains("peripheral: spi1"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "spi");
+    }
+
+    #[test]
+    fn polling_putc_uart_banner_with_post_tx_rx_poll_keeps_uart_even_if_spi_is_active() {
+        let fw = synthetic_polling_putc_uart_and_spi(true);
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("polling putc uart rx probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart {
+                peripheral, banner, ..
+            } => {
+                assert_eq!(peripheral, "usart1");
+                assert_eq!(banner, b"OK");
+            }
+            other => panic!("expected uart because RX is polled after TX, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "polling-putc-uart-rx").expect("yaml");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
     }
 
     #[test]
