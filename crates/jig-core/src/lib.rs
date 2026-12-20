@@ -1052,6 +1052,16 @@ pub extern "C" fn jig_core_note_it_clear(eng: *mut Engine) {
 }
 
 #[no_mangle]
+pub extern "C" fn jig_core_tune_usart_ie(eng: *mut Engine, index: u32, set_off: i32, clear_off: i32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.tune_usart_ie(index as usize, set_off, clear_off) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn jig_core_add_sticky(eng: *mut Engine, base: u32, size: u32) -> i32 {
     let Some(eng) = engine(eng) else { return -1 };
     match eng.add_sticky(base, size) {

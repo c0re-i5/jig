@@ -986,7 +986,10 @@ fn expand_sam3x(
         plain("flash", 0x0008_0000, flash_kb * 1024, "rx"),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
         slot("pmc", 0x400E_0600, "sam_pmc"),
-        slot("uart", 0x400E_0800, "stm32_mmio"),
+        uart_ie("uart", 0x400E_0800, 8),
+        uart_ie("usart0", 0x4009_8000, 17),
+        uart_ie("usart1", 0x4009_C000, 18),
+        uart_ie("usart2", 0x400A_0000, 19),
         slot("pioa", 0x400E_0E00, "stm32_mmio"),
         slot("piob", 0x400E_1000, "stm32_mmio"),
         slot("pioc", 0x400E_1200, "stm32_mmio"),
@@ -1633,6 +1636,35 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         dbg,
     ));
     regions
+}
+
+/// UART with a readable interrupt mask and write-one set/clear enable registers.
+fn uart_ie(name: &str, base: u32, irq: i64) -> Region {
+    let mut config = BTreeMap::new();
+    config.insert("data_offset".into(), Value::from(0x1C));
+    config.insert("status_offset".into(), Value::from(0x14));
+    config.insert("tx_empty_mask".into(), Value::from(0x02));
+    config.insert("tx_complete_mask".into(), Value::from(0x200));
+    config.insert("rx_ready_mask".into(), Value::from(0x01));
+    config.insert("rx_irq".into(), Value::from(irq));
+    config.insert("cr1_offset".into(), Value::from(0x10));
+    config.insert("ie_set_offset".into(), Value::from(0x08));
+    config.insert("ie_clear_offset".into(), Value::from(0x0C));
+    config.insert("txeie_mask".into(), Value::from(0x02));
+    config.insert("tcie_mask".into(), Value::from(0x200));
+    config.insert("rx_ie_mask".into(), Value::from(0x01));
+    config.insert("rx_gate".into(), Value::from(true));
+    config.insert("rx_level".into(), Value::from(true));
+    config.insert(
+        "control_offsets".into(),
+        Value::Sequence(vec![
+            Value::from(0x00),
+            Value::from(0x04),
+            Value::from(0x10),
+            Value::from(0x20),
+        ]),
+    );
+    periph(name, base, 0x4000, "rw", "uart", config)
 }
 
 fn sercom_usart(name: &str, base: u32, irq: i64) -> Region {
@@ -3698,6 +3730,9 @@ firmware: firmware.img
         assert_eq!(region(&sam3, "flash").base, 0x0008_0000);
         assert_eq!(region(&sam3, "pmc").peripheral.as_deref(), Some("sam_pmc"));
         assert_eq!(region(&sam3, "pmc").base, 0x400E_0600);
+        assert_eq!(region(&sam3, "uart").peripheral.as_deref(), Some("uart"));
+        assert_eq!(num_config(&region(&sam3, "uart").config, "ie_set_offset"), Some(0x08));
+        assert_eq!(num_config(&region(&sam3, "uart").config, "txeie_mask"), Some(0x02));
 
         let samd = parse_config(
             serde_yaml::from_str("name: sd\narch: cortex-m\nchip: samr21\n").unwrap(),
