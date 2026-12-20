@@ -469,6 +469,8 @@ def load_library():
         ("jig_core_irq_hits", [void_p, ctypes.POINTER(_IrqHit), u32], i32),
         ("jig_core_irq_events", [void_p, ctypes.POINTER(_IrqEvent), u32], i32),
         ("jig_core_add_exti", [void_p, u32, u32], i32),
+        ("jig_core_add_hsem", [void_p, u32, u32], i32),
+        ("jig_core_tune_usart_rx_data", [void_p, u32, u32], i32),
     ):
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -760,6 +762,11 @@ class RustEngine:
             index = int(self.lib.jig_core_add_usart(self.handle, ctypes.byref(info)))
             set_off = getattr(plugin, "ie_set_offset", None)
             clear_off = getattr(plugin, "ie_clear_offset", None)
+            rx_data = getattr(plugin, "rx_data_offset", None)
+            if index >= 0 and rx_data is not None and int(rx_data) != int(plugin.data_offset):
+                tune_rx = getattr(self.lib, "jig_core_tune_usart_rx_data", None)
+                if tune_rx is not None:
+                    tune_rx(self.handle, index, int(rx_data) & 0xFFFFFFFF)
             if index >= 0 and (set_off is not None or clear_off is not None):
                 tune = getattr(self.lib, "jig_core_tune_usart_ie", None)
                 if tune is not None:
@@ -831,6 +838,11 @@ class RustEngine:
             return int(self.lib.jig_core_add_sticky(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
         if kind == "exti":
             return int(self.lib.jig_core_add_exti(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
+        if kind == "hsem":
+            add = getattr(self.lib, "jig_core_add_hsem", None)
+            if add is None:
+                return -1
+            return int(add(self.handle, plugin.base & 0xFFFFFFFF, plugin.size & 0xFFFFFFFF))
         return -1
 
     def begin_run(self) -> None:
@@ -2091,6 +2103,8 @@ def _claim_kind(plugin) -> str | None:
         return "dwt"
     if name == "Exti":
         return "exti"
+    if name == "Hsem":
+        return "hsem"
     # Sticky unmodeled windows whose ready-bit poll lives in the core.
     # Other ``stm32_mmio`` blocks (CAN, USB, BKP, PWR, SDIO, RTC, FSMC)
     # stay in Python.

@@ -118,6 +118,8 @@ struct Usart {
     base: u32,
     size: u32,
     data_off: u32,
+    /// RX data register. Equals `data_off` when the USART shares one DR.
+    rx_data_off: u32,
     status_off: u32,
     tx_empty: u32,
     tx_complete: u32,
@@ -183,7 +185,22 @@ struct Usart {
     ie_set_off: i32,
     /// Write-one-to-clear interrupt enable. `-1` when unused.
     ie_clear_off: i32,
+    /// V2 `ISR.RTOF`. Cleared by `ICR.RTOCF`.
+    rtof: bool,
 }
+
+/// STM32 hardware semaphore block: 32 locks, 1-step `RLR` and 2-step `R`.
+struct Hsem {
+    base: u32,
+    size: u32,
+    cells: std::collections::BTreeMap<u32, u32>,
+}
+
+const HSEM_LOCK: u32 = 1 << 31;
+const HSEM_COREID: u32 = 0xF << 8;
+const HSEM_PROCID: u32 = 0xFF;
+/// 1-step read-lock identity used by this model: CPU1, process 0.
+const HSEM_CPU1_LOCK: u32 = 0x8000_0400;
 
 struct Gpio {
     base: u32,
@@ -362,6 +379,7 @@ enum Dev {
     Usb(UsbOtg),
     K64(K64Block),
     Clock(ClockBlock),
+    Hsem(Hsem),
 }
 
 impl Dev {
@@ -382,6 +400,7 @@ impl Dev {
             Dev::Usb(d) => (d.base(), d.size()),
             Dev::K64(d) => d.base_size(),
             Dev::Clock(d) => d.base_size(),
+            Dev::Hsem(d) => (d.base, d.size),
         }
     }
 }
@@ -947,6 +966,7 @@ impl Engine {
             base: info.base,
             size: info.size,
             data_off: info.data_off,
+            rx_data_off: info.data_off,
             status_off: info.status_off,
             tx_empty: info.tx_empty,
             tx_complete: info.tx_complete,
@@ -993,6 +1013,7 @@ impl Engine {
             i2c_reading: false,
             ie_set_off: -1,
             ie_clear_off: -1,
+            rtof: false,
         }));
         self.uart_index.push(index);
         self.refresh_clock_live();
@@ -1013,6 +1034,15 @@ impl Engine {
         }
         uart.gate_rx = gate;
         self.refresh_uart_live();
+        true
+    }
+
+    /// Separate RX data register. Omitted maps keep `data_off` for both directions.
+    pub fn tune_usart_rx_data(&mut self, index: usize, rx_data_off: u32) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get_mut(index) else {
+            return false;
+        };
+        uart.rx_data_off = rx_data_off;
         true
     }
 
@@ -1295,7 +1325,9 @@ impl Engine {
                 }
                 let cr1 = uart.cr1();
                 let receiver = uart.rx_on != 0 && cr1 & uart.rx_on == uart.rx_on;
-                let rx_irq = uart.rx_ie != 0 && cr1 & uart.rx_ie != 0;
+                let rx_irq = (uart.rx_ie != 0 && cr1 & uart.rx_ie != 0)
+                    || uart.rtoie()
+                    || uart.dmar();
                 (receiver, rx_irq, uart.rx_polls)
             }
             _ => (false, false, 0),
@@ -1769,6 +1801,19 @@ impl Engine {
         true
     }
 
+    pub fn add_hsem(&mut self, base: u32, size: u32) -> Option<usize> {
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        let index = self.devs.len();
+        self.devs.push(Dev::Hsem(Hsem {
+            base,
+            size,
+            cells: std::collections::BTreeMap::new(),
+        }));
+        Some(index)
+    }
+
     pub fn add_sticky(&mut self, base: u32, size: u32) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -2181,6 +2226,7 @@ impl Engine {
         uart.tx = tx.to_vec();
         uart.rx = rx.to_vec();
         uart.edge = false;
+        let fed = !uart.rx.is_empty();
         uart.unstash_spi_rx();
         uart.unstash_spi_resp();
         uart.unstash_i2c();
@@ -2188,6 +2234,9 @@ impl Engine {
             feed.pos = 0;
         }
         self.refresh_clock_live();
+        if fed {
+            self.kick_uart_rx_dma();
+        }
         true
     }
 
@@ -2240,6 +2289,13 @@ impl Engine {
         }
         if let Some(Dev::Clock(dev)) = self.devs.get_mut(index as usize) {
             dev.load_cells(cells);
+            return true;
+        }
+        if let Some(Dev::Hsem(dev)) = self.devs.get_mut(index as usize) {
+            dev.cells.clear();
+            for cell in cells {
+                dev.cells.insert(cell.off & !3, cell.val);
+            }
             return true;
         }
         let Some(dev) = self.devs.get(index as usize) else {
@@ -2333,6 +2389,21 @@ impl Engine {
         }
         if let Dev::Clock(dev) = dev {
             return dev.copy_cells(dst, cap);
+        }
+        if let Dev::Hsem(dev) = dev {
+            if dst.is_null() {
+                return dev.cells.len() as i32;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+            let mut n = 0usize;
+            for (off, val) in &dev.cells {
+                if n >= out.len() {
+                    break;
+                }
+                out[n] = JigCell { off: *off, val: *val };
+                n += 1;
+            }
+            return n as i32;
         }
         if let Dev::Sticky(dev) = dev {
             if dst.is_null() {
@@ -5338,7 +5409,7 @@ impl Engine {
     fn read_index(&mut self, index: usize, offset: u32, size: u32) -> Option<u32> {
         let notify = self.uart_notify;
         let usart_before = match &self.devs[index] {
-            Dev::Usart(uart) => Some((uart.data_off, uart.rx.len())),
+            Dev::Usart(uart) => Some((uart.rx_data_off, uart.rx.len())),
             _ => None,
         };
         let value = match &mut self.devs[index] {
@@ -5362,6 +5433,7 @@ impl Engine {
             Dev::Usb(usb) => usb.read(offset, size),
             Dev::K64(dev) => dev.read(offset, size),
             Dev::Clock(dev) => dev.read(offset, size),
+            Dev::Hsem(dev) => dev.read(offset, size),
         };
         if matches!(self.devs.get(index), Some(Dev::Usb(_))) {
             self.sync_usb_irq(index);
@@ -5400,6 +5472,7 @@ impl Engine {
             Dev::Usb(_) => 12,
             Dev::K64(_) => 13,
             Dev::Clock(_) => 14,
+            Dev::Hsem(_) => 15,
         };
         match kind {
             0 => self.write_usart(index, offset, size, value),
@@ -5465,6 +5538,13 @@ impl Engine {
             14 => {
                 let ok = match &mut self.devs[index] {
                     Dev::Clock(dev) => dev.write(offset, size, value),
+                    _ => false,
+                };
+                if ok { Effect::Done } else { Effect::Fallback }
+            }
+            15 => {
+                let ok = match &mut self.devs[index] {
+                    Dev::Hsem(dev) => dev.write(offset, size, value),
                     _ => false,
                 };
                 if ok { Effect::Done } else { Effect::Fallback }
@@ -5788,6 +5868,7 @@ impl Engine {
                     uart.pending_tx()
                 };
                 if let Some(irq) = irq { self.pend_irq(irq); }
+                self.kick_uart_rx_dma();
                 Effect::Done
             }
         }
@@ -5914,6 +5995,11 @@ impl Engine {
             dma.finish_en(channel, ccr & !1);
             return Effect::Done;
         }
+        if !to_periph && ccr & (1 << 14) == 0 {
+            if let Some(uart_index) = self.uart_rx_dma_target(periph) {
+                return self.run_uart_rx_dma(index, channel, ccr, uart_index, count, mem, mwidth, minc);
+            }
+        }
         let mut periph = periph;
         let mut mem = mem;
         for _ in 0..count {
@@ -5959,6 +6045,168 @@ impl Engine {
         };
         if pend { self.pend_irq(irq); }
         Effect::Done
+    }
+
+    fn uart_rx_dma_target(&self, periph: u32) -> Option<usize> {
+        self.devs.iter().position(|dev| {
+            let Dev::Usart(uart) = dev else { return false };
+            !uart.sercom && uart.dmar() && periph == uart.base.wrapping_add(uart.rx_data_off)
+        })
+    }
+
+    fn kick_uart_rx_dma(&mut self) {
+        let mut starts = Vec::new();
+        for (index, dev) in self.devs.iter().enumerate() {
+            let Dev::Dma(dma) = dev else { continue };
+            for channel in 1..=dma.channels {
+                if !dma.enabled(channel) {
+                    continue;
+                }
+                let base = dma.channel_base(channel);
+                let ccr = dma.cells.get(base);
+                if ccr & (1 << 4) != 0 || ccr & (1 << 14) != 0 {
+                    continue;
+                }
+                let periph = dma.cells.get(base + 8);
+                if self.uart_rx_dma_target(periph).is_some() {
+                    starts.push((index, channel, ccr));
+                }
+            }
+        }
+        for (index, channel, ccr) in starts {
+            let _ = self.run_dma(index, channel, ccr);
+        }
+    }
+
+    fn run_uart_rx_dma(
+        &mut self,
+        index: usize,
+        channel: u32,
+        ccr: u32,
+        uart_index: usize,
+        count: u32,
+        mut mem: u32,
+        mwidth: u32,
+        minc: bool,
+    ) -> Effect {
+        let circular = ccr & (1 << 5) != 0 && ccr & (1 << 14) == 0;
+        let count = count;
+        let mut total_moved = 0u32;
+        loop {
+            let available = match self.devs.get(uart_index) {
+                Some(Dev::Usart(uart)) => uart.rx.len() as u32,
+                _ => 0,
+            };
+            if available == 0 {
+                let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+                dma.busy = false;
+                dma.finish_en(channel, ccr | 1);
+                if total_moved > 0 {
+                    self.latch_uart_rtof(uart_index);
+                }
+                return Effect::Done;
+            }
+            let take = count.min(available);
+            let half = count / 2;
+            let mut moved = 0u32;
+            let mut saw_ht = false;
+            let mut error = false;
+            for _ in 0..take {
+                let byte = {
+                    let Dev::Usart(uart) = &mut self.devs[uart_index] else { break };
+                    if uart.rx.is_empty() {
+                        break;
+                    }
+                    uart.rx.remove(0)
+                };
+                if mem & (mwidth - 1) != 0 {
+                    error = true;
+                    break;
+                }
+                if self.port_write_value(mem, mwidth, byte as u32).is_err() {
+                    error = true;
+                    break;
+                }
+                if minc {
+                    mem = mem.wrapping_add(mwidth);
+                }
+                moved += 1;
+                total_moved += 1;
+                if half != 0 && moved == half {
+                    saw_ht = true;
+                    if let Dev::Dma(dma) = &mut self.devs[index] {
+                        dma.raise_flag(channel, 2);
+                    }
+                }
+            }
+            if let Dev::Dma(dma) = &mut self.devs[index] {
+                let base = dma.channel_base(channel);
+                if minc {
+                    dma.cells.set(base + 12, mem);
+                }
+            }
+            if error {
+                self.dma_fail(index, channel, ccr, moved, saw_ht);
+                return Effect::Done;
+            }
+            let remain = count - moved;
+            let drained = match self.devs.get(uart_index) {
+                Some(Dev::Usart(uart)) => uart.rx.is_empty(),
+                _ => true,
+            };
+            if remain == 0 {
+                let (pend, irq) = {
+                    let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+                    let irq = (dma.irq_base + channel - 1) as i32;
+                    let base = dma.channel_base(channel);
+                    dma.cells.set(base + 4, if circular { count } else { 0 });
+                    dma.raise_flag(channel, 1);
+                    let pend = dma.want_pend(channel, ccr, saw_ht, true, false);
+                    let stored = if circular { ccr } else { ccr & !1 };
+                    dma.finish_en(channel, stored);
+                    (pend, irq)
+                };
+                if pend {
+                    self.pend_irq(irq);
+                }
+                if circular && !drained {
+                    continue;
+                }
+                if let Dev::Dma(dma) = &mut self.devs[index] {
+                    dma.busy = false;
+                }
+                return Effect::Done;
+            }
+            {
+                let Dev::Dma(dma) = &mut self.devs[index] else { return Effect::Done };
+                dma.busy = false;
+                let base = dma.channel_base(channel);
+                dma.cells.set(base + 4, remain & 0xFFFF);
+                dma.finish_en(channel, ccr | 1);
+            }
+            if moved > 0 && drained {
+                self.latch_uart_rtof(uart_index);
+            }
+            return Effect::Done;
+        }
+    }
+
+    fn latch_uart_rtof(&mut self, uart_index: usize) {
+        let irq = {
+            let Some(Dev::Usart(uart)) = self.devs.get_mut(uart_index) else { return };
+            if !uart.v2() || !uart.rtoen() {
+                return;
+            }
+            uart.rtof = true;
+            if uart.rtoie() && uart.rx_irq >= 0 {
+                Some(uart.rx_irq)
+            } else {
+                None
+            }
+        };
+        if let Some(irq) = irq {
+            self.pend_irq(irq);
+        }
     }
 
     fn dma_fail(&mut self, index: usize, channel: u32, ccr: u32, moved: u32, saw_ht: bool) {
@@ -6802,7 +7050,7 @@ impl Usart {
         if self.ie_read(offset) {
             return Some(self.cr1() & mask(size));
         }
-        if offset == self.data_off {
+        if offset == self.rx_data_off {
             if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
                 self.rx_reads = self.rx_reads.saturating_add(1);
             }
@@ -6810,6 +7058,9 @@ impl Usart {
             let byte = self.rx.remove(0) as u32;
             if self.rx.is_empty() || self.rx_level { self.armed = false; }
             return Some(byte & mask(size));
+        }
+        if offset == self.data_off && self.rx_data_off != self.data_off {
+            return Some(0);
         }
         if offset == self.status_off {
             if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
@@ -6845,6 +7096,19 @@ impl Usart {
             }
             self.note_tx_edges();
             return UsartWrite::Control;
+        }
+        if self.v2() && offset == 0x20 {
+            if value & (1 << 11) != 0 {
+                self.rtof = false;
+            }
+            if let Some(index) = self.control_index(offset, size) {
+                let base = self.controls[index].0;
+                self.controls[index].1 = insert(self.controls[index].1, offset, size, base, value);
+            }
+            return UsartWrite::Done;
+        }
+        if offset == self.rx_data_off && self.rx_data_off != self.data_off {
+            return UsartWrite::Done;
         }
         if offset == self.data_off {
             let byte = (value & 0xFF) as u8;
@@ -6884,9 +7148,10 @@ impl Usart {
             self.tx_empty
         };
         if !self.rx.is_empty() { flags |= self.rx_ready; }
+        if self.rtof { flags |= 1 << 11; }
         // v2 USART/UART/LPUART keep ISR at +0x1C and CR1 at +0x00. TEACK and
         // REACK follow UE together with TE or RE, matching RM0351.
-        if self.status_off == 0x1C && self.cr1_off == 0 {
+        if self.v2() {
             let cr1 = self.cr1();
             if cr1 & 0x9 == 0x9 {
                 flags |= 1 << 21;
@@ -6915,6 +7180,30 @@ impl Usart {
     fn cr1(&self) -> u32 {
         if self.cr1_off < 0 { return 0; }
         self.ctrl_word(self.cr1_off as u32)
+    }
+
+    fn v2(&self) -> bool {
+        self.status_off == 0x1C && self.cr1_off == 0
+    }
+
+    fn cr2(&self) -> u32 {
+        if self.v2() { self.ctrl_word(0x04) } else { self.ctrl_word(0x10) }
+    }
+
+    fn cr3(&self) -> u32 {
+        if self.v2() { self.ctrl_word(0x08) } else { self.ctrl_word(0x14) }
+    }
+
+    fn rtoen(&self) -> bool {
+        self.v2() && self.cr2() & (1 << 23) != 0
+    }
+
+    fn rtoie(&self) -> bool {
+        self.v2() && self.cr1() & (1 << 26) != 0
+    }
+
+    fn dmar(&self) -> bool {
+        self.cr3() & (1 << 6) != 0
     }
 
     fn ie_read(&self, offset: u32) -> bool {
@@ -8640,6 +8929,62 @@ fn crc_word(crc: u32, word: u32) -> u32 {
         }
     }
     crc
+}
+
+impl Hsem {
+    fn r_word(n: u32) -> u32 {
+        n * 4
+    }
+
+    fn sem_r(word: u32) -> Option<u32> {
+        if word <= 0x7C && word & 3 == 0 { Some(word / 4) } else { None }
+    }
+
+    fn sem_rlr(word: u32) -> Option<u32> {
+        if (0x80..=0xFC).contains(&word) && word & 3 == 0 {
+            Some((word - 0x80) / 4)
+        } else {
+            None
+        }
+    }
+
+    fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        let word = word_of(offset, size, self.size)?;
+        if let Some(n) = Self::sem_rlr(word) {
+            let slot = Self::r_word(n);
+            let current = self.cells.get(&slot).copied().unwrap_or(0);
+            if current & HSEM_LOCK == 0 {
+                self.cells.insert(slot, HSEM_CPU1_LOCK);
+                return Some(extract(HSEM_CPU1_LOCK, offset, size, word));
+            }
+            return Some(extract(current, offset, size, word));
+        }
+        let stored = self.cells.get(&word).copied().unwrap_or(0);
+        Some(extract(stored, offset, size, word))
+    }
+
+    fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        let Some(word) = word_of(offset, size, self.size) else { return false };
+        if let Some(n) = Self::sem_r(word) {
+            let slot = Self::r_word(n);
+            let old = self.cells.get(&slot).copied().unwrap_or(0);
+            let written = insert(old, offset, size, word, value);
+            if written & HSEM_LOCK != 0 {
+                if old & HSEM_LOCK == 0 {
+                    self.cells.insert(slot, written & (HSEM_LOCK | HSEM_COREID | HSEM_PROCID));
+                }
+            } else if old & HSEM_LOCK != 0
+                && old & HSEM_COREID == written & HSEM_COREID
+                && old & HSEM_PROCID == written & HSEM_PROCID
+            {
+                self.cells.insert(slot, 0);
+            }
+            return true;
+        }
+        let old = self.cells.get(&word).copied().unwrap_or(0);
+        self.cells.insert(word, insert(old, offset, size, word, value));
+        true
+    }
 }
 
 impl Sticky {
@@ -11954,5 +12299,193 @@ mod tests {
         ));
         assert!(eng.flash_programming_active());
         assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn hsem_one_step_lock_contention_and_matching_unlock() {
+        let mut eng = Engine::new();
+        let base = 0x5800_1400u32;
+        eng.add_hsem(base, 0x400).unwrap();
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0));
+        assert_eq!(eng.on_mmio_read(base + 0x80, 4), Some(0x8000_0400));
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0x8000_0400));
+        assert_eq!(eng.on_mmio_read(base + 0x80, 4), Some(0x8000_0400));
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, 0x0000_0400),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0));
+
+        assert!(matches!(
+            eng.on_mmio_write(base + 4, 4, 0x8000_0301),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(0x8000_0301));
+        assert_eq!(eng.on_mmio_read(base + 0x84, 4), Some(0x8000_0301));
+        assert!(matches!(
+            eng.on_mmio_write(base + 4, 4, 0x0000_0302),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(0x8000_0301));
+        assert!(matches!(
+            eng.on_mmio_write(base + 4, 4, 0x0000_0301),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(0));
+
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x100, 4, 0x5A),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x100, 4), Some(0x5A));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x144, 4, 0xFFFF_0000),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(base + 0x144, 4), Some(0xFFFF_0000));
+    }
+
+    fn v2_usart_rx(base: u32) -> Engine {
+        let mut eng = v2_usart(base);
+        assert!(eng.tune_usart_rx_data(0, 0x24));
+        assert!(eng.tune_usart_rx(0, 0x5, 0x20, false));
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.controls.push((0x14, 0));
+            uart.controls.push((0x20, 0));
+        }
+        eng
+    }
+
+    #[test]
+    fn v2_usart_rdr_and_tdr_are_split() {
+        let base = 0x4000_4C00u32;
+        let mut eng = v2_usart_rx(base);
+        assert!(matches!(eng.on_mmio_write(base, 4, 0xD), Effect::Done));
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(b"Hi");
+        }
+        assert_eq!(eng.on_mmio_read(base + 0x24, 1), Some(b'H' as u32));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x28, 1, b'Z' as u32),
+            Effect::Done | Effect::Uart(_)
+        ));
+        let mut tx = [0u8; 4];
+        let n = eng.copy_bytes(0, true, tx.as_mut_ptr(), tx.len() as u32);
+        assert_eq!(&tx[..n as usize], b"Z");
+        assert_eq!(eng.on_mmio_read(base + 0x24, 1), Some(b'i' as u32));
+    }
+
+    fn dma_uart_engine(uart_base: u32, dma_base: u32) -> Engine {
+        let mut eng = v2_usart_rx(uart_base);
+        eng.add_dma(&JigDmaInfo {
+            base: dma_base,
+            size: 0x400,
+            channels: 7,
+            irq_base: 11,
+        });
+        eng
+    }
+
+    fn arm_uart_rx_dma(eng: &mut Engine, dma_base: u32, uart_base: u32, dest: u32, count: u32) {
+        let ccr5 = dma_base + 0x58;
+        assert!(matches!(eng.on_mmio_write(ccr5 + 4, 4, count), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(ccr5 + 8, 4, uart_base + 0x24),
+            Effect::Done
+        ));
+        assert!(matches!(eng.on_mmio_write(ccr5 + 12, 4, dest), Effect::Done));
+        // EN | TCIE | MINC, DIR=0 peripheral-to-memory, 8-bit.
+        assert!(matches!(
+            eng.on_mmio_write(ccr5, 4, 1 | (1 << 1) | (1 << 7)),
+            Effect::Done | Effect::Dma { .. }
+        ));
+    }
+
+    #[test]
+    fn v2_usart_dmar_partial_sets_rtof_and_full_sets_dma_tc() {
+        let uart = 0x4000_4C00u32;
+        let dma = 0x4002_0000u32;
+        let dest = 0x2000_0100u32;
+        let mut fake = FakeCore {
+            mem: std::collections::BTreeMap::new(),
+            regs: [0; 32],
+        };
+        let mut eng = dma_uart_engine(uart, dma);
+        bind_fake(&mut eng, &mut fake);
+        // UE|RE|RTOIE, CR2.RTOEN, CR3.DMAR
+        assert!(matches!(
+            eng.on_mmio_write(uart, 4, 0x5 | (1 << 26)),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(uart + 0x04, 4, 1 << 23),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(uart + 0x08, 4, 1 << 6),
+            Effect::Done
+        ));
+        arm_uart_rx_dma(&mut eng, dma, uart, dest, 4);
+        assert_eq!(eng.on_mmio_read(dma + 0x58, 4).unwrap() & 1, 1);
+        assert_eq!(eng.on_mmio_read(dma + 0x5C, 4), Some(4));
+        assert_eq!(eng.on_mmio_read(dma, 4).unwrap() & (1 << 17), 0);
+
+        let state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 1,
+            tc: 1,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: 0,
+        };
+        let nctrl = eng.usart_ctrls(0, std::ptr::null_mut(), 0).max(0) as usize;
+        let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+        eng.usart_ctrls(0, ctrl.as_mut_ptr(), nctrl as u32);
+        assert!(eng.load_usart(0, &state, &ctrl, &[], b"AB"));
+        assert_eq!(fake.mem.get(&dest).copied(), Some(b'A'));
+        assert_eq!(fake.mem.get(&(dest + 1)).copied(), Some(b'B'));
+        assert_eq!(eng.on_mmio_read(dma + 0x5C, 4), Some(2));
+        assert_eq!(eng.on_mmio_read(dma + 0x58, 4).unwrap() & 1, 1);
+        assert_ne!(eng.on_mmio_read(uart + 0x1C, 4).unwrap() & (1 << 11), 0);
+        assert_eq!(eng.ext_pending[52], 1);
+        assert!(matches!(
+            eng.on_mmio_write(uart + 0x20, 4, 1 << 11),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(uart + 0x1C, 4).unwrap() & (1 << 11), 0);
+
+        eng.ext_pending[15] = 0;
+        assert!(eng.load_usart(0, &state, &ctrl, &[], b"CD"));
+        assert_eq!(fake.mem.get(&(dest + 2)).copied(), Some(b'C'));
+        assert_eq!(fake.mem.get(&(dest + 3)).copied(), Some(b'D'));
+        assert_eq!(eng.on_mmio_read(dma + 0x5C, 4), Some(0));
+        assert_eq!(eng.on_mmio_read(dma + 0x58, 4).unwrap() & 1, 0);
+        assert_ne!(eng.on_mmio_read(dma, 4).unwrap() & (1 << 17), 0);
+        assert_eq!(eng.ext_pending[15], 1);
+    }
+
+    #[test]
+    fn usart_rx_active_treats_rtoie_and_dmar_as_rx() {
+        let base = 0x4000_4C00u32;
+        let mut eng = v2_usart_rx(base);
+        assert_eq!(eng.usart_rx_active(0), (false, false, 0));
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x5), Effect::Done));
+        assert_eq!(eng.usart_rx_active(0), (true, false, 0));
+        assert!(matches!(
+            eng.on_mmio_write(base, 4, 0x5 | (1 << 26)),
+            Effect::Done
+        ));
+        assert_eq!(eng.usart_rx_active(0).0, true);
+        assert_eq!(eng.usart_rx_active(0).1, true);
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x5), Effect::Done));
+        assert!(matches!(
+            eng.on_mmio_write(base + 0x08, 4, 1 << 6),
+            Effect::Done
+        ));
+        assert_eq!(eng.usart_rx_active(0).1, true);
     }
 }
