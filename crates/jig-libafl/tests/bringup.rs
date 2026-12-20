@@ -285,6 +285,153 @@ fn sam_poll_two(base: u32, ctrl: u32, enable: u32, status: u32, ready: u32) -> V
 }
 
 #[test]
+fn l4_uart4_teack_releases_isr_poll() {
+    let dir = work_dir("uart4");
+    let image = sam_poll_two(0x0800_0000, 0x4000_4C00, 0x9, 0x4000_4C1C, 1 << 21);
+    let yaml = "\
+name: uart
+arch: cortex-m
+chip: stm32l4
+cpu: cortex-m4f
+load:
+  base: 0x08000000
+boot:
+  mode: vector
+  vector_base: 0x08000000
+run:
+  execution: block
+  timeout_ms: 500
+  max_instructions: 200000
+  halt_on_bkpt: true
+";
+    let path = dir.join("machine.yaml");
+    fs::write(&path, yaml).unwrap();
+    let cfg = load_config(&path).expect("stm32l4");
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    let report = campaign.exec_one(&[0]).expect("exec");
+    assert_eq!(report.status, "halted", "UART4 stayed in the TEACK poll: {report:?}");
+    assert!(
+        report.instructions < 50_000,
+        "UART4 stayed in the TEACK poll: {report:?}"
+    );
+}
+
+#[test]
+fn samd_dfll_ready_and_closed_loop_lock_release_pclksr_polls() {
+    for chip in ["samd21", "samr21"] {
+        let dir = work_dir(chip);
+        let image = samd_dfll_poll(0x0000_0000);
+        let yaml = format!(
+            "\
+name: dfll
+arch: cortex-m
+chip: {chip}
+cpu: cortex-m0
+load:
+  base: 0x00000000
+boot:
+  mode: vector
+  vector_base: 0x00000000
+run:
+  execution: block
+  timeout_ms: 500
+  max_instructions: 200000
+  halt_on_bkpt: true
+"
+        );
+        let path = dir.join("machine.yaml");
+        fs::write(&path, yaml).unwrap();
+        let cfg = load_config(&path).expect(chip);
+        let mut campaign = Campaign::boot(&cfg, &image).unwrap_or_else(|err| panic!("{chip}: {err}"));
+        let report = campaign.exec_one(&[0]).expect(chip);
+        assert_eq!(
+            report.status, "halted",
+            "{chip} stayed in the DFLL poll: {report:?}"
+        );
+        assert!(
+            report.instructions < 50_000,
+            "{chip} stayed in the DFLL poll: {report:?}"
+        );
+        let _ = dir;
+    }
+}
+
+fn samd_dfll_poll(base: u32) -> Vec<u8> {
+    let handler = base + 0x11;
+    let mut image = vec![0u8; 0x60];
+    image[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&handler.to_le_bytes());
+    // Poll PCLKSR.DFLLRDY before DFLLCTRL is written.
+    // ldr r0, [pc, #48] -> PCLKSR @ 0x44; PC of 0x10 is 0x14, Align=0x14, +48=0x44
+    image[0x10] = 0x0C;
+    image[0x11] = 0x48;
+    image[0x12] = 0x01;
+    image[0x13] = 0x68; // ldr r1, [r0]
+    // ldr r3, [pc, #48] -> DFLLRDY @ 0x48; PC of 0x14 is 0x18, +48=0x48
+    image[0x14] = 0x0C;
+    image[0x15] = 0x4B;
+    image[0x16] = 0x19;
+    image[0x17] = 0x42; // tst r1, r3
+    image[0x18] = 0xFB;
+    image[0x19] = 0xD0; // beq 0x12
+    // DFLLCTRL = ENABLE, then poll DFLLRDY again.
+    // ldr r2, [pc, #48] -> DFLLCTRL @ 0x4C; PC of 0x1A is 0x1E, Align=0x1C, +48=0x4C
+    image[0x1A] = 0x0C;
+    image[0x1B] = 0x4A;
+    image[0x1C] = 0x02;
+    image[0x1D] = 0x21; // movs r1, #2
+    image[0x1E] = 0x11;
+    image[0x1F] = 0x80; // strh r1, [r2]
+    image[0x20] = 0x01;
+    image[0x21] = 0x68;
+    image[0x22] = 0x19;
+    image[0x23] = 0x42;
+    image[0x24] = 0xFC;
+    image[0x25] = 0xD0; // beq 0x20
+    // Closed-loop ENABLE|MODE, poll DFLLLCKC|DFLLLCKF.
+    image[0x26] = 0x06;
+    image[0x27] = 0x21; // movs r1, #6
+    image[0x28] = 0x11;
+    image[0x29] = 0x80;
+    // ldr r3, [pc, #36] -> lock mask @ 0x50; PC of 0x2A is 0x2E, Align=0x2C, +36=0x50
+    image[0x2A] = 0x09;
+    image[0x2B] = 0x4B;
+    image[0x2C] = 0x01;
+    image[0x2D] = 0x68;
+    image[0x2E] = 0x19;
+    image[0x2F] = 0x40; // ands r1, r3
+    image[0x30] = 0x99;
+    image[0x31] = 0x42; // cmp r1, r3
+    image[0x32] = 0xFB;
+    image[0x33] = 0xD1; // bne 0x2c
+    // DFLLSYNC.READREQ, then poll DFLLRDY.
+    // ldr r2, [pc, #28] -> DFLLSYNC @ 0x54; PC of 0x34 is 0x38, +28=0x54
+    image[0x34] = 0x07;
+    image[0x35] = 0x4A;
+    image[0x36] = 0x80;
+    image[0x37] = 0x21; // movs r1, #0x80
+    image[0x38] = 0x11;
+    image[0x39] = 0x70; // strb r1, [r2]
+    // ldr r3, [pc, #12] -> DFLLRDY @ 0x48; PC of 0x3A is 0x3E, Align=0x3C, +12=0x48
+    image[0x3A] = 0x03;
+    image[0x3B] = 0x4B;
+    image[0x3C] = 0x01;
+    image[0x3D] = 0x68;
+    image[0x3E] = 0x19;
+    image[0x3F] = 0x42;
+    image[0x40] = 0xFC;
+    image[0x41] = 0xD0; // beq 0x3c
+    image[0x42] = 0x00;
+    image[0x43] = 0xBE; // bkpt
+    image[0x44..0x48].copy_from_slice(&0x4000_080Cu32.to_le_bytes());
+    image[0x48..0x4C].copy_from_slice(&(1u32 << 4).to_le_bytes());
+    image[0x4C..0x50].copy_from_slice(&0x4000_0824u32.to_le_bytes());
+    image[0x50..0x54].copy_from_slice(&0x0000_00C0u32.to_le_bytes());
+    image[0x54..0x58].copy_from_slice(&0x4000_0830u32.to_le_bytes());
+    image
+}
+
+#[test]
 fn sigterm_stops_a_hanging_fuzz_run() {
     let _guard = FUZZ_LOCK.lock().expect("lock");
     let dir = work_dir("sigterm");

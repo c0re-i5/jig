@@ -1589,7 +1589,10 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         slot("iwdg", 0x4000_3000, "stm32_iwdg"),
         usart_l4("usart2", 0x4000_4400, 38),
         usart_l4("usart3", 0x4000_4800, 39),
+        usart_l4("uart4", 0x4000_4C00, 52),
+        usart_l4("uart5", 0x4000_5000, 53),
         slot("pwr", 0x4000_7000, "stm32_pwr"),
+        usart_l4("lpuart1", 0x4000_8000, 70),
         slot("syscfg", 0x4001_0000, "stm32_syscfg"),
         slot("exti", 0x4001_0400, "stm32_exti"),
         usart_l4("usart1", 0x4001_3800, 37),
@@ -3447,6 +3450,13 @@ firmware: firmware.img
         assert_eq!(region(&l4, "rcc").peripheral.as_deref(), Some("stm32l4_rcc"));
         assert_eq!(region(&l4, "gpioa").base, 0x4800_0000);
         assert_eq!(region(&l4, "usart1").base, 0x4001_3800);
+        assert_eq!(region(&l4, "uart4").base, 0x4000_4C00);
+        assert_eq!(region(&l4, "uart5").base, 0x4000_5000);
+        assert_eq!(region(&l4, "lpuart1").base, 0x4000_8000);
+        assert_eq!(
+            region(&l4, "uart4").config.get("status_offset"),
+            Some(&Value::from(0x1C))
+        );
 
         let sam3 = parse_config(
             serde_yaml::from_str("name: s3\narch: cortex-m\nchip: sam3x\n").unwrap(),
