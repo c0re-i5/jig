@@ -156,6 +156,8 @@ struct Usart {
     rx_ie: u32,
     /// When set, RX IRQ edges wait for `rx_ie` in the control word.
     gate_rx: bool,
+    /// SAMD/SAMR SERCOM USART register map (`CTRLA` at +0x00, `DATA` at +0x28).
+    sercom: bool,
 }
 
 struct Gpio {
@@ -874,6 +876,7 @@ impl Engine {
             rx_on: 0x2004,
             rx_ie: 0x20,
             gate_rx: false,
+            sercom: false,
         }));
         self.uart_index.push(index);
         self.refresh_clock_live();
@@ -893,6 +896,25 @@ impl Engine {
             uart.rx_ie = rx_ie;
         }
         uart.gate_rx = gate;
+        self.refresh_uart_live();
+        true
+    }
+
+    /// Switch a USART window onto the SERCOM `CTRLA`/`INTFLAG`/`DATA` map.
+    /// Existing STM32, Kinetis, and SAM3X layouts stay on the generic path.
+    pub fn set_usart_sercom(&mut self, index: usize) -> bool {
+        let Some(Dev::Usart(uart)) = self.devs.get_mut(index) else {
+            return false;
+        };
+        uart.sercom = true;
+        uart.rx_ie = 1 << 2;
+        uart.gate_rx = true;
+        if uart.cr1_off < 0 {
+            uart.cr1_off = 0x14;
+        }
+        if !uart.controls.iter().any(|(off, _)| *off == 0x14) {
+            uart.controls.push((0x14, 0));
+        }
         self.refresh_uart_live();
         true
     }
@@ -1117,6 +1139,13 @@ impl Engine {
     pub fn usart_rx_active(&self, index: u32) -> (bool, bool, u32) {
         match self.devs.get(index as usize) {
             Some(Dev::Usart(uart)) => {
+                if uart.sercom {
+                    let ctrlb = uart.ctrl_word(0x04);
+                    let inten = uart.cr1();
+                    let receiver = ctrlb & (1 << 17) != 0;
+                    let rx_irq = inten & (1 << 2) != 0;
+                    return (receiver, rx_irq, uart.rx_polls);
+                }
                 let cr1 = uart.cr1();
                 let receiver = uart.rx_on != 0 && cr1 & uart.rx_on == uart.rx_on;
                 let rx_irq = uart.rx_ie != 0 && cr1 & uart.rx_ie != 0;
@@ -6046,8 +6075,25 @@ fn is_word_owner(owner: &str) -> bool {
 
 enum UsartWrite { Done, Data, Control, Fallback }
 
+const SERCOM_CTRLA: u32 = 0x00;
+const SERCOM_CTRLB: u32 = 0x04;
+const SERCOM_BAUD: u32 = 0x0C;
+const SERCOM_INTENCLR: u32 = 0x14;
+const SERCOM_INTENSET: u32 = 0x16;
+const SERCOM_INTFLAG: u32 = 0x18;
+const SERCOM_STATUS: u32 = 0x1A;
+const SERCOM_SYNCBUSY: u32 = 0x1C;
+const SERCOM_DATA: u32 = 0x28;
+const SERCOM_SWRST: u32 = 1 << 0;
+const SERCOM_DRE: u32 = 1 << 0;
+const SERCOM_TXC: u32 = 1 << 1;
+const SERCOM_RXC: u32 = 1 << 2;
+
 impl Usart {
     fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
+        if self.sercom {
+            return self.read_sercom(offset, size);
+        }
         if offset == self.data_off {
             if self.rx.is_empty() { return Some(0); }
             let byte = self.rx.remove(0) as u32;
@@ -6068,6 +6114,9 @@ impl Usart {
     }
 
     fn write(&mut self, offset: u32, size: u32, value: u32) -> UsartWrite {
+        if self.sercom {
+            return self.write_sercom(offset, size, value);
+        }
         if offset == self.data_off {
             let byte = (value & 0xFF) as u8;
             if self.tx.len() < TX_CAP { self.tx.push(byte); } else { self.dropped += 1; }
@@ -6136,7 +6185,172 @@ impl Usart {
 
     fn cr1(&self) -> u32 {
         if self.cr1_off < 0 { return 0; }
-        self.controls.iter().find(|(off, _)| *off == self.cr1_off as u32).map(|(_, val)| *val).unwrap_or(0)
+        self.ctrl_word(self.cr1_off as u32)
+    }
+
+    fn ctrl_word(&self, off: u32) -> u32 {
+        self.controls.iter().find(|(base, _)| *base == off).map(|(_, val)| *val).unwrap_or(0)
+    }
+
+    fn set_ctrl_word(&mut self, off: u32, value: u32) {
+        if let Some((_, slot)) = self.controls.iter_mut().find(|(base, _)| *base == off) {
+            *slot = value;
+        } else {
+            self.controls.push((off, value));
+        }
+    }
+
+    fn read_sercom(&mut self, offset: u32, size: u32) -> Option<u32> {
+        if size != 1 && size != 2 && size != 4 {
+            return None;
+        }
+        if offset == SERCOM_DATA {
+            return Some(self.pop_rx() & mask(size));
+        }
+        if offset == SERCOM_INTFLAG {
+            self.rx_polls = self.rx_polls.saturating_add(1);
+            return Some(self.sercom_intflag() & mask(size));
+        }
+        if offset == SERCOM_STATUS {
+            return Some(0);
+        }
+        if offset == SERCOM_SYNCBUSY {
+            return Some(0);
+        }
+        if offset == SERCOM_INTENCLR || offset == SERCOM_INTENSET {
+            let inten = self.ctrl_word(SERCOM_INTENCLR) & 0xFF;
+            if size == 1 {
+                return Some(inten);
+            }
+            // INTENCLR at +0x14 and INTENSET at +0x16 both read the enable mask.
+            if offset == SERCOM_INTENCLR && size == 2 {
+                return Some(inten | (inten << 8));
+            }
+            if offset == SERCOM_INTENCLR && size == 4 {
+                return Some(inten | (inten << 16));
+            }
+            return Some(inten);
+        }
+        if let Some(index) = self.control_index(offset, size) {
+            let (base, mut word) = self.controls[index];
+            if base == SERCOM_CTRLA {
+                word &= !SERCOM_SWRST;
+            }
+            return Some(extract(word, offset, size, base));
+        }
+        // Reserved SERCOM USART bytes read as zero so a window poll cannot stall.
+        if offset < self.size {
+            return Some(0);
+        }
+        None
+    }
+
+    fn write_sercom(&mut self, offset: u32, size: u32, value: u32) -> UsartWrite {
+        if size != 1 && size != 2 && size != 4 {
+            return UsartWrite::Fallback;
+        }
+        if offset == SERCOM_DATA {
+            return self.push_tx(value);
+        }
+        if offset == SERCOM_CTRLA {
+            if value & SERCOM_SWRST != 0 {
+                self.reset_sercom();
+                return UsartWrite::Control;
+            }
+            let stored = insert(self.ctrl_word(SERCOM_CTRLA), offset, size, SERCOM_CTRLA, value) & !SERCOM_SWRST;
+            self.set_ctrl_word(SERCOM_CTRLA, stored);
+            return UsartWrite::Done;
+        }
+        if offset == SERCOM_INTENCLR {
+            let inten = (self.ctrl_word(SERCOM_INTENCLR) & 0xFF) & !(value & 0xFF);
+            self.set_ctrl_word(SERCOM_INTENCLR, inten);
+            self.note_tx_edges();
+            return UsartWrite::Control;
+        }
+        if offset == SERCOM_INTENSET {
+            let inten = (self.ctrl_word(SERCOM_INTENCLR) & 0xFF) | (value & 0xFF);
+            self.set_ctrl_word(SERCOM_INTENCLR, inten);
+            self.note_tx_edges();
+            return UsartWrite::Control;
+        }
+        if offset == SERCOM_INTFLAG {
+            if value & SERCOM_TXC != 0 {
+                self.tc = false;
+                self.note_tx_edges();
+            }
+            return UsartWrite::Control;
+        }
+        if offset == SERCOM_STATUS || offset == SERCOM_SYNCBUSY {
+            return UsartWrite::Done;
+        }
+        if offset == SERCOM_CTRLB || offset == SERCOM_BAUD || offset == 0x0E {
+            let base = if offset == 0x0E { SERCOM_BAUD } else { offset };
+            let merged = insert(self.ctrl_word(base), offset, size, base, value);
+            self.set_ctrl_word(base, merged);
+            return UsartWrite::Done;
+        }
+        if offset < self.size {
+            return UsartWrite::Done;
+        }
+        UsartWrite::Fallback
+    }
+
+    fn pop_rx(&mut self) -> u32 {
+        if self.rx.is_empty() {
+            return 0;
+        }
+        let byte = self.rx.remove(0) as u32;
+        if self.rx.is_empty() || self.rx_level {
+            self.armed = false;
+        }
+        byte
+    }
+
+    fn push_tx(&mut self, value: u32) -> UsartWrite {
+        let byte = (value & 0xFF) as u8;
+        if self.tx.len() < TX_CAP {
+            self.tx.push(byte);
+        } else {
+            self.dropped += 1;
+        }
+        if self.tx_model && !self.paced {
+            self.txe = false;
+            self.tc = false;
+            self.phase = PHASE_STAGED;
+            self.quiet = false;
+            self.note_tx_edges();
+        }
+        UsartWrite::Data
+    }
+
+    fn sercom_intflag(&self) -> u32 {
+        let mut flags = 0;
+        if self.txe {
+            flags |= SERCOM_DRE;
+        }
+        if self.tc {
+            flags |= SERCOM_TXC;
+        }
+        if !self.rx.is_empty() {
+            flags |= SERCOM_RXC;
+        }
+        flags
+    }
+
+    fn reset_sercom(&mut self) {
+        for (_, val) in &mut self.controls {
+            *val = 0;
+        }
+        self.rx.clear();
+        self.armed = false;
+        self.phase = PHASE_IDLE;
+        self.txe = true;
+        self.tc = true;
+        self.txe_line = false;
+        self.tc_line = false;
+        self.quiet = false;
+        self.edge = false;
+        self.rx_polls = 0;
     }
 
     fn note_tx_edges(&mut self) {
@@ -8122,6 +8336,109 @@ mod tests {
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         eng
+    }
+
+    fn sercom_usart(base: u32, irq: i32) -> Engine {
+        let mut eng = Engine::new();
+        let info = JigUsartInfo {
+            base,
+            size: 0x400,
+            data_off: 0x28,
+            status_off: 0x18,
+            tx_empty: 0x01,
+            tx_complete: 0x02,
+            rx_ready: 0x04,
+            rx_irq: irq,
+            rx_level: 1,
+            cr1_off: 0x14,
+            txeie: 0x01,
+            tcie: 0x02,
+            tx_irq: irq,
+            tx_model: 1,
+            paced: 0,
+            linked: 0,
+        };
+        let index = eng.add_usart(&info);
+        let controls = [0x00u32, 0x04, 0x0C, 0x14]
+            .into_iter()
+            .map(|off| JigCell { off, val: 0 })
+            .collect::<Vec<_>>();
+        let state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 1,
+            tc: 1,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: controls.len() as u32,
+        };
+        assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
+        assert!(eng.set_usart_sercom(index));
+        eng
+    }
+
+    #[test]
+    fn sercom_usart_swrst_syncbusy_inten_intflag_data_and_irq() {
+        let base = 0x4200_0800u32;
+        let mut eng = sercom_usart(base, 9);
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base, 4).unwrap() & 1, 0, "CTRLA.SWRST self-clears");
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 4), Some(0), "SYNCBUSY");
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 1), Some(0));
+
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x6), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0x6));
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 1 << 16 | 1 << 17), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x1C, 4), Some(0));
+
+        assert!(matches!(eng.on_mmio_write(base + 0x16, 1, 0x07), Effect::Done | Effect::Uart(_)));
+        assert_eq!(eng.ext_pending[9], 1, "DRE IRQ");
+        assert_eq!(eng.on_mmio_read(base + 0x16, 1), Some(0x07));
+        assert_eq!(eng.on_mmio_read(base + 0x14, 1), Some(0x07));
+        assert!(matches!(eng.on_mmio_write(base + 0x14, 1, 0x01), Effect::Done | Effect::Uart(_)));
+        assert_eq!(eng.on_mmio_read(base + 0x14, 1), Some(0x06));
+        assert_eq!(eng.on_mmio_read(base + 0x16, 1), Some(0x06));
+
+        let flag = eng.on_mmio_read(base + 0x18, 1).unwrap();
+        assert_eq!(flag & 0x3, 0x3, "DRE and TXC ready");
+        assert_eq!(eng.on_mmio_read(base + 0x18, 2).unwrap() & 0x3, 0x3);
+        assert_eq!(eng.on_mmio_read(base + 0x18, 4).unwrap() & 0x3, 0x3);
+        assert_eq!(eng.on_mmio_read(base + 0x1A, 2), Some(0), "STATUS");
+
+        assert!(matches!(eng.on_mmio_write(base + 0x18, 1, 0x02), Effect::Done | Effect::Uart(_)));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x02, 0, "TXC write-1-to-clear");
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x01, 0, "DRE stays set");
+
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, b'A' as u32), Effect::Done | Effect::Uart(_)));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 2, b'B' as u32), Effect::Done | Effect::Uart(_)));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 4, b'C' as u32), Effect::Done | Effect::Uart(_)));
+        let mut tx = [0u8; 8];
+        let n = eng.copy_bytes(0, true, tx.as_mut_ptr(), tx.len() as u32);
+        assert_eq!(&tx[..n as usize], b"ABC");
+
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(b"Z");
+        }
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "RXC");
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(b'Z' as u32));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 2), Some(0));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(b"Q");
+        }
+        eng.clock_chunk(1, 1);
+        assert_eq!(eng.ext_pending[9], 1, "RXC IRQ");
+
+        let mut f1 = f1_usart(0x4001_3800);
+        assert!(matches!(f1.on_mmio_write(0x4001_380C, 4, 0x200C), Effect::Done));
+        assert_eq!(f1.on_mmio_read(0x4001_3800, 4).unwrap() & 0xC0, 0xC0);
+        let mut v2 = v2_usart(0x4000_4C00);
+        assert!(matches!(v2.on_mmio_write(0x4000_4C00, 4, 0xD), Effect::Done));
+        assert_ne!(v2.on_mmio_read(0x4000_4C1C, 4).unwrap() & (1 << 21), 0);
     }
 
     #[test]

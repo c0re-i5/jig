@@ -908,6 +908,12 @@ fn label_samd(base: u32) -> Option<&'static str> {
         0x4000_1000 => Some("WDT"),
         0x4000_1800 => Some("EIC"),
         0x4100_4400 => Some("PORT"),
+        0x4200_0800 => Some("SERCOM0"),
+        0x4200_0C00 => Some("SERCOM1"),
+        0x4200_1000 => Some("SERCOM2"),
+        0x4200_1400 => Some("SERCOM3"),
+        0x4200_1800 => Some("SERCOM4"),
+        0x4200_1C00 => Some("SERCOM5"),
         _ => None,
     }
 }
@@ -1632,6 +1638,8 @@ mod tests {
         assert_eq!(label_for_chip("stm32l432", 0x4000_4C00), Some("UART4"));
         assert_eq!(label_for_chip("samd21", 0x4000_0C00), Some("GCLK"));
         assert_eq!(label_for_chip("samr21", 0x4000_0800), Some("SYSCTRL"));
+        assert_eq!(label_for_chip("samd21", 0x4200_0800), Some("SERCOM0"));
+        assert_eq!(label_for_chip("samr21", 0x4200_1C00), Some("SERCOM5"));
         assert_eq!(label_for_chip("stm32f405", 0x4002_1000), Some("GPIOE"));
         assert_eq!(label_for_chip("stm32f405", 0x4000_0C00), Some("TIM5"));
     }
