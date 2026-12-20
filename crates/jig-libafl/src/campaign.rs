@@ -703,17 +703,19 @@ impl Campaign {
         out
     }
 
-    pub(crate) fn active_rx_uarts(&self) -> Vec<(String, bool, u32)> {
+    pub(crate) fn active_rx_uarts(&self) -> Vec<(String, bool, u32, u32)> {
         let mut out = Vec::new();
         for (name, index) in &self.all_uarts {
             let (ue_re, rxneie, polls) = self.eng.usart_rx_active(*index);
-            if ue_re && (rxneie || polls > 0) {
-                out.push((name.clone(), rxneie, polls));
+            let reads = self.eng.usart_rx_reads(*index);
+            if ue_re && (rxneie || polls > 0 || reads > 0) {
+                out.push((name.clone(), rxneie, polls, reads));
             }
         }
         out.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.0.cmp(&b.0))
         });
         out
