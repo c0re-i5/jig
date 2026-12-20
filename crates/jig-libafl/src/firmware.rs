@@ -79,12 +79,12 @@ pub fn infer_raw_bin_base(raw: &[u8]) -> u32 {
         return DEFAULT_FLASH_BASE;
     }
     let file_len = raw.len() as u32;
-    let words = (raw.len() / 4).min(16);
+    let words = (raw.len() / 4).min(64);
     let mut handlers = Vec::new();
     for index in 1..words {
         let off = index * 4;
         let word = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        if word == 0 || (word & 1) == 0 {
+        if word == 0 {
             continue;
         }
         let pc = word & !1;
@@ -96,15 +96,29 @@ pub fn infer_raw_bin_base(raw: &[u8]) -> u32 {
         return DEFAULT_FLASH_BASE;
     }
     let default_end = DEFAULT_FLASH_BASE.saturating_add(file_len);
-    if handlers
+    let fits_default = handlers
         .iter()
-        .all(|&pc| pc >= DEFAULT_FLASH_BASE && pc < default_end)
-    {
-        return DEFAULT_FLASH_BASE;
-    }
+        .all(|&pc| pc >= DEFAULT_FLASH_BASE && pc < default_end);
     let min_handler = *handlers.iter().min().unwrap();
     let max_handler = *handlers.iter().max().unwrap();
     let hi = min_handler & !0xFFF;
+    let vtor_literal = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|bytes| u32::from_le_bytes(*bytes) == hi);
+    if min_handler >= 0x0800_1000
+        && hi > DEFAULT_FLASH_BASE
+        && handlers
+            .iter()
+            .all(|&pc| pc >= hi && pc < hi.saturating_add(file_len))
+        && (!fits_default || vtor_literal)
+    {
+        return hi;
+    }
+    if fits_default {
+        return DEFAULT_FLASH_BASE;
+    }
     if hi < DEFAULT_FLASH_BASE {
         return DEFAULT_FLASH_BASE;
     }
@@ -434,7 +448,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
             || (0x4100_0000..0x4110_0000).contains(&w)
             || (0x4800_0000..0x4810_0000).contains(&w)
             || (0x5000_0000..0x5100_0000).contains(&w)
-            || (0x5800_0000..0x5810_0000).contains(&w);
+            || (0x5800_0000..0x5802_0000).contains(&w);
         if in_periph {
             let aligned = w & !0x3FF;
             *counts.entry(aligned).or_insert(0) += 1;
@@ -815,6 +829,9 @@ fn guess_chip(
     cpu_arch: Option<u8>,
 ) -> Option<String> {
     let has = |addr: u32| counts.contains_key(&addr);
+    let has_window = |start: u32, end: u32| counts.keys().any(|&addr| addr >= start && addr < end);
+    let ahb2_gpio = has_window(0x4800_0000, 0x4800_2000);
+    let rcc_5800 = has_window(0x5800_0000, 0x5802_0000);
     let mut f4_score: usize = 0;
     let mut f1_score: usize = 0;
     let mut l1_score: usize = 0;
@@ -888,7 +905,7 @@ fn guess_chip(
     if has(0x4001_3800) {
         l4_score += 2;
     }
-    if has(0x4800_0000) {
+    if ahb2_gpio {
         l4_score += 3;
     }
     if has(0x4800_0400) {
@@ -897,11 +914,11 @@ fn guess_chip(
     if usart_isr {
         l4_score += 2;
     }
-    if !has(0x4800_0000) || has(0x4001_0800) || has(0x4002_0000) || has(0x4002_3800) {
+    if !ahb2_gpio || has(0x4001_0800) || has(0x4002_0000) || has(0x4002_3800) {
         l4_score = 0;
     }
     // F1 GPIO sits at 0x40010800. AHB2 GPIO plus F1 RCC is never an F1 part.
-    if has(0x4800_0000) && has(0x4002_1000) && !has(0x4001_0800) {
+    if ahb2_gpio && has(0x4002_1000) && !has(0x4001_0800) {
         f1_score = 0;
     }
 
@@ -991,8 +1008,8 @@ fn guess_chip(
         l4_score = 0;
         sam3x_score = 0;
     }
-    if has(0x5800_0000) && stm32_image {
-        if has(0x5801_0000) || has(0x5800_1400) {
+    if rcc_5800 && stm32_image {
+        if has_window(0x5801_0000, 0x5802_0000) || has(0x5800_1400) {
             return Some("stm32wl".to_string());
         }
         return Some("stm32wb".to_string());
@@ -1036,7 +1053,7 @@ fn guess_chip(
         }
         return Some("stm32l4".to_string());
     }
-    if has(0x4800_0000)
+    if ahb2_gpio
         && has(0x4002_1000)
         && !has(0x4001_0800)
         && stm32_image
@@ -2065,6 +2082,44 @@ mod tests {
     }
 
     #[test]
+    fn inspect_detects_ahb2_gpio_and_5800_windows_without_port_a_or_rcc_base() {
+        let gpiob = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0400,
+        ]);
+        let report = inspect_firmware(&gpiob, None).expect("gpiob");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x4800_0000));
+
+        let pwr = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_0400,
+            0x4800_0400,
+            0x4001_3800,
+        ]);
+        let report = inspect_firmware(&pwr, None).expect("pwr");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+
+        let flash = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_4000,
+            0x4800_0800,
+            0x4001_3800,
+        ]);
+        let report = inspect_firmware(&flash, None).expect("flash");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+    }
+
+    #[test]
     fn elf_m0_attributes_select_f0_over_l4() {
         let mut vectors = blob_with_words(&[
             0x2001_0000,
@@ -2143,5 +2198,20 @@ mod tests {
 
         let forced = inspect_firmware(&offset, Some(0x0800_0000)).expect("forced");
         assert_eq!(forced.base, 0x0800_0000);
+    }
+
+    #[test]
+    fn raw_bin_even_flash_vector_word_infers_0800c000() {
+        let mut image = vec![0u8; 80 * 1024];
+        image[0..4].copy_from_slice(&0x2000_8000u32.to_le_bytes());
+        image[4..8].copy_from_slice(&0x0800_C4BDu32.to_le_bytes());
+        image[8..12].copy_from_slice(&0x0800_C501u32.to_le_bytes());
+        image[12..16].copy_from_slice(&0x0801_2001u32.to_le_bytes());
+        image[0x34..0x38].copy_from_slice(&0x0801_AB38u32.to_le_bytes());
+        assert!(0x0801_2000 < 0x0800_0000 + image.len() as u32);
+        assert!(0x0801_AB38 >= 0x0800_0000 + image.len() as u32);
+        assert_eq!(infer_raw_bin_base(&image), 0x0800_C000);
+        let report = inspect_firmware(&image, None).expect("offset even");
+        assert_eq!(report.base, 0x0800_C000);
     }
 }

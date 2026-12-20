@@ -3868,6 +3868,17 @@ impl Engine {
         )
     }
 
+    fn counter_timer_alarm_write(&self, addr: u32) -> bool {
+        let Some(index) = self.find_dev(addr) else {
+            return false;
+        };
+        let Dev::Tim(tim) = &self.devs[index] else {
+            return false;
+        };
+        let offset = addr.wrapping_sub(tim.base);
+        offset == 0x0C || (0x34..=0x40).contains(&offset)
+    }
+
     fn counter_poll_key(&self, addr: u32) -> Option<u32> {
         if addr == 0xE000_E010 || addr == 0xE000_E018 {
             return Some(0xE000_E010);
@@ -3895,14 +3906,31 @@ impl Engine {
         let Some(index) = self.find_dev(key) else {
             return;
         };
-        let (cpu_hz, tim_hz, div) = {
+        let (cpu_hz, tim_hz, div, ticks) = {
             let Dev::Tim(tim) = &self.devs[index] else {
                 return;
             };
             let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
             let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
-            (cpu_hz.max(1), tim_hz.max(1), div.max(1))
+            let mut ticks = ticks;
+            let dier = tim.cells.get(0x0C);
+            let cnt = tim.cells.get(0x24);
+            for channel in 0..4 {
+                if dier & (1 << (channel + 1)) == 0 {
+                    continue;
+                }
+                let ccr = tim.ccr[channel];
+                if ccr > cnt {
+                    ticks = ticks.min(ccr - cnt);
+                } else {
+                    ticks = 0;
+                }
+            }
+            (cpu_hz.max(1), tim_hz.max(1), div.max(1), ticks)
         };
+        if ticks == 0 {
+            return;
+        }
         let cycles = ((ticks as u64)
             .saturating_mul(cpu_hz as u64)
             .saturating_mul(div as u64)
@@ -3921,7 +3949,7 @@ impl Engine {
         if self.delegate {
             return Effect::Fallback;
         }
-        if self.counter_io_addr(addr) {
+        if self.counter_io_addr(addr) || self.counter_timer_alarm_write(addr) {
             self.counter_polls = 0;
             self.counter_poll_addr = 0;
         }
@@ -11848,8 +11876,6 @@ mod tests {
         assert!(eng.guest_write(0x4000_0028, 4, 0));
         assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF_FFFF));
         assert!(eng.guest_write(0x4000_0024, 4, 0));
-        assert!(eng.guest_write(0x4000_0034, 4, 0x40));
-        assert!(eng.guest_write(0x4000_000C, 4, 0x03));
         assert!(eng.guest_write(0x4000_0000, 4, 1));
         eng.refresh_clock_live();
         for _ in 0..4 {
@@ -11860,7 +11886,26 @@ mod tests {
             last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
         }
         assert!(last > 0x40, "delay-loop CNT polls must advance, got {last}");
-        assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT crosses CCR1");
+
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0034, 4, 0x40));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x03));
+        eng.ext_pending[28] = 0;
+        for _ in 0..24 {
+            last = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        }
+        assert!(last <= 0x40, "compare-armed CNT jump must land at CCR, got {last}");
+        assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT reaches CCR1");
+
+        let before = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        for step in 0..16 {
+            assert!(eng.guest_write(0x4000_0034, 4, before.saturating_add(8 + step)));
+            let now = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            assert!(
+                now <= before.saturating_add(1),
+                "alarm rewrite must not fast-forward CNT, before={before} now={now}"
+            );
+        }
 
         let mut eng = systick_engine();
         program_systick(&mut eng, 8);
