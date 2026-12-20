@@ -109,9 +109,13 @@ jig-libafl [N]
 | `stm32f405` | Cortex-M4F | 1 MiB flash, 128 KiB SRAM, 64 KiB CCM |
 | `stm32f407` | Cortex-M4F | same as `stm32f405`, plus Ethernet and USB OTG HS |
 | `stm32f429` | Cortex-M4F | 2 MiB flash, 192 KiB SRAM, 64 KiB CCM, Ethernet and USB OTG HS |
+| `stm32l152`, `stm32l1` | Cortex-M3 | 512 KiB flash at `0x08000000`, 80 KiB SRAM |
+| `stm32l4`, `stm32l476`, `stm32l432` | Cortex-M4F | 1 MiB flash at `0x08000000`, 128 KiB SRAM |
+| `sam3x`, `sam3x8e` | Cortex-M3 | 512 KiB flash at `0x00080000`, 96 KiB SRAM |
+| `samd21`, `samd`, `samr21` | Cortex-M0 | 256 KiB flash at `0x00000000`, 32 KiB SRAM |
 | `kinetis_k64f`, `mk64f12` | Cortex-M4F | 1 MiB flash at `0x00000000`, 256 KiB SRAM at `0x1FFF0000` |
 
-STM32 windows include GPIO, RCC, USART/UART, timers, DMA, SPI, I2C, ADC, EXTI, and the watchdog, flash, and debug blocks for that family. Every F4 profile includes USB OTG FS; `stm32f407` and `stm32f429` also include USB OTG HS. `kinetis_k64f` and `mk64f12` are one profile: SIM, MCG, OSC, watchdog, PORTA–PORTE, GPIOA–GPIOE, and UART0–UART5.
+STM32 windows include GPIO, RCC, USART/UART, timers, DMA, SPI, I2C, ADC, EXTI, and the watchdog, flash, and debug blocks for that family. Every F4 profile includes USB OTG FS; `stm32f407` and `stm32f429` also include USB OTG HS. The L4 profile maps AHB2 GPIO, L4 RCC ready bits, and the L4 USART register layout. `sam3x` models PMC oscillator, PLL, and master-clock ready bits. `samd21` and `samr21` model SYSCTRL source-ready bits and GCLK `SYNCBUSY`. `kinetis_k64f` and `mk64f12` are one profile: SIM, MCG, OSC, watchdog, PORTA–PORTE, GPIOA–GPIOE, and UART0–UART5. `init` sizes flash to the loaded image and sets `vector_base` from a plausible Cortex-M table, including one placed after a boot gap.
 
 Starter files: [examples/stm32f407_generic.yaml](examples/stm32f407_generic.yaml) and [examples/kinetis_k64f_generic.yaml](examples/kinetis_k64f_generic.yaml). [docs/adding-a-board.md](docs/adding-a-board.md) is the longer map.
 

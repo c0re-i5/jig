@@ -24,7 +24,7 @@ pub mod protocol;
 pub mod smoke;
 pub mod triage;
 mod tui;
-mod unicorn_ffi;
+pub(crate) mod unicorn_ffi;
 
 pub use campaign::{BootReport, Campaign, SeedReport};
 pub use guest::{ExecReport, Guest, MAP_SIZE};

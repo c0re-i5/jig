@@ -9,6 +9,7 @@
 //! bytes a run touched, the same contract as the C hook.
 
 mod boot;
+mod clock;
 mod engine;
 mod flashalias;
 mod kinetis;
@@ -19,6 +20,7 @@ mod poll;
 mod usb_otg;
 
 pub use boot::StepGate;
+pub use clock::{ClockInfo, CLK_SAM_GCLK, CLK_SAM_PMC, CLK_SAM_SYSCTRL};
 pub use kinetis::{
     pfsize as k64_pfsize, ramsize as k64_ramsize, K64Info, K64_GPIO, K64_MCG, K64_OSC, K64_PORT,
     K64_SIM, K64_WDOG,
