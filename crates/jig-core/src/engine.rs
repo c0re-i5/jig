@@ -131,6 +131,8 @@ struct Usart {
     controls: Vec<(u32, u32)>,
     tx: Vec<u8>,
     rx: Vec<u8>,
+    /// Bytes shifted in by a SERCOM SPI master `DATA` write, waiting for a `DATA` read.
+    spi_rx: Vec<u8>,
     dropped: u32,
     armed: bool,
     phase: u32,
@@ -857,6 +859,7 @@ impl Engine {
             controls: Vec::new(),
             tx: Vec::new(),
             rx: Vec::new(),
+            spi_rx: Vec::new(),
             dropped: 0,
             armed: false,
             phase: PHASE_IDLE,
@@ -1946,6 +1949,7 @@ impl Engine {
         uart.tx = tx.to_vec();
         uart.rx = rx.to_vec();
         uart.edge = false;
+        uart.unstash_spi_rx();
         self.refresh_clock_live();
         true
     }
@@ -2639,7 +2643,10 @@ impl Engine {
     fn idle_view(&self) -> Option<(u32, bool)> {
         let index = self.idle_uart?;
         match self.devs.get(index) {
-            Some(Dev::Usart(uart)) => Some((uart.tx.len() as u32, uart.rx.is_empty())),
+            Some(Dev::Usart(uart)) => Some((
+                uart.tx.len() as u32,
+                uart.rx.is_empty() && uart.spi_rx.is_empty(),
+            )),
             Some(Dev::Usb(usb)) => Some(usb.idle_view()),
             Some(Dev::Bus(bus)) => bus.idle_view(),
             _ => None,
@@ -5982,6 +5989,7 @@ fn uart_clock_live(uart: &Usart) -> bool {
     uart.edge
         || uart.armed
         || !uart.rx.is_empty()
+        || !uart.spi_rx.is_empty()
         || (uart.tx_model && !uart.quiet)
 }
 
@@ -6088,6 +6096,10 @@ const SERCOM_SWRST: u32 = 1 << 0;
 const SERCOM_DRE: u32 = 1 << 0;
 const SERCOM_TXC: u32 = 1 << 1;
 const SERCOM_RXC: u32 = 1 << 2;
+const SERCOM_MODE_SPI_MASTER: u32 = 0x3;
+const SERCOM_RXEN: u32 = 1 << 17;
+/// Snapshot slots live outside the 0x400 SERCOM window so MMIO cannot see them.
+const SERCOM_SPI_SNAP: u32 = 0x1000;
 
 impl Usart {
     fn read(&mut self, offset: u32, size: u32) -> Option<u32> {
@@ -6205,7 +6217,7 @@ impl Usart {
             return None;
         }
         if offset == SERCOM_DATA {
-            return Some(self.pop_rx() & mask(size));
+            return Some(self.pop_sercom_rx() & mask(size));
         }
         if offset == SERCOM_INTFLAG {
             self.rx_polls = self.rx_polls.saturating_add(1);
@@ -6250,6 +6262,9 @@ impl Usart {
             return UsartWrite::Fallback;
         }
         if offset == SERCOM_DATA {
+            if self.sercom_spi_master() {
+                return self.spi_master_transfer(value);
+            }
             return self.push_tx(value);
         }
         if offset == SERCOM_CTRLA {
@@ -6331,10 +6346,107 @@ impl Usart {
         if self.tc {
             flags |= SERCOM_TXC;
         }
-        if !self.rx.is_empty() {
+        if self.sercom_rx_ready() {
             flags |= SERCOM_RXC;
         }
         flags
+    }
+
+    fn sercom_mode(&self) -> u32 {
+        (self.ctrl_word(SERCOM_CTRLA) >> 2) & 0x7
+    }
+
+    fn sercom_spi_master(&self) -> bool {
+        self.sercom && self.sercom_mode() == SERCOM_MODE_SPI_MASTER
+    }
+
+    fn sercom_spi_rxen(&self) -> bool {
+        let ctrlb = self.ctrl_word(SERCOM_CTRLB);
+        // RXEN enables the receiver. An unwritten CTRLB still completes the shift.
+        ctrlb == 0 || ctrlb & SERCOM_RXEN != 0
+    }
+
+    fn sercom_rx_ready(&self) -> bool {
+        if self.sercom_spi_master() {
+            !self.spi_rx.is_empty()
+        } else {
+            !self.rx.is_empty()
+        }
+    }
+
+    fn pop_sercom_rx(&mut self) -> u32 {
+        if !self.sercom_spi_master() {
+            return self.pop_rx();
+        }
+        if self.spi_rx.is_empty() {
+            return 0;
+        }
+        let byte = self.spi_rx.remove(0) as u32;
+        if self.spi_rx.is_empty() || self.rx_level {
+            self.armed = false;
+        }
+        self.stash_spi_rx();
+        byte
+    }
+
+    fn spi_master_transfer(&mut self, _value: u32) -> UsartWrite {
+        if self.sercom_spi_rxen() {
+            let byte = if self.rx.is_empty() {
+                0
+            } else {
+                self.rx.remove(0)
+            };
+            self.spi_rx.push(byte);
+            self.armed = false;
+            self.stash_spi_rx();
+        }
+        self.txe = true;
+        self.tc = true;
+        self.phase = PHASE_IDLE;
+        self.quiet = true;
+        self.note_tx_edges();
+        UsartWrite::Control
+    }
+
+    fn stash_spi_rx(&mut self) {
+        self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+        if self.spi_rx.is_empty() {
+            return;
+        }
+        self.controls
+            .push((SERCOM_SPI_SNAP, self.spi_rx.len() as u32));
+        for (index, chunk) in self.spi_rx.chunks(4).enumerate() {
+            let mut word = 0u32;
+            for (byte_i, byte) in chunk.iter().enumerate() {
+                word |= (*byte as u32) << (8 * byte_i);
+            }
+            self.controls
+                .push((SERCOM_SPI_SNAP + 4 + (index as u32) * 4, word));
+        }
+    }
+
+    fn unstash_spi_rx(&mut self) {
+        self.spi_rx.clear();
+        if !self.sercom {
+            self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+            return;
+        }
+        let len = self.ctrl_word(SERCOM_SPI_SNAP) as usize;
+        if len == 0 {
+            self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
+            return;
+        }
+        self.spi_rx.reserve(len);
+        let words = len.div_ceil(4);
+        for index in 0..words {
+            let word = self.ctrl_word(SERCOM_SPI_SNAP + 4 + (index as u32) * 4);
+            for byte_i in 0..4 {
+                if self.spi_rx.len() == len {
+                    break;
+                }
+                self.spi_rx.push(((word >> (8 * byte_i)) & 0xFF) as u8);
+            }
+        }
     }
 
     fn reset_sercom(&mut self) {
@@ -6342,6 +6454,8 @@ impl Usart {
             *val = 0;
         }
         self.rx.clear();
+        self.spi_rx.clear();
+        self.controls.retain(|(off, _)| *off < SERCOM_SPI_SNAP);
         self.armed = false;
         self.phase = PHASE_IDLE;
         self.txe = true;
@@ -6384,7 +6498,7 @@ impl Usart {
 
     fn take_rx(&mut self) -> Option<u32> {
         if self.rx_irq < 0 { return None; }
-        if self.rx.is_empty() {
+        if !self.sercom_rx_ready() {
             self.armed = false;
             return None;
         }
@@ -8439,6 +8553,142 @@ mod tests {
         let mut v2 = v2_usart(0x4000_4C00);
         assert!(matches!(v2.on_mmio_write(0x4000_4C00, 4, 0xD), Effect::Done));
         assert_ne!(v2.on_mmio_read(0x4000_4C1C, 4).unwrap() & (1 << 21), 0);
+    }
+
+    fn sercom_spi_master_ready(base: u32, irq: i32) -> Engine {
+        let mut eng = sercom_usart(base, irq);
+        assert!(matches!(eng.on_mmio_write(base, 4, 1), Effect::Done));
+        // CTRLA.ENABLE | MODE=0x3 (SPI master)
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x2 | (0x3 << 2)), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 1 << 17), Effect::Done));
+        eng
+    }
+
+    fn snapshot_usart(eng: &Engine, index: u32) -> (JigUsartState, Vec<JigCell>, Vec<u8>, Vec<u8>) {
+        let mut state = JigUsartState {
+            tx_dropped: 0,
+            armed: 0,
+            phase: 0,
+            txe: 0,
+            tc: 0,
+            txe_line: 0,
+            tc_line: 0,
+            quiet: 0,
+            nctrl: 0,
+        };
+        assert!(eng.store_usart(index, &mut state));
+        let nctrl = eng.usart_ctrls(index, std::ptr::null_mut(), 0).max(0) as usize;
+        let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+        if nctrl > 0 {
+            eng.usart_ctrls(index, ctrl.as_mut_ptr(), nctrl as u32);
+        }
+        let mut tx = vec![0u8; eng.copy_bytes(index, true, std::ptr::null_mut(), 0).max(0) as usize];
+        if !tx.is_empty() {
+            let n = tx.len() as u32;
+            eng.copy_bytes(index, true, tx.as_mut_ptr(), n);
+        }
+        let mut rx = vec![0u8; eng.copy_bytes(index, false, std::ptr::null_mut(), 0).max(0) as usize];
+        if !rx.is_empty() {
+            let n = rx.len() as u32;
+            eng.copy_bytes(index, false, rx.as_mut_ptr(), n);
+        }
+        (state, ctrl, tx, rx)
+    }
+
+    #[test]
+    fn sercom_spi_master_data_sets_rxc_txc_and_skips_uart_tx() {
+        let base = 0x4200_1800u32;
+        let mut eng = sercom_spi_master_ready(base, 13);
+
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "RXC idle");
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0xA5), Effect::Done));
+        let flag = eng.on_mmio_read(base + 0x18, 1).unwrap();
+        assert_ne!(flag & 0x01, 0, "DRE stays set");
+        assert_ne!(flag & 0x02, 0, "TXC");
+        assert_ne!(flag & 0x04, 0, "RXC");
+        assert_eq!(eng.copy_bytes(0, true, std::ptr::null_mut(), 0), 0, "no UART TX capture");
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0), "empty queue shifts in 0x00");
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "RXC clears");
+
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(&[0x3C]);
+        }
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "queued MISO is not RXC yet");
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x11), Effect::Done));
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x3C));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+        assert_eq!(eng.copy_bytes(0, true, std::ptr::null_mut(), 0), 0);
+    }
+
+    #[test]
+    fn sercom_spi_master_back_to_back_transfers_and_rxc_irq() {
+        let base = 0x4200_1800u32;
+        let mut eng = sercom_spi_master_ready(base, 13);
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(&[0x10, 0x20, 0x30]);
+        }
+        for expect in [0x10u32, 0x20, 0x30] {
+            assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0xFF), Effect::Done));
+            assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "RXC");
+            assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(expect));
+            assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+        }
+
+        assert!(matches!(eng.on_mmio_write(base + 0x16, 1, 0x07), Effect::Done | Effect::Uart(_)));
+        eng.ext_pending[13] = 0;
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x55), Effect::Done));
+        eng.clock_chunk(1, 1);
+        assert_eq!(eng.ext_pending[13], 1, "RXC/TXC/DRE IRQ");
+    }
+
+    #[test]
+    fn sercom_usart_mode_keeps_rxc_clear_on_data_write() {
+        let base = 0x4200_0800u32;
+        let mut eng = sercom_usart(base, 9);
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x6), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(base + 0x04, 4, 1 << 16 | 1 << 17), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, b'A' as u32), Effect::Done | Effect::Uart(_)));
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "USART DATA write does not set RXC");
+        let mut tx = [0u8; 4];
+        let n = eng.copy_bytes(0, true, tx.as_mut_ptr(), tx.len() as u32);
+        assert_eq!(&tx[..n as usize], b"A");
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
+    }
+
+    #[test]
+    fn sercom_spi_master_snapshot_restore_and_swrst() {
+        let base = 0x4200_1800u32;
+        let mut eng = sercom_spi_master_ready(base, 13);
+        if let Dev::Usart(uart) = &mut eng.devs[0] {
+            uart.rx.extend_from_slice(&[0x5A, 0xA5]);
+        }
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x01), Effect::Done));
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0x2 | (0x3 << 2)));
+        assert_eq!(eng.on_mmio_read(base + 0x04, 4), Some(1 << 17));
+
+        let (state, ctrl, tx, rx) = snapshot_usart(&eng, 0);
+        assert_eq!(rx, vec![0xA5], "remaining MISO source");
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x02), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x5A));
+        assert!(matches!(eng.on_mmio_write(base, 4, 0x6), Effect::Done));
+
+        assert!(eng.load_usart(0, &state, &ctrl, &tx, &rx));
+        assert_eq!(eng.on_mmio_read(base, 4), Some(0x2 | (0x3 << 2)), "CTRLA MODE");
+        assert_eq!(eng.on_mmio_read(base + 0x04, 4), Some(1 << 17), "CTRLB.RXEN");
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "pending RXC");
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0x5A), "pending SPI RX byte");
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x03), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0xA5));
+        assert!(matches!(eng.on_mmio_write(base + 0x28, 1, 0x04), Effect::Done));
+        assert_ne!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0);
+        assert!(matches!(eng.on_mmio_write(base, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(base, 4).unwrap() & 1, 0, "CTRLA.SWRST self-clears");
+        assert_eq!(eng.on_mmio_read(base + 0x18, 1).unwrap() & 0x04, 0, "SWRST drops SPI RX");
+        assert_eq!(eng.on_mmio_read(base + 0x28, 1), Some(0));
     }
 
     #[test]
