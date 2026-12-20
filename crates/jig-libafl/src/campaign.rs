@@ -238,17 +238,20 @@ impl Campaign {
                 pc: read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32,
             },
         };
-        if mode == "instructions"
-            && (stop.status != "instruction_limit"
-                || stop.instructions != fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0))
-        {
-            return Err(format!(
-                "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
-                stop.instructions,
-                stop.status,
-                stop.detail,
-                fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0)
-            ));
+        if mode == "instructions" {
+            let wanted = fuzz.and_then(|f| f.checkpoint_instructions).unwrap_or(0);
+            // The run cap and the checkpoint can be the same count. Reaching
+            // that count is success even when the wall timeout expires on the
+            // same slice, as long as the guest did not fault or halt early.
+            let reached = stop.instructions >= wanted
+                && stop.status != "fault"
+                && stop.status != "halted";
+            if !reached {
+                return Err(format!(
+                    "instructions checkpoint stopped after {} instructions ({}: {}), wanted {}",
+                    stop.instructions, stop.status, stop.detail, wanted
+                ));
+            }
         }
         if let Some(index) = campaign.usb {
             if !campaign.eng.usb_cdc_ready(index as usize) {
@@ -1326,10 +1329,10 @@ impl Campaign {
                 "halted"
             } else if self.eng.faulted() || !detail.is_empty() || status != unicorn_ffi::UC_ERR_OK {
                 "fault"
-            } else if timed_out != 0 {
-                "timeout"
             } else if max_instructions != 0 && instructions >= max_instructions {
                 "instruction_limit"
+            } else if timed_out != 0 {
+                "timeout"
             } else {
                 "halted"
             };
