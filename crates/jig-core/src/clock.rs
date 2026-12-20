@@ -52,6 +52,12 @@ const ENABLE_BIT: u32 = 1 << 1;
 /// OSC8M comes out of reset enabled.
 const OSC8M_RESET: u32 = 0x0000_0702;
 
+/// GCLK CTRL.SWRST is bit 0 of the byte at +0x00.
+const GCLK_SWRST: u32 = 1 << 0;
+/// GCLK STATUS.SYNCBUSY is bit 7 of the byte at +0x01.
+const GCLK_SYNCBUSY: u32 = 1 << 15;
+const GCLK_READY_MASK: u32 = GCLK_SWRST | GCLK_SYNCBUSY;
+
 pub struct ClockInfo {
     pub kind: u32,
     pub base: u32,
@@ -93,7 +99,7 @@ impl ClockBlock {
         let shown = match self.kind {
             CLK_SAM_PMC if word == PMC_SR => self.pmc_sr(stored),
             CLK_SAM_SYSCTRL if word == SYSCTRL_PCLKSR => self.sysctrl_pclksr(stored),
-            CLK_SAM_GCLK if word == 0 => stored & !0x0000_8000,
+            CLK_SAM_GCLK if word == 0 => stored & !GCLK_READY_MASK,
             _ => stored,
         };
         Some(extract(shown, offset, size, word))
@@ -109,11 +115,8 @@ impl ClockBlock {
         if self.kind == CLK_SAM_SYSCTRL && word == SYSCTRL_PCLKSR {
             return true;
         }
-        if self.kind == CLK_SAM_GCLK && word == 0 && offset <= 1 && offset + size > 1 {
-            // STATUS.SYNCBUSY stays clear. Keep the rest of the control word.
-            let merged = insert(self.word_value(word), offset, size, word, value) & !0x0000_8000;
-            self.words.insert(word, merged);
-            return true;
+        if self.kind == CLK_SAM_GCLK {
+            return self.write_gclk(word, offset, size, value);
         }
         self.merge(word, offset, size, value);
         true
@@ -171,6 +174,8 @@ impl ClockBlock {
             }
             CLK_SAM_GCLK => {
                 self.words.insert(0, 0);
+                self.words.insert(0x04, 0);
+                self.words.insert(0x08, 0);
             }
             _ => {}
         }
@@ -212,6 +217,24 @@ impl ClockBlock {
             sr &= !SR_LOCKA;
         }
         sr
+    }
+
+    fn write_gclk(&mut self, word: u32, offset: u32, size: u32, value: u32) -> bool {
+        // STATUS at +0x01 is read-only. CTRL.SWRST self-clears and resets the block.
+        if word == 0 && offset == 1 && size == 1 {
+            return true;
+        }
+        self.merge(word, offset, size, value);
+        if word == 0 {
+            let touches_ctrl = offset == 0;
+            let ctrl = self.word_value(0);
+            if touches_ctrl && ctrl & GCLK_SWRST != 0 {
+                self.reset();
+                return true;
+            }
+            self.words.insert(0, self.word_value(0) & !GCLK_SYNCBUSY);
+        }
+        true
     }
 
     fn sysctrl_pclksr(&self, stored: u32) -> u32 {
@@ -354,6 +377,44 @@ mod tests {
         let mut cells = vec![JigCell { off: 0, val: 0 }; n as usize];
         gclk.copy_cells(cells.as_mut_ptr(), n as u32);
         gclk.load_cells(&cells);
+        assert_eq!(gclk.read(1, 1), Some(0));
+    }
+
+    #[test]
+    fn gclk_swrst_self_clears_for_byte_halfword_and_word_access() {
+        let mut gclk = gclk();
+
+        assert!(gclk.write(0, 1, GCLK_SWRST));
+        assert_eq!(
+            gclk.read(0, 1),
+            Some(0),
+            "CTRL.SWRST clears after a byte reset"
+        );
+        assert_eq!(gclk.read(1, 1), Some(0), "STATUS.SYNCBUSY stays clear");
+
+        assert!(gclk.write(0, 2, GCLK_SWRST));
+        assert_eq!(gclk.read(0, 2).unwrap() & 0x00FF, 0);
+        assert_eq!(gclk.read(0, 2).unwrap() & 0x8000, 0);
+
+        assert!(gclk.write(0, 4, GCLK_SWRST));
+        let word = gclk.read(0, 4).unwrap();
+        assert_eq!(word & GCLK_SWRST, 0);
+        assert_eq!(word & GCLK_SYNCBUSY, 0);
+
+        assert!(gclk.write(0x02, 2, 0x1234));
+        assert_eq!(gclk.read(0x02, 2), Some(0x1234));
+        assert!(gclk.write(0x04, 4, 0x0001_0601));
+        assert_eq!(gclk.read(0x04, 4), Some(0x0001_0601));
+        assert!(gclk.write(0x08, 4, 0x0000_0100));
+        assert_eq!(gclk.read(0x08, 4), Some(0x0000_0100));
+        assert_eq!(gclk.read(0x04, 1), Some(0x01));
+        assert_eq!(gclk.read(0x05, 1), Some(0x06));
+
+        assert!(gclk.write(0, 1, GCLK_SWRST));
+        assert_eq!(gclk.read(0x02, 2), Some(0), "SWRST resets CLKCTRL");
+        assert_eq!(gclk.read(0x04, 4), Some(0), "SWRST resets GENCTRL");
+        assert_eq!(gclk.read(0x08, 4), Some(0), "SWRST resets GENDIV");
+        assert_eq!(gclk.read(0, 1), Some(0));
         assert_eq!(gclk.read(1, 1), Some(0));
     }
 }

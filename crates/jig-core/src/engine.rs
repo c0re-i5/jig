@@ -6385,11 +6385,12 @@ impl Rcc {
                 stored
             }
             3 => {
-                // L4 CR: MSIRDY, HSIRDY, HSERDY, PLLRDY, PLLSAI1RDY, PLLSAI2RDY.
+                // RM0351 CR: MSIRDY, HSIRDY (bit 10; bit 9 is HSIKERON),
+                // HSERDY, PLLRDY, PLLSAI1RDY, PLLSAI2RDY.
                 if word == 0 {
                     return follow(
                         stored,
-                        &[(0, 1), (8, 9), (16, 17), (24, 25), (26, 27), (28, 29)],
+                        &[(0, 1), (8, 10), (16, 17), (24, 25), (26, 27), (28, 29)],
                     );
                 }
                 if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
@@ -9167,9 +9168,17 @@ mod tests {
             Effect::Done
         ));
         let cr = eng.on_mmio_read(0x4002_1000, 4).unwrap();
-        assert_ne!(cr & (1 << 9), 0);
+        assert_eq!(cr & (1 << 9), 0, "HSIKERON stays clear when only HSION is set");
+        assert_ne!(cr & (1 << 10), 0, "HSIRDY follows HSION");
         assert_ne!(cr & (1 << 17), 0);
         assert_ne!(cr & (1 << 25), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_1000, 4, cr | (1 << 26) | (1 << 28)),
+            Effect::Done
+        ));
+        let cr = eng.on_mmio_read(0x4002_1000, 4).unwrap();
+        assert_ne!(cr & (1 << 27), 0, "PLLSAI1RDY follows PLLSAI1ON");
+        assert_ne!(cr & (1 << 29), 0, "PLLSAI2RDY follows PLLSAI2ON");
         assert!(matches!(eng.on_mmio_write(0x4002_1008, 4, 1), Effect::Done));
         assert_eq!((eng.on_mmio_read(0x4002_1008, 4).unwrap() >> 2) & 3, 1);
         assert!(matches!(

@@ -364,7 +364,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         }
     }
 
-    let suggested_chip = guess_chip(&counts, vector.as_ref(), loaded.image.len());
+    let suggested_chip = guess_chip(&counts, vector.as_ref(), loaded.image.len(), loaded.base);
     let family = chip_family(suggested_chip.as_deref());
     let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
 
@@ -424,6 +424,11 @@ fn label_for_family(base: u32, family: ChipFamily) -> Option<&'static str> {
         ChipFamily::Samd => label_samd(base),
         ChipFamily::K64 => label_k64(base),
     }
+}
+
+/// Peripheral name for a 1 KiB-aligned MMIO window on a built-in chip profile.
+pub fn label_for_chip(chip: &str, base: u32) -> Option<&'static str> {
+    label_for_family(base, chip_family(Some(chip)))
 }
 
 /// Cortex-M vector table: initial SP in SRAM and a Thumb reset handler in flash.
@@ -527,25 +532,61 @@ pub fn profile_flash_kb(chip: &str) -> u32 {
     }
 }
 
-fn image_flash_kb(report: &InspectReport, chip: &str) -> u32 {
-    let flash_base = profile_flash_base(chip);
+fn image_extent_end(report: &InspectReport) -> u32 {
     let mut end = report.base.saturating_add(report.size as u32);
     for &(_, seg_end) in &report.segments {
         if seg_end > end {
             end = seg_end;
         }
     }
+    end
+}
+
+fn flash_window_kb(flash_base: u32, end: u32) -> Option<u32> {
     if end <= flash_base {
-        return profile_flash_kb(chip);
+        return None;
     }
     let bytes = end - flash_base;
-    bytes.saturating_add(1023) / 1024
+    if u64::from(bytes) > MAX_IMAGE_SPAN {
+        return None;
+    }
+    Some(bytes.saturating_add(1023) / 1024)
+}
+
+fn image_size_kb(report: &InspectReport) -> u32 {
+    (report.size as u32).saturating_add(1023) / 1024
+}
+
+fn image_flash_kb(report: &InspectReport, chip: &str) -> u32 {
+    let flash_base = profile_flash_base(chip);
+    let end = image_extent_end(report);
+    if report.base < flash_base {
+        return image_size_kb(report).max(1);
+    }
+    match flash_window_kb(flash_base, end) {
+        Some(kb) => kb,
+        None if end <= flash_base => profile_flash_kb(chip),
+        None => image_size_kb(report).max(1),
+    }
+}
+
+fn stm32_flash_addr(addr: u32) -> bool {
+    (0x0800_0000..0x0900_0000).contains(&addr)
+}
+
+fn sam3x_flash_addr(addr: u32) -> bool {
+    (0x0008_0000..0x0010_0000).contains(&addr)
+}
+
+fn low_flash_addr(addr: u32) -> bool {
+    addr < 0x0008_0000
 }
 
 fn guess_chip(
     counts: &BTreeMap<u32, usize>,
     vector: Option<&VectorInfo>,
     image_len: usize,
+    image_base: u32,
 ) -> Option<String> {
     let has = |addr: u32| counts.contains_key(&addr);
     let mut f4_score: usize = 0;
@@ -642,6 +683,9 @@ fn guess_chip(
         sam3x_score += 1;
     }
 
+    // 0x40000800/0x40000C00 are SYSCTRL/GCLK on SAMD and TIM4/TIM5 on STM32.
+    // Count them only with the SAMD PORT window or a low flash/load base.
+    let samd_windows = has(0x4000_0800) || has(0x4000_0C00);
     if has(0x4000_0800) {
         samd_score += 3;
     }
@@ -653,6 +697,9 @@ fn guess_chip(
     }
     if has(0x4100_4400) {
         samd_score += 2;
+    }
+    if samd_windows && !has(0x4100_4400) && stm32_flash_addr(image_base) {
+        samd_score = 0;
     }
 
     for &addr in &[
@@ -688,6 +735,29 @@ fn guess_chip(
     if (0x1FFF_0000..0x2003_0000).contains(&sp) {
         k64_score += 2;
     }
+
+    let flash_addr = vector.map(|v| v.address).unwrap_or(image_base);
+    let stm32_image = stm32_flash_addr(image_base) || stm32_flash_addr(flash_addr);
+    let sam3x_image = sam3x_flash_addr(image_base) || sam3x_flash_addr(flash_addr);
+    let low_image = low_flash_addr(image_base) && low_flash_addr(flash_addr);
+    if stm32_image {
+        samd_score = 0;
+        k64_score = 0;
+        sam3x_score = 0;
+    } else if sam3x_image {
+        f4_score = 0;
+        f1_score = 0;
+        l1_score = 0;
+        l4_score = 0;
+        samd_score = 0;
+        k64_score = 0;
+    } else if low_image {
+        f4_score = 0;
+        f1_score = 0;
+        l1_score = 0;
+        l4_score = 0;
+        sam3x_score = 0;
+    }
     if k64_score >= f4_score
         && k64_score >= f1_score
         && k64_score >= l1_score
@@ -698,10 +768,24 @@ fn guess_chip(
     {
         return Some("kinetis_k64f".to_string());
     }
-    if sam3x_score >= 4 && sam3x_score >= f4_score && sam3x_score >= f1_score {
+    if sam3x_score >= 4
+        && sam3x_score >= f4_score
+        && sam3x_score >= f1_score
+        && sam3x_score >= l1_score
+        && sam3x_score >= l4_score
+        && sam3x_score >= samd_score
+        && sam3x_score >= k64_score
+    {
         return Some("sam3x".to_string());
     }
-    if samd_score >= 4 && samd_score >= f4_score && samd_score >= f1_score {
+    if samd_score >= 4
+        && samd_score >= f4_score
+        && samd_score >= f1_score
+        && samd_score >= l1_score
+        && samd_score >= l4_score
+        && samd_score >= sam3x_score
+        && samd_score >= k64_score
+    {
         return Some("samd21".to_string());
     }
     if l4_score >= 6 && l4_score >= f4_score && l4_score >= f1_score && l4_score >= l1_score {
@@ -1444,5 +1528,104 @@ mod tests {
         assert_eq!(vec.reset_pc, 0x0800_4100);
         let yaml = generate_init_yaml(&report, Some("stm32f103"), "shift", false).expect("yaml");
         assert!(yaml.contains("vector_base: 0x08004000"), "{yaml}");
+    }
+
+    #[test]
+    fn stm32_images_at_08000000_are_not_detected_as_samd_from_tim_windows() {
+        let mut blob = vec![0u8; 771 * 1024];
+        blob[0..4].copy_from_slice(&0x2001_0000u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        blob[16..20].copy_from_slice(&0x4000_0800u32.to_le_bytes());
+        blob[20..24].copy_from_slice(&0x4000_0C00u32.to_le_bytes());
+        blob[24..28].copy_from_slice(&0x4002_1000u32.to_le_bytes());
+        blob[28..32].copy_from_slice(&0x4002_2000u32.to_le_bytes());
+        blob[32..36].copy_from_slice(&0x4001_3800u32.to_le_bytes());
+        blob[36..40].copy_from_slice(&0x4800_0000u32.to_le_bytes());
+        let report = inspect_firmware(&blob, None).expect("stm32 image");
+        assert_eq!(report.base, 0x0800_0000);
+        assert_ne!(report.suggested_chip.as_deref(), Some("samd21"));
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+        let yaml = generate_init_yaml(&report, None, "stm32", false).expect("init");
+        assert!(!yaml.contains("flash_kb: 131826"), "{yaml}");
+        assert!(!yaml.contains("chip: samd21"), "{yaml}");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        let flash = parsed
+            .memory
+            .iter()
+            .find(|region| region.name == "flash")
+            .unwrap();
+        assert_eq!(flash.base, 0x0800_0000);
+        assert!(flash.size <= 1024 * 1024, "{}", flash.size);
+
+        let forced = generate_init_yaml(&report, Some("samd21"), "forced", false).expect("forced");
+        assert!(
+            !forced.contains("flash_kb: 131826"),
+            "mismatched flash base must not inflate flash_kb: {forced}"
+        );
+        if let Some(line) = forced.lines().find(|line| line.contains("flash_kb:")) {
+            let kb: u32 = line
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .trim()
+                .parse()
+                .expect("flash_kb");
+            assert!(kb < 2048, "absurd flash_kb {kb} in {forced}");
+        }
+    }
+
+    #[test]
+    fn samd_images_at_zero_still_detect_from_sysctrl_gclk_and_port() {
+        let mut samd = Vec::new();
+        for w in [
+            0x2000_4000u32,
+            0x0000_0101u32,
+            0x4000_0800u32,
+            0x4000_0C00u32,
+            0x4100_4400u32,
+        ] {
+            samd.extend_from_slice(&w.to_le_bytes());
+        }
+        let report = inspect_firmware(&samd, Some(0)).expect("samd");
+        assert_eq!(report.suggested_chip.as_deref(), Some("samd21"));
+        let yaml = generate_init_yaml(&report, None, "samd", false).expect("init samd");
+        assert!(!yaml.contains("flash_kb:"), "{yaml}");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.load_base, 0);
+        let flash = parsed
+            .memory
+            .iter()
+            .find(|region| region.name == "flash")
+            .unwrap();
+        assert_eq!(flash.base, 0);
+        assert_eq!(flash.size, 256 * 1024);
+
+        let mut samr = Vec::new();
+        for w in [
+            0x2000_4000u32,
+            0x0000_0101u32,
+            0x4000_0400u32,
+            0x4000_0800u32,
+            0x4000_0C00u32,
+            0x4100_4400u32,
+        ] {
+            samr.extend_from_slice(&w.to_le_bytes());
+        }
+        let report = inspect_firmware(&samr, Some(0)).expect("samr21");
+        assert_eq!(report.suggested_chip.as_deref(), Some("samd21"));
+        let yaml = generate_init_yaml(&report, Some("samr21"), "samr", false).expect("init samr");
+        let parsed = crate::config::parse_config(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(parsed.chip.as_deref(), Some("samr21"));
+        assert_eq!(parsed.load_base, 0);
+    }
+
+    #[test]
+    fn chip_labels_name_l4_rcc_and_samd_gclk() {
+        assert_eq!(label_for_chip("stm32l4", 0x4002_1000), Some("RCC"));
+        assert_eq!(label_for_chip("stm32l476", 0x4002_1000), Some("RCC"));
+        assert_eq!(label_for_chip("samd21", 0x4000_0C00), Some("GCLK"));
+        assert_eq!(label_for_chip("samr21", 0x4000_0800), Some("SYSCTRL"));
+        assert_eq!(label_for_chip("stm32f405", 0x4002_1000), Some("GPIOE"));
+        assert_eq!(label_for_chip("stm32f405", 0x4000_0C00), Some("TIM5"));
     }
 }
