@@ -1127,7 +1127,7 @@ fn expand_f3(
         root,
         Ahb2Part {
             flash_kb: 256,
-            sram_kb: 48,
+            sram_kb: 64,
             cpu: "cortex-m4f",
             idcode: 0x1003_6422,
             hsi: 8_000_000,
@@ -1227,6 +1227,11 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
     rcc.insert("hsi_hz".into(), Value::from(hsi));
     regions.push(periph("rcc", rcc_base, 0x400, "rw", rcc_kind, rcc));
     regions.push(slot("flash_if", flash_if, "stm32_flash"));
+    if m4 && rcc_base == 0x4002_1000
+        && !regions.iter().any(|region| region.name == "dma1" || region.base == 0x4002_0000)
+    {
+        regions.push(slot("dma1", 0x4002_0000, "stm32_dma"));
+    }
     let mut dbg = BTreeMap::new();
     dbg.insert("idcode".into(), Value::from(idcode));
     regions.push(periph(
@@ -4025,6 +4030,19 @@ firmware: firmware.img
         assert_eq!(region(&l4, "uart4").base, 0x4000_4C00);
         assert_eq!(region(&l4, "uart5").base, 0x4000_5000);
         assert_eq!(region(&l4, "lpuart1").base, 0x4000_8000);
+
+        let f3 = parse_config(
+            serde_yaml::from_str("name: f3\narch: cortex-m\nchip: stm32f3\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f3.chip.as_deref(), Some("stm32f3"));
+        assert_eq!(region(&f3, "sram").size, 64 * 1024);
+        assert_eq!(region(&f3, "dma1").base, 0x4002_0000);
+        assert_eq!(region(&f3, "dma1").size, 0x400);
+        assert_eq!(
+            region(&f3, "dma1").peripheral.as_deref(),
+            Some("stm32_dma")
+        );
         assert_eq!(
             region(&l4, "uart4").config.get("status_offset"),
             Some(&Value::from(0x1C))
