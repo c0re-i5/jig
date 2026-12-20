@@ -49,6 +49,7 @@ class TimSlot(ctypes.Structure):
         ("cnt", ctypes.c_uint32),
         ("sr", ctypes.c_uint32),
         ("dier", ctypes.c_uint32),
+        ("ccr", ctypes.c_uint32 * 4),
         ("cnt_written", ctypes.c_uint32),
         ("sr_written", ctypes.c_uint32),
     ]
@@ -656,6 +657,10 @@ class BlockEngine:
             slot.cnt = plugin.cells.get(0x24, 0) & 0xFFFFFFFF
             slot.sr = plugin.cells.get(0x10, 0) & 0xFFFFFFFF
             slot.dier = plugin.cells.get(0x0C, 0) & 0xFFFFFFFF
+            slot.ccr[0] = plugin.cells.get(0x34, 0) & 0xFFFFFFFF
+            slot.ccr[1] = plugin.cells.get(0x38, 0) & 0xFFFFFFFF
+            slot.ccr[2] = plugin.cells.get(0x3C, 0) & 0xFFFFFFFF
+            slot.ccr[3] = plugin.cells.get(0x40, 0) & 0xFFFFFFFF
             slot.cnt_written = 0
             slot.sr_written = 0
         if self.dwt is not None:

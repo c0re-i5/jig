@@ -61,12 +61,13 @@ boot:
 memory:
   - {{name: flash, base: 0x08000000, size: 0x10000, perms: rx}}
   - {{name: sram, base: 0x20000000, size: 0x10000, perms: rw}}
-  - {{name: nvic, base: 0xE000E000, size: 0x1000, perms: rw}}
+  - {{name: scs_lo, base: 0xE000E000, size: 0x10, perms: rw}}
   - name: systick
     base: 0xE000E010
     size: 0x10
     perms: rw
     peripheral: systick
+  - {{name: scs_hi, base: 0xE000E020, size: 0xFE0, perms: rw}}
 {uart_yaml}
 {extra}
 run:
@@ -344,6 +345,60 @@ tim_isr:
     bx lr
 "#;
 
+const WFI_TIMER_CCR: &str = r#"
+    .thumb_word 0x20008000
+    .thumb_word reset
+    .zero 56
+    .thumb_word tim_isr
+reset:
+    cpsie i
+    movw r5, #0
+    movt r5, #0x2000
+    movs r0, #0
+    str r0, [r5]
+    movw r6, #0xE100
+    movt r6, #0xE000
+    movs r0, #1
+    str r0, [r6]
+    movw r4, #0
+    movt r4, #0x4000
+    movs r0, #0
+    str r0, [r4, #0x28]
+    movw r0, #0xFFFF
+    movt r0, #0xFFFF
+    str r0, [r4, #0x2C]
+    movs r0, #0
+    str r0, [r4, #0x24]
+    ldr r0, [r4, #0x24]
+    adds r0, #32
+    str r0, [r4, #0x34]
+    movs r0, #2
+    str r0, [r4, #0x0C]
+    movs r0, #1
+    str r0, [r4]
+wait:
+    wfi
+    ldr r0, [r5]
+    cmp r0, #0
+    beq wait
+    bkpt #0
+tim_isr:
+    movw r4, #0
+    movt r4, #0x4000
+    ldr r1, [r4, #0x10]
+    movs r2, #2
+    ands r1, r2
+    beq isr_done
+    movs r0, #0
+    str r0, [r4, #0x10]
+    movw r5, #0
+    movt r5, #0x2000
+    movs r0, #1
+    str r0, [r5]
+isr_done:
+    bx lr
+"#;
+
 const SPIN_SYSTICK: &str = r#"
     .thumb_word 0x20008000
     .thumb_word reset
@@ -493,6 +548,26 @@ fn wfi_wakes_on_an_enabled_timer_irq() {
 "#,
     );
     let image = assemble(WFI_TIMER);
+    let campaign = run_image(&cfg, &image);
+    assert_eq!(sram_u32(&campaign, 0), 1);
+}
+
+#[test]
+fn wfi_wakes_on_a_32bit_timer_compare_irq() {
+    let cfg = machine(
+        "",
+        r#"
+  - name: tim0
+    base: 0x40000000
+    size: 0x400
+    perms: rw
+    peripheral: stm32_tim
+    config:
+      irq: 0
+      bits: 32
+"#,
+    );
+    let image = assemble(WFI_TIMER_CCR);
     let campaign = run_image(&cfg, &image);
     assert_eq!(sram_u32(&campaign, 0), 1);
 }
