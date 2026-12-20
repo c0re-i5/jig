@@ -889,6 +889,10 @@ fn label_l4(base: u32) -> Option<&'static str> {
 
 fn label_sam3x(base: u32) -> Option<&'static str> {
     match base {
+        0x4009_8000 => Some("USART0"),
+        0x4009_C000 => Some("USART1"),
+        0x400A_0000 => Some("USART2"),
+        0x400A_4000 => Some("USART3"),
         0x400E_0400 | 0x400E_0600 => Some("PMC"),
         0x400E_0800 => Some("UART"),
         0x400E_0E00 => Some("PIOA"),

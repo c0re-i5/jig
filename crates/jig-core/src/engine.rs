@@ -253,9 +253,46 @@ struct Tim {
     rcc_index: i32,
     cells: Cells,
     acc: u64,
+    /// CCR1..CCR4 at 0x34, 0x38, 0x3C, 0x40. Mirrored from the cell file so
+    /// compare events stay on the hot path and snapshots keep the same words.
+    ccr: [u32; 4],
     /// Words past the 64-word cell file. Capture/compare and the rest of the
     /// window are sticky storage, the same contract as Python ``Tim`` / ``RegFile``.
     extra: std::collections::BTreeMap<u32, u32>,
+}
+
+const TIM_EVENT_MASK: u32 = 0x1F;
+
+fn tim_width_mask(bits32: bool) -> u32 {
+    if bits32 { 0xFFFF_FFFF } else { 0xFFFF }
+}
+
+fn tim_load_ccr(tim: &Tim) -> [u32; 4] {
+    [
+        tim.cells.get(0x34),
+        tim.cells.get(0x38),
+        tim.cells.get(0x3C),
+        tim.cells.get(0x40),
+    ]
+}
+
+fn ticks_until_ccr(pos: u64, ccr: u64, arr: u64) -> Option<u64> {
+    if ccr > arr {
+        return None;
+    }
+    if pos < ccr {
+        Some(ccr - pos)
+    } else {
+        Some(arr + 1 - pos + ccr)
+    }
+}
+
+fn compare_crossed(pos: u64, ticks: u64, ccr: u64, arr: u64) -> bool {
+    ticks_until_ccr(pos, ccr, arr).is_some_and(|need| ticks >= need)
+}
+
+fn tim_irq_armed(tim: &Tim) -> bool {
+    tim.irq >= 0 && tim.cells.get(0) & 1 != 0 && tim.cells.get(0x0C) & TIM_EVENT_MASK != 0
 }
 
 struct SysTickDev {
@@ -1332,6 +1369,7 @@ impl Engine {
             rcc_index: info.rcc_index,
             cells: Cells::new(),
             acc: 0,
+            ccr: [0; 4],
             extra: std::collections::BTreeMap::new(),
         }));
         self.tim_index.push(index);
@@ -2183,6 +2221,7 @@ impl Engine {
                         d.extra.insert(word, cell.val);
                     }
                 }
+                d.ccr = tim_load_ccr(d);
             }
             Dev::Dwt(d) => {
                 d.cells.load(&filtered);
@@ -4069,7 +4108,7 @@ impl Engine {
         for i in 0..self.tim_index.len() {
             let index = self.tim_index[i];
             let Dev::Tim(tim) = &self.devs[index] else { continue };
-            if tim.irq < 0 || tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 {
+            if !tim_irq_armed(tim) {
                 continue;
             }
             if (tim.irq as usize) < 256 && self.ext_enabled[tim.irq as usize] != 0 {
@@ -4117,13 +4156,14 @@ impl Engine {
 
     fn timer_cycles_until_irq(&self, index: usize) -> Option<u32> {
         let Dev::Tim(tim) = self.devs.get(index)? else { return None };
-        if tim.irq < 0 || tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 {
+        if !tim_irq_armed(tim) {
             return None;
         }
         if (tim.irq as usize) >= 256 || self.ext_enabled[tim.irq as usize] == 0 {
             return None;
         }
-        if tim.cells.get(0x10) & 1 != 0 {
+        let dier = tim.cells.get(0x0C);
+        if tim.cells.get(0x10) & dier & TIM_EVENT_MASK != 0 {
             return Some(0);
         }
         let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
@@ -4132,14 +4172,28 @@ impl Engine {
         if quantum == 0 {
             quantum = 1;
         }
-        let mask = if tim.bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let mask = tim_width_mask(tim.bits32);
         let arr = tim.cells.get(0x2C) & mask;
         let period = arr as u64 + 1;
         let mut pos = (tim.cells.get(0x24) & mask) as u64;
         if pos > arr as u64 {
             pos = 0;
         }
-        let ticks_needed = period.saturating_sub(pos).max(1);
+        let mut ticks_needed = u64::MAX;
+        if dier & 1 != 0 {
+            ticks_needed = ticks_needed.min(period.saturating_sub(pos).max(1));
+        }
+        for channel in 0..4 {
+            if dier & (1 << (channel + 1)) == 0 {
+                continue;
+            }
+            if let Some(need) = ticks_until_ccr(pos, (tim.ccr[channel] & mask) as u64, arr as u64) {
+                ticks_needed = ticks_needed.min(need.max(1));
+            }
+        }
+        if ticks_needed == u64::MAX {
+            return None;
+        }
         let cycles = ticks_needed
             .saturating_mul(quantum)
             .saturating_sub(tim.acc)
@@ -4350,7 +4404,7 @@ impl Engine {
     }
 
     fn tim_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
-        let (cpu_hz, tim_hz, bits32, irq, acc, cen, psc, arr, cnt, sr, dier) = {
+        let (cpu_hz, tim_hz, bits32, irq, acc, cen, psc, arr, cnt, sr, dier, ccr) = {
             let Dev::Tim(tim) = &self.devs[index] else { return };
             let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
             (
@@ -4365,6 +4419,7 @@ impl Engine {
                 tim.cells.get(0x24),
                 tim.cells.get(0x10),
                 tim.cells.get(0x0C),
+                tim.ccr,
             )
         };
         if steps == 0 || cen == 0 { return; }
@@ -4376,7 +4431,7 @@ impl Engine {
         let acc = acc % quantum;
         if let Dev::Tim(tim) = &mut self.devs[index] { tim.acc = acc; }
         if ticks == 0 { return; }
-        let mask = if bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let mask = tim_width_mask(bits32);
         let arr = arr & mask;
         let period = arr as u64 + 1;
         let mut pos = (cnt & mask) as u64;
@@ -4384,12 +4439,22 @@ impl Engine {
         let total = pos + ticks;
         let wraps = total / period;
         let cnt = (total % period) as u32;
-        if let Dev::Tim(tim) = &mut self.devs[index] { tim.cells.set(0x24, cnt); }
-        if wraps == 0 { return; }
-        let already = sr & 1;
-        let sr = sr | 1;
-        if let Dev::Tim(tim) = &mut self.devs[index] { tim.cells.set(0x10, sr); }
-        if already == 0 && dier & 1 != 0 && irq >= 0 {
+        let mut next_sr = sr;
+        if wraps != 0 {
+            next_sr |= 1;
+        }
+        for channel in 0..4 {
+            if compare_crossed(pos, ticks, (ccr[channel] & mask) as u64, arr as u64) {
+                next_sr |= 1 << (channel + 1);
+            }
+        }
+        if let Dev::Tim(tim) = &mut self.devs[index] {
+            tim.cells.set(0x24, cnt);
+            tim.cells.set(0x10, next_sr);
+        }
+        let before = sr & dier & TIM_EVENT_MASK;
+        let after = next_sr & dier & TIM_EVENT_MASK;
+        if irq >= 0 && after != 0 && before != after {
             self.pend_irq(irq);
         }
     }
@@ -4755,10 +4820,11 @@ impl Engine {
 
     fn tim_may_irq(&self, index: usize, cycles: u32) -> bool {
         let Dev::Tim(tim) = &self.devs[index] else { return false };
-        if tim.cells.get(0) & 1 == 0 || tim.cells.get(0x0C) & 1 == 0 || tim.irq < 0 {
+        if !tim_irq_armed(tim) {
             return false;
         }
-        if tim.cells.get(0x10) & 1 != 0 {
+        let dier = tim.cells.get(0x0C);
+        if tim.cells.get(0x10) & dier & TIM_EVENT_MASK != 0 {
             return false;
         }
         let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
@@ -4772,14 +4838,25 @@ impl Engine {
         if ticks == 0 {
             return false;
         }
-        let mask = if tim.bits32 { 0xFFFF_FFFFu32 } else { 0xFFFF };
+        let mask = tim_width_mask(tim.bits32);
         let arr = tim.cells.get(0x2C) & mask;
         let period = arr as u64 + 1;
         let mut pos = (tim.cells.get(0x24) & mask) as u64;
         if pos > arr as u64 {
             pos = 0;
         }
-        pos + ticks >= period
+        if dier & 1 != 0 && pos + ticks >= period {
+            return true;
+        }
+        for channel in 0..4 {
+            if dier & (1 << (channel + 1)) == 0 {
+                continue;
+            }
+            if compare_crossed(pos, ticks, (tim.ccr[channel] & mask) as u64, arr as u64) {
+                return true;
+            }
+        }
+        false
     }
 
     fn usb_may_irq(&self, cycles: u32) -> bool {
@@ -7976,9 +8053,8 @@ impl Tim {
     fn read(&self, offset: u32, size: u32) -> Option<u32> {
         let word = word_of(offset, size, self.size)?;
         let mut stored = self.word_value(word);
-        if self.modeled(word) && matches!(word, 0x24 | 0x28 | 0x2C) {
-            let mask = if self.bits32 { 0xFFFF_FFFF } else { 0xFFFF };
-            stored &= mask;
+        if matches!(word, 0x24 | 0x28 | 0x2C | 0x34 | 0x38 | 0x3C | 0x40) {
+            stored &= tim_width_mask(self.bits32);
         }
         Some(extract(stored, offset, size, word))
     }
@@ -7996,6 +8072,9 @@ impl Tim {
             new
         };
         self.set_word(word, stored);
+        if (0x34..=0x40).contains(&word) && word & 3 == 0 {
+            self.ccr[((word - 0x34) >> 2) as usize] = stored;
+        }
         true
     }
 }
@@ -9789,6 +9868,47 @@ mod tests {
         assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(1));
         assert!(matches!(eng.on_mmio_write(0x4000_0C14, 4, 0), Effect::Done));
         assert_eq!(eng.on_mmio_read(0x4000_0C14, 4), Some(0));
+    }
+
+    #[test]
+    fn tim_compare_channel_sets_ccif_and_pends_without_update_irq() {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32: 1,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.ext_enabled[28] = 1;
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF_FFFF));
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0034, 4, 8));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x02));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        eng.refresh_clock_live();
+        assert!(eng.timer_can_wake());
+        assert_eq!(eng.timer_cycles_until_irq(eng.tim_index[0]), Some(8));
+        eng.clock_chunk(8, 8);
+        match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => {
+                assert_eq!(tim.cells.get(0x24), 8);
+                assert_ne!(tim.cells.get(0x10) & 0x02, 0, "CC1IF");
+                assert_eq!(tim.cells.get(0x10) & 1, 0, "UIF stays clear");
+            }
+            _ => panic!("timer"),
+        }
+        assert_eq!(eng.ext_pending[28], 1, "compare IRQ");
+        assert!(eng.guest_write(0x4000_0010, 4, !0x02));
+        match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(tim) => assert_eq!(tim.cells.get(0x10) & 0x02, 0, "rc_w0 clears CC1IF"),
+            _ => panic!("timer"),
+        }
+        eng.ext_pending[28] = 0;
+        eng.clock_chunk(1, 1);
+        assert_eq!(eng.ext_pending[28], 0, "cleared CC1IF does not re-pend");
     }
 
     const SPI_TXE: u32 = 1 << 1;

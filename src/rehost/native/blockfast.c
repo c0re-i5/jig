@@ -62,6 +62,7 @@ typedef struct TimSlot {
     uint32_t cnt;
     uint32_t sr;
     uint32_t dier;
+    uint32_t ccr[4];
     uint32_t cnt_written;
     uint32_t sr_written;
 } TimSlot;
@@ -685,6 +686,19 @@ static uint32_t take_cycles(const JigState *state, uint64_t *acc, uint32_t steps
     return cycles;
 }
 
+static int compare_crossed(uint64_t pos, uint64_t ticks, uint32_t ccr, uint32_t arr) {
+    uint64_t need;
+    if (ccr > arr) {
+        return 0;
+    }
+    if (pos < (uint64_t)ccr) {
+        need = (uint64_t)ccr - pos;
+    } else {
+        need = (uint64_t)arr + 1u - pos + (uint64_t)ccr;
+    }
+    return ticks >= need;
+}
+
 static int tim_chunk(TimSlot *tim, uint32_t steps, uint32_t cycles, Pend *pends, int *npends) {
     uint64_t acc;
     uint64_t quantum;
@@ -692,10 +706,13 @@ static int tim_chunk(TimSlot *tim, uint32_t steps, uint32_t cycles, Pend *pends,
     uint32_t div;
     uint32_t mask;
     uint32_t arr;
-    uint32_t period;
+    uint64_t period;
     uint32_t pos;
     uint64_t total;
     uint64_t wraps;
+    uint32_t before;
+    uint32_t after;
+    uint32_t channel;
     if (!tim->present || steps == 0 || tim->cen == 0) {
         return 0;
     }
@@ -712,28 +729,31 @@ static int tim_chunk(TimSlot *tim, uint32_t steps, uint32_t cycles, Pend *pends,
     }
     mask = tim->bits32 ? 0xFFFFFFFFu : 0xFFFFu;
     arr = tim->arr & mask;
-    period = arr + 1u;
+    period = (uint64_t)arr + 1u;
     pos = tim->cnt & mask;
     if (pos > arr) {
         pos = 0;
     }
     total = (uint64_t)pos + ticks;
-    wraps = total / (uint64_t)period;
-    tim->cnt = (uint32_t)(total % (uint64_t)period);
+    wraps = total / period;
+    tim->cnt = (uint32_t)(total % period);
     tim->cnt_written = 1;
-    if (wraps == 0) {
-        return 0;
-    }
-    {
-        uint32_t already = tim->sr & 1u;
+    before = tim->sr & tim->dier & 0x1Fu;
+    if (wraps != 0) {
         tim->sr |= 1u;
-        tim->sr_written = 1;
-        if (!already && (tim->dier & 1u) && tim->irq >= 0 && *npends < 32) {
-            pends[*npends].kind = KIND_IRQ;
-            pends[*npends].id = tim->irq;
-            (*npends)++;
-            return 1;
+    }
+    for (channel = 0; channel < 4u; channel++) {
+        if (compare_crossed(pos, ticks, tim->ccr[channel] & mask, arr)) {
+            tim->sr |= 1u << (channel + 1u);
         }
+    }
+    tim->sr_written = 1;
+    after = tim->sr & tim->dier & 0x1Fu;
+    if (after != 0 && before != after && tim->irq >= 0 && *npends < 32) {
+        pends[*npends].kind = KIND_IRQ;
+        pends[*npends].id = tim->irq;
+        (*npends)++;
+        return 1;
     }
     return 0;
 }

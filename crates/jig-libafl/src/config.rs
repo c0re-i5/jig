@@ -409,6 +409,7 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
             watched_gpio.insert(format!("gpio{}", port.to_lowercase()));
         }
     }
+    check_region_overlap(&memory)?;
     Ok(MachineConfig {
         name,
         arch,
@@ -985,16 +986,17 @@ fn expand_sam3x(
     let mut regions = vec![
         plain("flash", 0x0008_0000, flash_kb * 1024, "rx"),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
-        slot("pmc", 0x400E_0600, "sam_pmc"),
-        uart_ie("uart", 0x400E_0800, 8),
+        slot_sized("pmc", 0x400E_0600, 0x200, "sam_pmc"),
+        uart_ie_sized("uart", 0x400E_0800, 0x200, 8),
         uart_ie("usart0", 0x4009_8000, 17),
         uart_ie("usart1", 0x4009_C000, 18),
         uart_ie("usart2", 0x400A_0000, 19),
-        slot("pioa", 0x400E_0E00, "stm32_mmio"),
-        slot("piob", 0x400E_1000, "stm32_mmio"),
-        slot("pioc", 0x400E_1200, "stm32_mmio"),
-        slot("piod", 0x400E_1400, "stm32_mmio"),
-        slot("wdt", 0x400E_1A50, "stm32_mmio"),
+        uart_ie("usart3", 0x400A_4000, 20),
+        slot_sized("pioa", 0x400E_0E00, 0x200, "stm32_mmio"),
+        slot_sized("piob", 0x400E_1000, 0x200, "stm32_mmio"),
+        slot_sized("pioc", 0x400E_1200, 0x200, "stm32_mmio"),
+        slot_sized("piod", 0x400E_1400, 0x200, "stm32_mmio"),
+        slot_sized("wdt", 0x400E_1A50, 0x10, "stm32_mmio"),
         periph(
             "dwt",
             0xE000_1000,
@@ -1640,6 +1642,10 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
 
 /// UART with a readable interrupt mask and write-one set/clear enable registers.
 fn uart_ie(name: &str, base: u32, irq: i64) -> Region {
+    uart_ie_sized(name, base, 0x4000, irq)
+}
+
+fn uart_ie_sized(name: &str, base: u32, size: u32, irq: i64) -> Region {
     let mut config = BTreeMap::new();
     config.insert("data_offset".into(), Value::from(0x1C));
     config.insert("status_offset".into(), Value::from(0x14));
@@ -1664,7 +1670,7 @@ fn uart_ie(name: &str, base: u32, irq: i64) -> Region {
             Value::from(0x20),
         ]),
     );
-    periph(name, base, 0x4000, "rw", "uart", config)
+    periph(name, base, size, "rw", "uart", config)
 }
 
 fn sercom_usart(name: &str, base: u32, irq: i64) -> Region {
@@ -1798,6 +1804,29 @@ fn periph(
         read_default: 0,
         save: false,
     }
+}
+
+fn check_region_overlap(regions: &[Region]) -> Result<(), String> {
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by(|&left, &right| {
+        regions[left]
+            .base
+            .cmp(&regions[right].base)
+            .then_with(|| regions[left].name.cmp(&regions[right].name))
+    });
+    for pair in order.windows(2) {
+        let prev = &regions[pair[0]];
+        let next = &regions[pair[1]];
+        let prev_end = prev.base as u64 + prev.size as u64;
+        let next_end = next.base as u64 + next.size as u64;
+        if prev_end > next.base as u64 {
+            return Err(format!(
+                "memory regions {} [{:#x}, {:#x}) and {} [{:#x}, {:#x}) overlap",
+                prev.name, prev.base, prev_end, next.name, next.base, next_end
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_memory(value: Option<&Value>) -> Result<Vec<Region>, String> {
@@ -3733,6 +3762,17 @@ firmware: firmware.img
         assert_eq!(region(&sam3, "uart").peripheral.as_deref(), Some("uart"));
         assert_eq!(num_config(&region(&sam3, "uart").config, "ie_set_offset"), Some(0x08));
         assert_eq!(num_config(&region(&sam3, "uart").config, "txeie_mask"), Some(0x02));
+        assert_eq!(region(&sam3, "pmc").size, 0x200);
+        assert_eq!(region(&sam3, "uart").base, 0x400E_0800);
+        assert_eq!(region(&sam3, "uart").size, 0x200);
+        assert_eq!(num_config(&region(&sam3, "uart").config, "rx_irq"), Some(8));
+        assert_eq!(region(&sam3, "pioa").size, 0x200);
+        assert_eq!(region(&sam3, "piob").base, 0x400E_1000);
+        assert_eq!(region(&sam3, "pioc").base, 0x400E_1200);
+        assert_eq!(region(&sam3, "piod").base, 0x400E_1400);
+        assert_eq!(region(&sam3, "wdt").base, 0x400E_1A50);
+        assert_eq!(region(&sam3, "usart3").base, 0x400A_4000);
+        assert_eq!(num_config(&region(&sam3, "usart3").config, "rx_irq"), Some(20));
 
         let samd = parse_config(
             serde_yaml::from_str("name: sd\narch: cortex-m\nchip: samr21\n").unwrap(),
@@ -4205,5 +4245,89 @@ devices:
         )
         .unwrap_err();
         assert!(uart.contains("does not use fuzz.i2c"), "{uart}");
+    }
+
+    fn regions_overlap(left: &Region, right: &Region) -> bool {
+        let left_end = left.base as u64 + left.size as u64;
+        let right_end = right.base as u64 + right.size as u64;
+        (left.base as u64) < right_end && (right.base as u64) < left_end
+    }
+
+    #[test]
+    fn builtin_chip_presets_have_non_overlapping_mmio_windows() {
+        let chips = [
+            "stm32f103",
+            "stm32f103c8",
+            "gd32f103",
+            "stm32f405",
+            "stm32f407",
+            "stm32f429",
+            "stm32l152",
+            "stm32l1",
+            "stm32l4",
+            "stm32l476",
+            "stm32l432",
+            "sam3x",
+            "sam3x8e",
+            "samd21",
+            "samd",
+            "samr21",
+            "kinetis_k64f",
+            "mk64f12",
+        ];
+        for chip in chips {
+            let cfg = parse_config(
+                serde_yaml::from_str(&format!("name: t\narch: cortex-m\nchip: {chip}\n")).unwrap(),
+            )
+            .unwrap_or_else(|err| panic!("{chip}: {err}"));
+            for (index, left) in cfg.memory.iter().enumerate() {
+                for right in cfg.memory.iter().skip(index + 1) {
+                    assert!(
+                        !regions_overlap(left, right),
+                        "{chip}: {} [{:#x}, {:#x}) overlaps {} [{:#x}, {:#x})",
+                        left.name,
+                        left.base,
+                        left.base as u64 + left.size as u64,
+                        right.name,
+                        right.base,
+                        right.base as u64 + right.size as u64
+                    );
+                }
+            }
+        }
+        let sam3 = parse_config(
+            serde_yaml::from_str("name: s3\narch: cortex-m\nchip: sam3x\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(region(&sam3, "pmc").base, 0x400E_0600);
+        assert_eq!(region(&sam3, "uart").base, 0x400E_0800);
+        assert_eq!(num_config(&region(&sam3, "uart").config, "rx_irq"), Some(8));
+        assert_eq!(region(&sam3, "pioa").base, 0x400E_0E00);
+        assert_eq!(region(&sam3, "piod").base, 0x400E_1400);
+        assert_eq!(region(&sam3, "wdt").base, 0x400E_1A50);
+        assert_eq!(region(&sam3, "usart3").base, 0x400A_4000);
+        assert_eq!(num_config(&region(&sam3, "usart3").config, "rx_irq"), Some(20));
+        assert!(!regions_overlap(region(&sam3, "pmc"), region(&sam3, "uart")));
+        assert!(!regions_overlap(region(&sam3, "uart"), region(&sam3, "pioa")));
+        assert!(!regions_overlap(region(&sam3, "piod"), region(&sam3, "wdt")));
+    }
+
+    #[test]
+    fn overlapping_peripheral_windows_are_rejected() {
+        let text = r#"
+name: overlap
+arch: cortex-m
+memory:
+  - {name: flash, base: 0x08000000, size: 0x1000, perms: rx}
+  - {name: sram, base: 0x20000000, size: 0x1000, perms: rw}
+  - {name: slot_a, base: 0x40000000, size: 0x400, perms: rw, peripheral: stm32_mmio}
+  - {name: slot_b, base: 0x40000200, size: 0x400, perms: rw, peripheral: stm32_mmio}
+run:
+  timeout_ms: 10
+"#;
+        let err = parse_config(serde_yaml::from_str(text).unwrap()).unwrap_err();
+        assert!(err.contains("overlap"), "{err}");
+        assert!(err.contains("slot_a"), "{err}");
+        assert!(err.contains("slot_b"), "{err}");
     }
 }

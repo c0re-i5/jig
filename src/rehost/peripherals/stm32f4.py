@@ -635,8 +635,10 @@ class Tim(RegFile):
     """General-purpose timer with a counter that advances in virtual cycles.
 
     The counter counts ``0 .. ARR`` and sets ``UIF`` on the wrap. ``UIE``
-    pends ``irq``. The prescaler and the RCC timer clock scale the advance,
-    so a wait on ``CNT`` finishes. Capture/compare channels are sticky.
+    pends ``irq``. ``CCR1``–``CCR4`` set ``CC1IF``–``CC4IF`` when ``CNT``
+    reaches the compare value, and ``CC1IE``–``CC4IE`` pend the same ``irq``.
+    The prescaler and the RCC timer clock scale the advance, so a wait on
+    ``CNT`` finishes.
     """
 
     config_keys = RegFile.config_keys | {"irq", "bits", "apb2"}
@@ -652,8 +654,15 @@ class Tim(RegFile):
         0x28: "PSC",
         0x2C: "ARR",
         0x34: "CCR1",
+        0x38: "CCR2",
+        0x3C: "CCR3",
+        0x40: "CCR4",
     }
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {0: "CEN"}, 0x0C: {0: "UIE"}, 0x10: {0: "UIF"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x00: {0: "CEN"},
+        0x0C: {0: "UIE", 1: "CC1IE", 2: "CC2IE", 3: "CC3IE", 4: "CC4IE"},
+        0x10: {0: "UIF", 1: "CC1IF", 2: "CC2IF", 3: "CC3IF", 4: "CC4IF"},
+    }
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -675,7 +684,7 @@ class Tim(RegFile):
         self._rcc = rcc
 
     def transform_read(self, offset: int, stored: int) -> int:
-        if offset in (0x24, 0x28, 0x2C):
+        if offset in (0x24, 0x28, 0x2C, 0x34, 0x38, 0x3C, 0x40):
             mask = 0xFFFFFFFF if self.bits == 32 else 0xFFFF
             return stored & mask
         return stored
@@ -715,14 +724,20 @@ class Tim(RegFile):
         total = pos + ticks
         wraps = total // period
         self.cells[0x24] = total % period
-        if not wraps:
-            return None
-        # UIF already set means the update is still latched. Another wrap
-        # does not raise a second edge; the NVIC bit stays pending until
-        # software clears the flag. That is the hardware coalesce.
-        already = self.cells.get(0x10, 0) & 1
-        self.cells[0x10] = self.cells.get(0x10, 0) | 1
-        if not already and (self.cells.get(0x0C, 0) & 1):
+        sr = self.cells.get(0x10, 0)
+        dier = self.cells.get(0x0C, 0)
+        before = sr & dier & 0x1F
+        if wraps:
+            sr |= 1
+        for channel in range(4):
+            ccr = self.cells.get(0x34 + 4 * channel, 0) & mask
+            if _compare_crossed(pos, ticks, ccr, arr):
+                sr |= 1 << (channel + 1)
+        self.cells[0x10] = sr
+        after = sr & dier & 0x1F
+        # A still-latched enabled flag does not raise a second edge. The NVIC
+        # bit stays pending until software clears the flag.
+        if after and before != after:
             return self.irq
         return None
 
@@ -734,6 +749,19 @@ class Tim(RegFile):
     def restore_state(self, state: dict[str, Any]) -> None:
         super().restore_state(state)
         self._acc = int(state.get("acc", 0))
+
+
+def _ticks_until_ccr(pos: int, ccr: int, arr: int) -> int | None:
+    if ccr > arr:
+        return None
+    if pos < ccr:
+        return ccr - pos
+    return arr + 1 - pos + ccr
+
+
+def _compare_crossed(pos: int, ticks: int, ccr: int, arr: int) -> bool:
+    need = _ticks_until_ccr(pos, ccr, arr)
+    return need is not None and ticks >= need
 
 
 @register("stm32_dma")
