@@ -1012,6 +1012,7 @@ struct Ahb2Part {
     flash_if: u32,
     m4: bool,
     wl: bool,
+    wb: bool,
 }
 
 fn expand_ahb2_common(
@@ -1110,6 +1111,7 @@ fn expand_f0(
             flash_if: 0x4002_2000,
             m4: false,
             wl: false,
+            wb: false,
         },
     )
 }
@@ -1134,6 +1136,7 @@ fn expand_f3(
             flash_if: 0x4002_2000,
             m4: true,
             wl: false,
+            wb: false,
         },
     )
 }
@@ -1164,6 +1167,7 @@ fn expand_wbwl(
             flash_if: 0x5800_4000,
             m4: true,
             wl,
+            wb: !wl,
         },
     )
 }
@@ -1171,6 +1175,7 @@ fn expand_wbwl(
 fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Region> {
     let m4 = part.m4;
     let wl = part.wl;
+    let wb = part.wb;
     let rcc_base = part.rcc_base;
     let rcc_kind = part.rcc_kind;
     let flash_if = part.flash_if;
@@ -1194,7 +1199,9 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
         regions.push(periph(name, base, 0x400, "rw", "stm32_tim", config));
     }
     let (usart1_irq, usart2_irq, lpuart_irq) = if wl {
-        (27, 28, 29)
+        (36, 37, 38)
+    } else if wb {
+        (36, 38, 37)
     } else {
         (37, 38, 70)
     };
@@ -4595,9 +4602,9 @@ devices:
         .unwrap();
         assert_eq!(region(&wb, "exti").base, 0x5800_0800);
         assert_eq!(region(&wb, "exti").size, 0x400);
-        assert_eq!(num_config(&region(&wb, "usart1").config, "rx_irq"), Some(37));
+        assert_eq!(num_config(&region(&wb, "usart1").config, "rx_irq"), Some(36));
         assert_eq!(num_config(&region(&wb, "usart2").config, "rx_irq"), Some(38));
-        assert_eq!(num_config(&region(&wb, "lpuart1").config, "rx_irq"), Some(70));
+        assert_eq!(num_config(&region(&wb, "lpuart1").config, "rx_irq"), Some(37));
         assert!(region(&wb, "exti").base <= 0x5800_0880);
         assert!(0x5800_0880 < region(&wb, "exti").base + region(&wb, "exti").size);
 
@@ -4606,9 +4613,35 @@ devices:
         )
         .unwrap();
         assert_eq!(region(&wl, "exti").base, 0x5800_0800);
-        assert_eq!(num_config(&region(&wl, "usart1").config, "rx_irq"), Some(27));
-        assert_eq!(num_config(&region(&wl, "usart2").config, "rx_irq"), Some(28));
-        assert_eq!(num_config(&region(&wl, "lpuart1").config, "rx_irq"), Some(29));
+        assert_eq!(num_config(&region(&wl, "usart1").config, "rx_irq"), Some(36));
+        assert_eq!(num_config(&region(&wl, "usart2").config, "rx_irq"), Some(37));
+        assert_eq!(num_config(&region(&wl, "lpuart1").config, "rx_irq"), Some(38));
+    }
+
+    #[test]
+    fn serial_irq_maps_follow_the_chip_nvic_table() {
+        let l4 = parse_config(
+            serde_yaml::from_str("name: l4\narch: cortex-m\nchip: stm32l4\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(num_config(&region(&l4, "usart1").config, "rx_irq"), Some(37));
+        assert_eq!(num_config(&region(&l4, "usart2").config, "rx_irq"), Some(38));
+        assert_eq!(num_config(&region(&l4, "lpuart1").config, "rx_irq"), Some(70));
+
+        let wb = parse_config(
+            serde_yaml::from_str("name: wb\narch: cortex-m\nchip: stm32wb\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(num_config(&region(&wb, "usart1").config, "rx_irq"), Some(36));
+        assert_eq!(num_config(&region(&wb, "lpuart1").config, "rx_irq"), Some(37));
+
+        let wl = parse_config(
+            serde_yaml::from_str("name: wl\narch: cortex-m\nchip: stm32wl\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(num_config(&region(&wl, "usart1").config, "rx_irq"), Some(36));
+        assert_eq!(num_config(&region(&wl, "usart2").config, "rx_irq"), Some(37));
+        assert_eq!(num_config(&region(&wl, "lpuart1").config, "rx_irq"), Some(38));
     }
 
     #[test]
