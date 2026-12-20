@@ -209,8 +209,12 @@ impl Campaign {
                 let cap = fuzz
                     .and_then(|f| f.checkpoint_max)
                     .unwrap_or(config.run.max_instructions.max(0) as u64);
-                let stop =
-                    campaign.execute(cap, config.run.timeout_ms.max(0) as u64, Some(idle), false)?;
+                let stop = campaign.execute(
+                    cap,
+                    config.run.timeout_ms.max(0) as u64,
+                    Some(idle),
+                    false,
+                )?;
                 if stop.status != "halted" {
                     return Err(format!(
                         "banner checkpoint did not go quiet ({status}: {detail})",
@@ -513,7 +517,8 @@ impl Campaign {
                         return Err(err);
                     }
                 };
-                let Some((_, index)) = buses.iter().find(|(name, _)| name == &dev.peripheral) else {
+                let Some((_, index)) = buses.iter().find(|(name, _)| name == &dev.peripheral)
+                else {
                     unsafe { uc_close(uc) };
                     return Err(format!(
                         "fuzz.mode {} device {} is not attached to a modeled {} peripheral",
@@ -634,7 +639,11 @@ impl Campaign {
         Ok(campaign)
     }
 
-    pub(crate) fn probe_step(&mut self, insns: u64, timeout_ms: u64) -> Result<(String, String, u64, u32), String> {
+    pub(crate) fn probe_step(
+        &mut self,
+        insns: u64,
+        timeout_ms: u64,
+    ) -> Result<(String, String, u64, u32), String> {
         let stop = self.execute(insns, timeout_ms, None, false)?;
         Ok((stop.status, stop.detail, stop.instructions, stop.pc))
     }
@@ -649,7 +658,8 @@ impl Campaign {
                 let nctrl = self.eng.usart_ctrls(*index, std::ptr::null_mut(), 0).max(0) as usize;
                 let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
                 if nctrl > 0 {
-                    self.eng.usart_ctrls(*index, ctrl.as_mut_ptr(), nctrl as u32);
+                    self.eng
+                        .usart_ctrls(*index, ctrl.as_mut_ptr(), nctrl as u32);
                 }
                 let rx = copy_queue(&self.eng, *index, false);
                 let _ = self.eng.load_usart(*index, &state, &ctrl, &[], &rx);
@@ -673,6 +683,7 @@ impl Campaign {
         out
     }
 
+    /// Transfer counts from dedicated SPI controllers and USART windows in SPI master mode.
     pub(crate) fn active_spi(&self) -> Vec<(String, u32)> {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
@@ -697,7 +708,11 @@ impl Campaign {
                 out.push((name.clone(), rxneie, polls));
             }
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+        out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         out
     }
 
@@ -733,7 +748,8 @@ impl Campaign {
         write_reg(self.uc, unicorn_ffi::UC_ARM_REG_LR, 0xFFFF_FFFF)?;
         write_reg(self.uc, unicorn_ffi::UC_ARM_REG_XPSR, 1 << 24)?;
         write_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC, (entry & !1) as u64)?;
-        self.eng.load_nvic(&clean_nvic(self.vector_base & 0xFFFF_FF80, self.cpuid));
+        self.eng
+            .load_nvic(&clean_nvic(self.vector_base & 0xFFFF_FF80, self.cpuid));
         self.eng.reset_fpu(self.fpu != 0);
         restore_devices_inner(&mut self.eng, &self.initial_devices, true);
         self.eng.mark_rcc_soft_reset();
@@ -1269,7 +1285,11 @@ impl Campaign {
             };
             let instructions = self.eng.instructions;
             let under_limit = max_instructions == 0 || instructions < max_instructions;
-            if status != unicorn_ffi::UC_ERR_OK || self.eng.faulted() || timed_out != 0 || !under_limit {
+            if status != unicorn_ffi::UC_ERR_OK
+                || self.eng.faulted()
+                || timed_out != 0
+                || !under_limit
+            {
                 break;
             }
             // The miss itself often retires nothing: it is the block hook.
@@ -1745,9 +1765,9 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 note(index, DevKind::AdcF4);
             }
             Some(kind)
-            if (f4_chip(config) || l1_chip(config) || l4_chip(config))
-                && f4_kind(kind).is_some() =>
-        {
+                if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                    && f4_kind(kind).is_some() =>
+            {
                 let idcode = num(&region.config, "idcode").unwrap_or(if l1_chip(config) {
                     0x1008_6437
                 } else if l4_chip(config) {
@@ -1763,10 +1783,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 note(index, DevKind::Cells);
             }
             Some("stm32_mmio")
-                if f4_chip(config)
-                    || l1_chip(config)
-                    || l4_chip(config)
-                    || sam_chip(config) =>
+                if f4_chip(config) || l1_chip(config) || l4_chip(config) || sam_chip(config) =>
             {
                 if let Some(index) = eng.add_sticky(region.base, region.size) {
                     note(index, DevKind::Cells);
@@ -2371,7 +2388,7 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "stm32f405"
                 | "stm32f407"
                 | "stm32f429"
-                |             "stm32l152"
+                | "stm32l152"
                 | "stm32l1"
                 | "stm32l4"
                 | "stm32l476"
@@ -2473,7 +2490,8 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
         }
         Some("stm32_rcc") => f4_chip(config),
         Some(kind)
-            if (f4_chip(config) || l1_chip(config) || l4_chip(config)) && f4_kind(kind).is_some() =>
+            if (f4_chip(config) || l1_chip(config) || l4_chip(config))
+                && f4_kind(kind).is_some() =>
         {
             true
         }
@@ -3128,7 +3146,9 @@ run:
                     campaign.uc,
                     page,
                     PAGE as usize,
-                    unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE | unicorn_ffi::UC_PROT_EXEC,
+                    unicorn_ffi::UC_PROT_READ
+                        | unicorn_ffi::UC_PROT_WRITE
+                        | unicorn_ffi::UC_PROT_EXEC,
                 )
             },
             "open flash",
@@ -3149,12 +3169,16 @@ run:
         .expect("protect");
         unsafe { unicorn_ffi::uc_ctl(campaign.uc, unicorn_ffi::ctl_flush_tb()) };
 
-        let second = campaign.execute(1, 1000, None, false).expect("second chunk");
+        let second = campaign
+            .execute(1, 1000, None, false)
+            .expect("second chunk");
         assert_eq!(second.status, "instruction_limit", "{second:?}");
         assert_eq!(it_end_of(&campaign.eng), IT + 8, "{second:?}");
 
         campaign.restore().expect("restore");
-        let restored = campaign.execute(4, 1000, None, false).expect("restored chunk");
+        let restored = campaign
+            .execute(4, 1000, None, false)
+            .expect("restored chunk");
         assert_eq!(restored.status, "halted", "{restored:?}");
         assert_eq!(restored.detail, "bkpt", "{restored:?}");
         assert_eq!(it_end_of(&campaign.eng), 0, "{restored:?}");
