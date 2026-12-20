@@ -460,6 +460,8 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
         .ok_or("probe did not detect an active UART, USB CDC, or SPI channel")?;
     let include_usb = matches!(channel, ActiveChannel::UsbCdc { .. });
     let mut yaml = generate_init_yaml(&report.inspect, Some(&report.chip), name, include_usb)?;
+    let timeout_ms = probe_boot_timeout_ms(report.wall_ms);
+    yaml = yaml.replacen("  timeout_ms: 5000", &format!("  timeout_ms: {timeout_ms}"), 1);
     let ckpt = report
         .recommended_checkpoint
         .unwrap_or(report.total_instructions.max(250_000));
@@ -504,6 +506,14 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let _ = writeln!(yaml, "    idle_instructions: {}", report.recommended_idle);
     let _ = writeln!(yaml, "  hang_on_limit: false");
     Ok(yaml)
+}
+
+/// Checkpoint boot reuses `run.timeout_ms`. Keep 5000 for a fast probe, and
+/// give a slower probe three times its observed wall time, rounded up to 1s.
+fn probe_boot_timeout_ms(wall_ms: f64) -> u64 {
+    let scaled = (wall_ms.max(0.0) * 3.0).ceil() as u64;
+    let rounded = scaled.div_ceil(1000).saturating_mul(1000);
+    rounded.clamp(5000, 60_000)
 }
 
 const UART_PRINTABLE_MIN: usize = 1;
@@ -1162,6 +1172,30 @@ mod tests {
             parsed.fuzz.as_ref().unwrap().exec_idle,
             Some(DEFAULT_IDLE_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn probe_yaml_timeout_keeps_headroom_for_a_slow_probe() {
+        let fw = synthetic_uart_banner_f4();
+        let report = run_probe(
+            &fw,
+            None,
+            &ProbeOptions {
+                max_instructions: 2_500_000,
+                ..Default::default()
+            },
+        )
+        .expect("probe");
+        let mut fast = report.clone();
+        fast.wall_ms = 400.0;
+        let fast_yaml = generate_probe_yaml(&fast, "fast-probe").expect("fast yaml");
+        assert!(fast_yaml.contains("timeout_ms: 5000"), "{fast_yaml}");
+
+        let mut slow = report;
+        slow.wall_ms = 2500.0;
+        let slow_yaml = generate_probe_yaml(&slow, "slow-probe").expect("slow yaml");
+        assert!(slow_yaml.contains("timeout_ms: 8000"), "{slow_yaml}");
+        assert!(!slow_yaml.contains("timeout_ms: 5000"), "{slow_yaml}");
     }
 
     #[test]
