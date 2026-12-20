@@ -1561,6 +1561,11 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 if flag(&region.config, "sercom") && !eng.set_usart_sercom(index) {
                     return Err(format!("set_usart_sercom rejected {}", region.name));
                 }
+                if let Some(rx_off) = num(&region.config, "rx_data_offset") {
+                    if !eng.tune_usart_rx_data(index, rx_off) {
+                        return Err(format!("tune_usart_rx_data rejected {}", region.name));
+                    }
+                }
                 if num(&region.config, "ie_set_offset").is_some()
                     || num(&region.config, "ie_clear_offset").is_some()
                 {
@@ -1673,6 +1678,11 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
             }
             Some("stm32_exti") => {
                 if let Some(index) = eng.add_exti(region.base, region.size) {
+                    note(index, DevKind::Cells);
+                }
+            }
+            Some("stm32_hsem") => {
+                if let Some(index) = eng.add_hsem(region.base, region.size) {
                     note(index, DevKind::Cells);
                 }
             }
@@ -2570,7 +2580,7 @@ fn region_hooked(region: &Region, config: &MachineConfig) -> bool {
     match region.peripheral.as_deref() {
         Some(
             "uart" | "stm32f1_rcc" | "stm32f1_adc" | "stm32f1_dma" | "stm32_tim" | "systick"
-            | "dwt" | "stm32_exti" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
+            | "dwt" | "stm32_exti" | "stm32_hsem" | "bitband" | "stm32_spi" | "stm32_i2c" | "stm32_adc"
             | "kinetis_wdog" | "kinetis_sim" | "kinetis_mcg" | "kinetis_osc" | "kinetis_port"
             | "kinetis_gpio" | "sam_pmc" | "sam_sysctrl" | "sam_gclk",
         ) => true,

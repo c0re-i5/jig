@@ -1556,6 +1556,60 @@ class Dbgmcu(RegFile):
         return new
 
 
+@register("stm32_hsem")
+class Hsem(Peripheral):
+    """32-slot hardware semaphore block with 1-step RLR and 2-step R locks."""
+
+    config_keys = frozenset({"read_default"})
+    _LOCK = 1 << 31
+    _COREID = 0xF << 8
+    _PROCID = 0xFF
+    _CPU1 = 0x80000400
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._cells: dict[int, int] = {}
+
+    def read(self, offset: int, size: int) -> int:
+        word = offset & ~3
+        if 0x80 <= word <= 0xFC and word % 4 == 0:
+            slot = word - 0x80
+            current = self._cells.get(slot, 0)
+            if current & self._LOCK == 0:
+                self._cells[slot] = self._CPU1
+                return extract_field(self._CPU1, offset, size, word)
+            return extract_field(current, offset, size, word)
+        stored = self._cells.get(word, 0)
+        return extract_field(stored, offset, size, word)
+
+    def write(self, offset: int, size: int, value: int) -> None:
+        word = offset & ~3
+        if word <= 0x7C and word % 4 == 0:
+            old = self._cells.get(word, 0)
+            written = insert_field(old, offset, size, word, value)
+            if written & self._LOCK:
+                if old & self._LOCK == 0:
+                    self._cells[word] = written & (self._LOCK | self._COREID | self._PROCID)
+            elif (
+                old & self._LOCK
+                and old & self._COREID == written & self._COREID
+                and old & self._PROCID == written & self._PROCID
+            ):
+                self._cells[word] = 0
+            return
+        old = self._cells.get(word, 0)
+        self._cells[word] = insert_field(old, offset, size, word, value) & 0xFFFFFFFF
+
+    def snapshot_state(self) -> dict[str, Any]:
+        return {"cells": {f"{off:#x}": val for off, val in sorted(self._cells.items())}}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        raw = state.get("cells") or {}
+        self._cells = {
+            int(off, 16) if isinstance(off, str) else int(off): int(val) for off, val in raw.items()
+        }
+
+
 @register("stm32_mmio")
 class Mmio(RegFile):
     """Sticky register file for an F4 peripheral that has no behavior yet.

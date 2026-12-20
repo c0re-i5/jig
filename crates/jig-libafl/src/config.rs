@@ -1211,6 +1211,10 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
         regions.push(usart_l4("lpuart1", 0x4000_8000, lpuart_irq));
         regions.push(slot("pwr", 0x5800_0400, "stm32_mmio"));
         regions.push(slot("exti", 0x5800_0800, "stm32_exti"));
+        regions.push(slot("hsem", 0x5800_1400, "stm32_hsem"));
+    }
+    if m4 && rcc_base == 0x4002_1000 {
+        regions.push(dma("dma1", 0x4002_0000, 7, 11));
     }
     for (index, port) in ["a", "b", "c"].iter().enumerate() {
         regions.push(periph(
@@ -1227,11 +1231,6 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
     rcc.insert("hsi_hz".into(), Value::from(hsi));
     regions.push(periph("rcc", rcc_base, 0x400, "rw", rcc_kind, rcc));
     regions.push(slot("flash_if", flash_if, "stm32_flash"));
-    if m4 && rcc_base == 0x4002_1000
-        && !regions.iter().any(|region| region.name == "dma1" || region.base == 0x4002_0000)
-    {
-        regions.push(slot("dma1", 0x4002_0000, "stm32_dma"));
-    }
     let mut dbg = BTreeMap::new();
     dbg.insert("idcode".into(), Value::from(idcode));
     regions.push(periph(
@@ -1975,6 +1974,7 @@ fn sercom_usart(name: &str, base: u32, irq: i64) -> Region {
 fn usart_l4(name: &str, base: u32, irq: i64) -> Region {
     let mut config = BTreeMap::new();
     config.insert("data_offset".into(), Value::from(0x28));
+    config.insert("rx_data_offset".into(), Value::from(0x24));
     config.insert("status_offset".into(), Value::from(0x1C));
     config.insert("tx_empty_mask".into(), Value::from(0x80));
     config.insert("tx_complete_mask".into(), Value::from(0x40));
@@ -1983,6 +1983,8 @@ fn usart_l4(name: &str, base: u32, irq: i64) -> Region {
     config.insert("cr1_offset".into(), Value::from(0));
     config.insert("txeie_mask".into(), Value::from(0x80));
     config.insert("tcie_mask".into(), Value::from(0x40));
+    config.insert("rx_on_mask".into(), Value::from(0x5));
+    config.insert("rx_ie_mask".into(), Value::from(0x20));
     config.insert("rx_level".into(), Value::from(true));
     config.insert(
         "control_offsets".into(),
@@ -1991,6 +1993,8 @@ fn usart_l4(name: &str, base: u32, irq: i64) -> Region {
             Value::from(0x04),
             Value::from(0x08),
             Value::from(0x0C),
+            Value::from(0x14),
+            Value::from(0x20),
         ]),
     );
     periph(name, base, 0x400, "rw", "uart", config)
@@ -4041,7 +4045,7 @@ firmware: firmware.img
         assert_eq!(region(&f3, "dma1").size, 0x400);
         assert_eq!(
             region(&f3, "dma1").peripheral.as_deref(),
-            Some("stm32_dma")
+            Some("stm32f1_dma")
         );
         assert_eq!(
             region(&l4, "uart4").config.get("status_offset"),
@@ -4634,6 +4638,32 @@ devices:
         assert_eq!(num_config(&region(&wl, "usart1").config, "rx_irq"), Some(36));
         assert_eq!(num_config(&region(&wl, "usart2").config, "rx_irq"), Some(37));
         assert_eq!(num_config(&region(&wl, "lpuart1").config, "rx_irq"), Some(38));
+        assert_eq!(region(&wb, "hsem").base, 0x5800_1400);
+        assert_eq!(region(&wb, "hsem").size, 0x400);
+        assert_eq!(region(&wb, "hsem").peripheral.as_deref(), Some("stm32_hsem"));
+        assert_eq!(region(&wl, "hsem").base, 0x5800_1400);
+        assert_eq!(region(&wl, "hsem").peripheral.as_deref(), Some("stm32_hsem"));
+        assert_eq!(
+            num_config(&region(&wb, "usart1").config, "rx_data_offset"),
+            Some(0x24)
+        );
+        assert_eq!(
+            num_config(&region(&wb, "usart1").config, "data_offset"),
+            Some(0x28)
+        );
+
+        let f3 = parse_config(
+            serde_yaml::from_str("name: f3\narch: cortex-m\nchip: stm32f3\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(region(&f3, "dma1").base, 0x4002_0000);
+        assert_eq!(region(&f3, "dma1").peripheral.as_deref(), Some("stm32f1_dma"));
+        assert_eq!(num_config(&region(&f3, "dma1").config, "channels"), Some(7));
+        assert_eq!(num_config(&region(&f3, "dma1").config, "irq_base"), Some(11));
+        assert_eq!(
+            num_config(&region(&f3, "usart1").config, "rx_data_offset"),
+            Some(0x24)
+        );
     }
 
     #[test]

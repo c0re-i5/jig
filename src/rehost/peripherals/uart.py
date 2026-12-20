@@ -74,6 +74,10 @@ class Uart(Peripheral):
             "ie_set_offset",
             "ie_clear_offset",
             "control_offsets",
+            "rx_data_offset",
+            "rx_on_mask",
+            "rx_ie_mask",
+            "rx_gate",
             "serial_devices",
             "rs485",
         }
@@ -83,6 +87,10 @@ class Uart(Peripheral):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.data_offset = parse_u32(self.config.get("data_offset", 0), what=f"{self.name} data_offset")
+        self.rx_data_offset = parse_u32(
+            self.config.get("rx_data_offset", self.data_offset),
+            what=f"{self.name} rx_data_offset",
+        )
         self.status_offset = parse_u32(
             self.config.get("status_offset", 4), what=f"{self.name} status_offset"
         )
@@ -98,7 +106,9 @@ class Uart(Peripheral):
         if self.data_offset == self.status_offset:
             raise ConfigError(f"{self.name} data_offset and status_offset must differ")
         self._require_offset(self.data_offset, what="data")
+        self._require_offset(self.rx_data_offset, what="rx data")
         self._require_offset(self.status_offset, what="status")
+        self._rtof = False
         self.rx_irq = _parse_rx_irq(self.name, self.config)
         rx_level = self.config.get("rx_level", False)
         if not isinstance(rx_level, bool):
@@ -250,7 +260,7 @@ class Uart(Peripheral):
                 return
 
     def read(self, offset: int, size: int) -> int:
-        if offset == self.data_offset:
+        if offset == self.rx_data_offset:
             if self.rx:
                 byte = self.rx.pop(0)
                 # Edge mode re-arms only when the queue drains, so one burst is
@@ -260,6 +270,8 @@ class Uart(Peripheral):
                 if not self.rx or self.rx_level:
                     self.rx_irq_armed = False
                 return byte & access_mask(size)
+            return 0
+        if offset == self.data_offset and self.rx_data_offset != self.data_offset:
             return 0
         if offset == self.status_offset:
             return self._status_flags() & access_mask(size)
@@ -291,6 +303,15 @@ class Uart(Peripheral):
             link.tick(steps, self)
 
     def write(self, offset: int, size: int, value: int) -> None:
+        if offset == self.rx_data_offset and self.rx_data_offset != self.data_offset:
+            return
+        if self.status_offset == 0x1C and self.cr1_offset == 0 and offset == 0x20:
+            if value & (1 << 11):
+                self._rtof = False
+            word = self._control_word(offset, size)
+            if word is not None:
+                self._controls[word] = insert_field(self._controls[word], offset, size, word, value) & 0xFFFFFFFF
+            return
         if offset == self.data_offset:
             if len(self.tx) < self._TX_CAP:
                 self.tx.append(value & 0xFF)
@@ -404,6 +425,8 @@ class Uart(Peripheral):
             flags = self.tx_empty_mask
         if self.rx:
             flags |= self.rx_ready_mask
+        if self._rtof:
+            flags |= 1 << 11
         return flags
 
     def _write_status(self, size: int, value: int) -> None:

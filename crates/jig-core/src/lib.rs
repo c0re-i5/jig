@@ -1207,6 +1207,25 @@ pub extern "C" fn jig_core_add_exti(eng: *mut Engine, base: u32, size: u32) -> i
     }
 }
 
+#[no_mangle]
+pub extern "C" fn jig_core_add_hsem(eng: *mut Engine, base: u32, size: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    match eng.add_hsem(base, size) {
+        Some(index) => index as i32,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn jig_core_tune_usart_rx_data(eng: *mut Engine, index: u32, rx_data_off: u32) -> i32 {
+    let Some(eng) = engine(eng) else { return -1 };
+    if eng.tune_usart_rx_data(index as usize, rx_data_off) {
+        0
+    } else {
+        -1
+    }
+}
+
 fn write_trace(item: &TraceItem, kind: *mut c_char, kind_cap: u32, addr: *mut u32, size: *mut u32, value: *mut u32) {
     unsafe {
         if !addr.is_null() { *addr = item.addr; }
