@@ -112,7 +112,9 @@ fn idle_instructions_without_a_fuzz_channel_do_not_fail_the_campaign() {
     campaign.set_exec_idle(Some(32));
     let report = campaign.exec_one(&[0]).expect("exec");
     assert!(
-        report.status == "timeout" || report.status == "instruction_limit" || report.status == "halted",
+        report.status == "timeout"
+            || report.status == "instruction_limit"
+            || report.status == "halted",
         "{report:?}"
     );
 }
@@ -207,9 +209,13 @@ run:
         let path = dir.join("machine.yaml");
         fs::write(&path, yaml).unwrap();
         let cfg = load_config(&path).expect(chip);
-        let mut campaign = Campaign::boot(&cfg, &image).unwrap_or_else(|err| panic!("{chip}: {err}"));
+        let mut campaign =
+            Campaign::boot(&cfg, &image).unwrap_or_else(|err| panic!("{chip}: {err}"));
         let report = campaign.exec_one(&[0]).expect(chip);
-        assert_eq!(report.status, "halted", "{chip} stayed in the clock poll: {report:?}");
+        assert_eq!(
+            report.status, "halted",
+            "{chip} stayed in the clock poll: {report:?}"
+        );
         assert!(
             report.instructions < 50_000,
             "{chip} stayed in the clock poll: {report:?}"
@@ -310,7 +316,10 @@ run:
     let cfg = load_config(&path).expect("stm32l4");
     let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
     let report = campaign.exec_one(&[0]).expect("exec");
-    assert_eq!(report.status, "halted", "UART4 stayed in the TEACK poll: {report:?}");
+    assert_eq!(
+        report.status, "halted",
+        "UART4 stayed in the TEACK poll: {report:?}"
+    );
     assert!(
         report.instructions < 50_000,
         "UART4 stayed in the TEACK poll: {report:?}"
@@ -343,7 +352,8 @@ run:
         let path = dir.join("machine.yaml");
         fs::write(&path, yaml).unwrap();
         let cfg = load_config(&path).expect(chip);
-        let mut campaign = Campaign::boot(&cfg, &image).unwrap_or_else(|err| panic!("{chip}: {err}"));
+        let mut campaign =
+            Campaign::boot(&cfg, &image).unwrap_or_else(|err| panic!("{chip}: {err}"));
         let report = campaign.exec_one(&[0]).expect(chip);
         assert_eq!(
             report.status, "halted",
@@ -368,15 +378,15 @@ fn samd_dfll_poll(base: u32) -> Vec<u8> {
     image[0x11] = 0x48;
     image[0x12] = 0x01;
     image[0x13] = 0x68; // ldr r1, [r0]
-    // ldr r3, [pc, #48] -> DFLLRDY @ 0x48; PC of 0x14 is 0x18, +48=0x48
+                        // ldr r3, [pc, #48] -> DFLLRDY @ 0x48; PC of 0x14 is 0x18, +48=0x48
     image[0x14] = 0x0C;
     image[0x15] = 0x4B;
     image[0x16] = 0x19;
     image[0x17] = 0x42; // tst r1, r3
     image[0x18] = 0xFB;
     image[0x19] = 0xD0; // beq 0x12
-    // DFLLCTRL = ENABLE, then poll DFLLRDY again.
-    // ldr r2, [pc, #48] -> DFLLCTRL @ 0x4C; PC of 0x1A is 0x1E, Align=0x1C, +48=0x4C
+                        // DFLLCTRL = ENABLE, then poll DFLLRDY again.
+                        // ldr r2, [pc, #48] -> DFLLCTRL @ 0x4C; PC of 0x1A is 0x1E, Align=0x1C, +48=0x4C
     image[0x1A] = 0x0C;
     image[0x1B] = 0x4A;
     image[0x1C] = 0x02;
@@ -389,7 +399,7 @@ fn samd_dfll_poll(base: u32) -> Vec<u8> {
     image[0x23] = 0x42;
     image[0x24] = 0xFC;
     image[0x25] = 0xD0; // beq 0x20
-    // Closed-loop ENABLE|MODE, poll DFLLLCKC|DFLLLCKF.
+                        // Closed-loop ENABLE|MODE, poll DFLLLCKC|DFLLLCKF.
     image[0x26] = 0x06;
     image[0x27] = 0x21; // movs r1, #6
     image[0x28] = 0x11;
@@ -405,15 +415,15 @@ fn samd_dfll_poll(base: u32) -> Vec<u8> {
     image[0x31] = 0x42; // cmp r1, r3
     image[0x32] = 0xFB;
     image[0x33] = 0xD1; // bne 0x2c
-    // DFLLSYNC.READREQ, then poll DFLLRDY.
-    // ldr r2, [pc, #28] -> DFLLSYNC @ 0x54; PC of 0x34 is 0x38, +28=0x54
+                        // DFLLSYNC.READREQ, then poll DFLLRDY.
+                        // ldr r2, [pc, #28] -> DFLLSYNC @ 0x54; PC of 0x34 is 0x38, +28=0x54
     image[0x34] = 0x07;
     image[0x35] = 0x4A;
     image[0x36] = 0x80;
     image[0x37] = 0x21; // movs r1, #0x80
     image[0x38] = 0x11;
     image[0x39] = 0x70; // strb r1, [r2]
-    // ldr r3, [pc, #12] -> DFLLRDY @ 0x48; PC of 0x3A is 0x3E, Align=0x3C, +12=0x48
+                        // ldr r3, [pc, #12] -> DFLLRDY @ 0x48; PC of 0x3A is 0x3E, Align=0x3C, +12=0x48
     image[0x3A] = 0x03;
     image[0x3B] = 0x4B;
     image[0x3C] = 0x01;
@@ -533,7 +543,10 @@ run:
                     "{chip} banner {banner:?}"
                 );
             }
-            other => panic!("{chip} expected sercom0 uart, got {other:?} status {}", report.status),
+            other => panic!(
+                "{chip} expected sercom0 uart, got {other:?} status {}",
+                report.status
+            ),
         }
         let _ = dir;
     }
@@ -649,17 +662,25 @@ run:
         .unwrap_or_else(|err| panic!("{chip}: {err}"));
         assert_eq!(report.status, "halted", "{chip}: {report:?}");
         match report.active_channel.as_ref() {
-            Some(ActiveChannel::Uart {
-                peripheral, banner, ..
+            Some(ActiveChannel::Spi {
+                peripheral,
+                transfers,
             }) => {
-                assert_eq!(peripheral, "sercom0", "{chip}: {report:?}");
-                assert!(
-                    banner.windows(2).any(|pair| pair == b"OK"),
-                    "{chip} banner {banner:?}"
-                );
+                assert_eq!(peripheral, "sercom4", "{chip}: {report:?}");
+                assert!(*transfers > 0, "{chip}: {report:?}");
             }
-            other => panic!("{chip} expected sercom0 uart, got {other:?} status {}", report.status),
+            other => panic!(
+                "{chip} expected spi, got {other:?} status {}",
+                report.status
+            ),
         }
+        assert!(
+            report
+                .uart_activity
+                .iter()
+                .any(|u| u.sample.windows(2).any(|pair| pair == b"OK")),
+            "{chip} debug UART banner should still be recorded: {report:?}"
+        );
         let _ = dir;
     }
 }

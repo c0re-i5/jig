@@ -48,6 +48,7 @@ pub struct UartActivity {
     pub first_tx_insn: u64,
     pub last_tx_insn: u64,
     pub total_bytes: usize,
+    pub printable_bytes: usize,
     pub sample: Vec<u8>,
 }
 
@@ -143,10 +144,12 @@ pub fn run_probe(
                 first_tx_insn: total_instructions,
                 last_tx_insn: total_instructions,
                 total_bytes: 0,
+                printable_bytes: 0,
                 sample: Vec::new(),
             });
             entry.last_tx_insn = total_instructions;
             entry.total_bytes += bytes.len();
+            entry.printable_bytes += printable_ascii_count(&bytes);
             if entry.sample.len() < 512 {
                 let take = (512 - entry.sample.len()).min(bytes.len());
                 entry.sample.extend_from_slice(&bytes[..take]);
@@ -188,7 +191,11 @@ pub fn run_probe(
         }
         if status == "halted" {
             stopped_status = "halted".to_string();
-            fault_detail = if detail.is_empty() { None } else { Some(detail) };
+            fault_detail = if detail.is_empty() {
+                None
+            } else {
+                Some(detail)
+            };
             fault_pc = Some(pc);
             break;
         }
@@ -202,20 +209,40 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && !uarts.is_empty() {
-            let latest_tx = uarts.values().map(|u| u.last_tx_insn).max().unwrap_or(0);
+        } else if !inspect.has_usb_otg_fs && has_printable_uart_tx(&uarts) {
+            let latest_tx = uarts
+                .values()
+                .filter(|u| uart_has_printable_banner(u))
+                .map(|u| u.last_tx_insn)
+                .max()
+                .unwrap_or(0);
             if total_instructions.saturating_sub(latest_tx) >= UART_QUIET_SETTLE {
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && uarts.is_empty() && !rx_uarts_seen.is_empty() {
-            let earliest_rx = rx_uarts_seen.values().map(|v| v.0).min().unwrap_or(total_instructions);
+        } else if !inspect.has_usb_otg_fs
+            && !has_printable_uart_tx(&uarts)
+            && !rx_uarts_seen.is_empty()
+        {
+            let earliest_rx = rx_uarts_seen
+                .values()
+                .map(|v| v.0)
+                .min()
+                .unwrap_or(total_instructions);
             if total_instructions.saturating_sub(earliest_rx) >= UART_RX_QUIET_SETTLE {
                 stopped_status = "ready".to_string();
                 break;
             }
-        } else if !inspect.has_usb_otg_fs && uarts.is_empty() && rx_uarts_seen.is_empty() && !spi_seen.is_empty() {
-            let earliest_spi = spi_seen.values().map(|v| v.0).min().unwrap_or(total_instructions);
+        } else if !inspect.has_usb_otg_fs
+            && !has_printable_uart_tx(&uarts)
+            && rx_uarts_seen.is_empty()
+            && !spi_seen.is_empty()
+        {
+            let earliest_spi = spi_seen
+                .values()
+                .map(|v| v.0)
+                .min()
+                .unwrap_or(total_instructions);
             if total_instructions.saturating_sub(earliest_spi) >= UART_RX_QUIET_SETTLE {
                 stopped_status = "ready".to_string();
                 break;
@@ -230,19 +257,14 @@ pub fn run_probe(
             .then_with(|| a.first_tx_insn.cmp(&b.first_tx_insn))
     });
 
-    let (active_channel, recommended_checkpoint) = if let Some((periph, ready_insn, banner)) =
-        usb_ready
-    {
-        let ckpt = (ready_insn + 500_000).min(total_instructions.max(ready_insn));
-        (
-            Some(ActiveChannel::UsbCdc {
-                peripheral: periph,
-                ready_insn,
-                banner,
-            }),
-            Some(ckpt),
-        )
-    } else if let Some(top) = uart_activity.first() {
+    let printable_uarts: Vec<&UartActivity> = uart_activity
+        .iter()
+        .filter(|u| uart_has_printable_banner(u))
+        .collect();
+    let uart_rx_interest = !rx_uarts_seen.is_empty();
+    let spi_active = !spi_seen.is_empty();
+
+    let pick_uart = |top: &UartActivity| {
         let ckpt = (top.last_tx_insn + 250_000).min(total_instructions.max(top.last_tx_insn));
         (
             Some(ActiveChannel::Uart {
@@ -253,7 +275,8 @@ pub fn run_probe(
             }),
             Some(ckpt),
         )
-    } else if !rx_uarts_seen.is_empty() {
+    };
+    let pick_uart_rx = |rx_uarts_seen: BTreeMap<String, (u64, bool, u32)>| {
         let mut rx_list: Vec<(String, u64, bool, u32)> = rx_uarts_seen
             .into_iter()
             .map(|(k, (ins, rxneie, polls))| (k, ins, rxneie, polls))
@@ -274,7 +297,8 @@ pub fn run_probe(
             }),
             Some(ckpt),
         )
-    } else if !spi_seen.is_empty() {
+    };
+    let pick_spi = |spi_seen: BTreeMap<String, (u64, u32)>| {
         let mut spi_list: Vec<(String, u64, u32)> = spi_seen
             .into_iter()
             .map(|(k, (ins, xfers))| (k, ins, xfers))
@@ -289,9 +313,38 @@ pub fn run_probe(
             }),
             Some(ckpt),
         )
-    } else {
-        (None, None)
     };
+
+    let (active_channel, recommended_checkpoint) =
+        if let Some((periph, ready_insn, banner)) = usb_ready {
+            let ckpt = (ready_insn + 500_000).min(total_instructions.max(ready_insn));
+            (
+                Some(ActiveChannel::UsbCdc {
+                    peripheral: periph,
+                    ready_insn,
+                    banner,
+                }),
+                Some(ckpt),
+            )
+        } else if uart_rx_interest {
+            // UART RX interest keeps the UART fuzz channel even if a debug banner printed.
+            if let Some(top) = printable_uarts.first() {
+                pick_uart(top)
+            } else {
+                pick_uart_rx(rx_uarts_seen)
+            }
+        } else if let Some(top) = printable_uarts.first() {
+            if spi_active {
+                // TX-only debug UART must not hide an active SPI master input bus.
+                pick_spi(spi_seen)
+            } else {
+                pick_uart(top)
+            }
+        } else if spi_active {
+            pick_spi(spi_seen)
+        } else {
+            (None, None)
+        };
 
     if active_channel.is_some() && stopped_status == "stalled" {
         stopped_status = "ready".to_string();
@@ -317,9 +370,7 @@ pub fn run_probe(
         active_channel,
         uart_activity,
         recommended_checkpoint,
-        recommended_idle: opts
-            .idle_instructions
-            .unwrap_or(DEFAULT_IDLE_INSTRUCTIONS),
+        recommended_idle: opts.idle_instructions.unwrap_or(DEFAULT_IDLE_INSTRUCTIONS),
         fault_detail,
         fault_pc,
         fallbacks,
@@ -379,6 +430,35 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let _ = writeln!(yaml, "    idle_instructions: {}", report.recommended_idle);
     let _ = writeln!(yaml, "  hang_on_limit: false");
     Ok(yaml)
+}
+
+const UART_PRINTABLE_MIN: usize = 1;
+
+fn is_printable_ascii(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+fn printable_ascii_count(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .copied()
+        .filter(|b| is_printable_ascii(*b))
+        .count()
+}
+
+fn uart_has_printable_banner(activity: &UartActivity) -> bool {
+    activity.printable_bytes >= UART_PRINTABLE_MIN
+}
+
+fn has_printable_uart_tx(uarts: &BTreeMap<String, UartActivity>) -> bool {
+    uarts.values().any(uart_has_printable_banner)
+}
+
+fn first_printable_banner(activity: &[UartActivity]) -> Option<&[u8]> {
+    activity
+        .iter()
+        .find(|u| uart_has_printable_banner(u))
+        .map(|u| u.sample.as_slice())
 }
 
 fn preview_ascii(bytes: &[u8]) -> String {
@@ -472,6 +552,9 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
                 out,
                 "active_channel: spi ({peripheral}, {transfers} transfers)"
             );
+            if let Some(banner) = first_printable_banner(&report.uart_activity) {
+                let _ = writeln!(out, "uart_banner: \"{}\"", preview_ascii(banner));
+            }
         }
         None => {
             let _ = writeln!(out, "active_channel: none");
@@ -481,8 +564,10 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
         let _ = writeln!(out, "recommended_checkpoint: {ckpt}");
     }
     if report.uart_activity.len() > 1
-        || (matches!(report.active_channel, Some(ActiveChannel::UsbCdc { .. }))
-            && !report.uart_activity.is_empty())
+        || (matches!(
+            report.active_channel,
+            Some(ActiveChannel::UsbCdc { .. } | ActiveChannel::Spi { .. })
+        ) && !report.uart_activity.is_empty())
     {
         let _ = writeln!(out, "uart_activity:");
         for u in &report.uart_activity {
@@ -595,12 +680,22 @@ pub fn format_probe_json(report: &ProbeReport) -> String {
             peripheral,
             transfers,
         }) => {
-            let _ = writeln!(
-                out,
-                "  \"active_channel\": {{\"kind\": \"spi\", \"peripheral\": \"{}\", \"transfers\": {}}},",
-                escape_json(peripheral),
-                transfers
-            );
+            if let Some(banner) = first_printable_banner(&report.uart_activity) {
+                let _ = writeln!(
+                    out,
+                    "  \"active_channel\": {{\"kind\": \"spi\", \"peripheral\": \"{}\", \"transfers\": {}, \"uart_banner\": \"{}\"}},",
+                    escape_json(peripheral),
+                    transfers,
+                    escape_json(&preview_ascii(banner))
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  \"active_channel\": {{\"kind\": \"spi\", \"peripheral\": \"{}\", \"transfers\": {}}},",
+                    escape_json(peripheral),
+                    transfers
+                );
+            }
         }
         None => {
             let _ = writeln!(out, "  \"active_channel\": null,");
@@ -666,7 +761,7 @@ mod tests {
         let mut img = Vec::new();
         push_u32(&mut img, 0x2002_0000); // SP
         push_u32(&mut img, 0x0800_0009); // Reset (Thumb)
-        // 0x0800_0008:
+                                         // 0x0800_0008:
         push_u16(&mut img, 0x4C04); // ldr r4, [pc, #16] -> 0x0800_001C (USART1)
         push_u16(&mut img, 0x204F); // movs r0, #'O'
         push_u16(&mut img, 0x6060); // str r0, [r4, #4]  DR
@@ -675,7 +770,7 @@ mod tests {
         push_u16(&mut img, 0x200A); // movs r0, #'\n'
         push_u16(&mut img, 0x6060); // str r0, [r4, #4]  DR
         push_u16(&mut img, 0xE7FE); // b .
-        // 0x0800_0018: padding to 0x1C
+                                    // 0x0800_0018: padding to 0x1C
         push_u16(&mut img, 0xBF00);
         push_u16(&mut img, 0xBF00);
         // 0x0800_001C: literal pool
@@ -700,22 +795,29 @@ mod tests {
         let mut img = Vec::new();
         push_u32(&mut img, 0x2002_0000); // SP
         push_u32(&mut img, 0x0800_0009); // Reset
-        let insn = ldr_pc(&img, 4, 0x40); push_u16(&mut img, insn); // r4 = FLASH
-        let insn = ldr_pc(&img, 1, 0x44); push_u16(&mut img, insn); // r1 = KEY1
+        let insn = ldr_pc(&img, 4, 0x40);
+        push_u16(&mut img, insn); // r4 = FLASH
+        let insn = ldr_pc(&img, 1, 0x44);
+        push_u16(&mut img, insn); // r1 = KEY1
         push_u16(&mut img, 0x6061); // str r1, [r4, #4]  FLASH_KEYR = KEY1
-        let insn = ldr_pc(&img, 1, 0x48); push_u16(&mut img, insn); // r1 = KEY2
+        let insn = ldr_pc(&img, 1, 0x48);
+        push_u16(&mut img, insn); // r1 = KEY2
         push_u16(&mut img, 0x6061); // str r1, [r4, #4]  FLASH_KEYR = KEY2
         push_u16(&mut img, 0x2101); // movs r1, #1 (PG)
         push_u16(&mut img, 0x6121); // str r1, [r4, #0x10] FLASH_CR = PG
-        let insn = ldr_pc(&img, 2, 0x4C); push_u16(&mut img, insn); // r2 = 0x0800_4000
-        let insn = ldr_pc(&img, 3, 0x50); push_u16(&mut img, insn); // r3 = 0xCAFE_BABE
+        let insn = ldr_pc(&img, 2, 0x4C);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
+        let insn = ldr_pc(&img, 3, 0x50);
+        push_u16(&mut img, insn); // r3 = 0xCAFE_BABE
         push_u16(&mut img, 0x6013); // str r3, [r2, #0]  program flash
-        let insn = ldr_pc(&img, 1, 0x54); push_u16(&mut img, insn); // r1 = LOCK
+        let insn = ldr_pc(&img, 1, 0x54);
+        push_u16(&mut img, insn); // r1 = LOCK
         push_u16(&mut img, 0x6121); // str r1, [r4, #0x10] FLASH_CR = LOCK
         push_u16(&mut img, 0x6810); // ldr r0, [r2, #0]
         push_u16(&mut img, 0x4298); // cmp r0, r3
         push_u16(&mut img, 0xD104); // bne spin
-        let insn = ldr_pc(&img, 5, 0x58); push_u16(&mut img, insn); // r5 = USART1
+        let insn = ldr_pc(&img, 5, 0x58);
+        push_u16(&mut img, insn); // r5 = USART1
         push_u16(&mut img, 0x2050); // movs r0, #'P'
         push_u16(&mut img, 0x6068); // str r0, [r5, #4]
         match fault_mode {
@@ -834,8 +936,10 @@ mod tests {
         let mut img = Vec::new();
         push_u32(&mut img, 0x2002_0000); // SP
         push_u32(&mut img, 0x0800_0009); // Reset
-        let insn = ldr_pc(&img, 4, 0x60); push_u16(&mut img, insn); // r4 = RTC_BKP1R
-        let insn = ldr_pc(&img, 3, 0x64); push_u16(&mut img, insn); // r3 = 0x1234_5678
+        let insn = ldr_pc(&img, 4, 0x60);
+        push_u16(&mut img, insn); // r4 = RTC_BKP1R
+        let insn = ldr_pc(&img, 3, 0x64);
+        push_u16(&mut img, insn); // r3 = 0x1234_5678
         push_u16(&mut img, 0x6820); // ldr r0, [r4, #0]
         push_u16(&mut img, 0x4298); // cmp r0, r3
         if loop_forever {
@@ -845,34 +949,44 @@ mod tests {
         }
         // First boot: write RTC_BKP1R, unlock + program flash 0x0800_4000, then SYSRESETREQ
         push_u16(&mut img, 0x6023); // str r3, [r4, #0]  RTC_BKP1R = 0x1234_5678
-        let insn = ldr_pc(&img, 5, 0x68); push_u16(&mut img, insn); // r5 = FLASH
-        let insn = ldr_pc(&img, 1, 0x6C); push_u16(&mut img, insn); // r1 = KEY1
+        let insn = ldr_pc(&img, 5, 0x68);
+        push_u16(&mut img, insn); // r5 = FLASH
+        let insn = ldr_pc(&img, 1, 0x6C);
+        push_u16(&mut img, insn); // r1 = KEY1
         push_u16(&mut img, 0x6069); // str r1, [r5, #4]
-        let insn = ldr_pc(&img, 1, 0x70); push_u16(&mut img, insn); // r1 = KEY2
+        let insn = ldr_pc(&img, 1, 0x70);
+        push_u16(&mut img, insn); // r1 = KEY2
         push_u16(&mut img, 0x6069); // str r1, [r5, #4]
         push_u16(&mut img, 0x2101); // movs r1, #1 (PG)
         push_u16(&mut img, 0x6129); // str r1, [r5, #0x10]
-        let insn = ldr_pc(&img, 2, 0x74); push_u16(&mut img, insn); // r2 = 0x0800_4000
+        let insn = ldr_pc(&img, 2, 0x74);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
         push_u16(&mut img, 0x6013); // str r3, [r2, #0]  program flash
-        let insn = ldr_pc(&img, 1, 0x78); push_u16(&mut img, insn); // r1 = LOCK
+        let insn = ldr_pc(&img, 1, 0x78);
+        push_u16(&mut img, insn); // r1 = LOCK
         push_u16(&mut img, 0x6129); // str r1, [r5, #0x10]
-        let insn = ldr_pc(&img, 6, 0x7C); push_u16(&mut img, insn); // r6 = AIRCR
-        let insn = ldr_pc(&img, 1, 0x80); push_u16(&mut img, insn); // r1 = 0x05FA_0004
+        let insn = ldr_pc(&img, 6, 0x7C);
+        push_u16(&mut img, insn); // r6 = AIRCR
+        let insn = ldr_pc(&img, 1, 0x80);
+        push_u16(&mut img, insn); // r1 = 0x05FA_0004
         push_u16(&mut img, 0x6031); // str r1, [r6, #0]  SYSRESETREQ
         push_u16(&mut img, 0xE7FE); // b .
         while img.len() < 0x42 {
             push_u16(&mut img, 0xBF00);
         }
         // post_reset at 0x42: verify flash[0x0800_4000] == r3 and RCC_CSR.SFTRSTF != 0
-        let insn = ldr_pc(&img, 2, 0x74); push_u16(&mut img, insn); // r2 = 0x0800_4000
+        let insn = ldr_pc(&img, 2, 0x74);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
         push_u16(&mut img, 0x6810); // ldr r0, [r2, #0]
         push_u16(&mut img, 0x4298); // cmp r0, r3
         push_u16(&mut img, 0xD106); // bne spin
-        let insn = ldr_pc(&img, 2, 0x84); push_u16(&mut img, insn); // r2 = RCC_CSR
+        let insn = ldr_pc(&img, 2, 0x84);
+        push_u16(&mut img, insn); // r2 = RCC_CSR
         push_u16(&mut img, 0x6810); // ldr r0, [r2, #0]
         push_u16(&mut img, 0x0F00); // lsrs r0, r0, #28
         push_u16(&mut img, 0xD002); // beq spin
-        let insn = ldr_pc(&img, 5, 0x88); push_u16(&mut img, insn); // r5 = USART1
+        let insn = ldr_pc(&img, 5, 0x88);
+        push_u16(&mut img, insn); // r5 = USART1
         push_u16(&mut img, 0x2052); // movs r0, #'R'
         push_u16(&mut img, 0x6068); // str r0, [r5, #4]
         push_u16(&mut img, 0xE7FE); // spin: b .
@@ -907,7 +1021,8 @@ mod tests {
             other => panic!("expected uart, got {other:?}"),
         }
 
-        let looped = run_probe(&synthetic_soft_reset_f4(true), None, &opts).expect("soft reset cap");
+        let looped =
+            run_probe(&synthetic_soft_reset_f4(true), None, &opts).expect("soft reset cap");
         assert_eq!(looped.status, "fault", "{looped:?}");
         assert!(
             looped
@@ -934,8 +1049,10 @@ mod tests {
         push_u16(&mut img, 0xBF00);
         // 0x44: Reset: svc #0x3f, then enable USART2 CR1 = UE|RE|RXNEIE, then spin
         push_u16(&mut img, 0xDF3F); // svc #0x3f
-        let insn = ldr_pc(&img, 4, 0x60); push_u16(&mut img, insn); // r4 = USART2
-        let insn = ldr_pc(&img, 1, 0x64); push_u16(&mut img, insn); // r1 = UE|RE|RXNEIE
+        let insn = ldr_pc(&img, 4, 0x60);
+        push_u16(&mut img, insn); // r4 = USART2
+        let insn = ldr_pc(&img, 1, 0x64);
+        push_u16(&mut img, insn); // r1 = UE|RE|RXNEIE
         push_u16(&mut img, 0x60E1); // str r1, [r4, #0x0C] CR1
         push_u16(&mut img, 0xE7FE); // b .
         while img.len() < 0x60 {
@@ -1017,5 +1134,277 @@ mod tests {
         report.polled_mmio = vec![(0x4200_081C, 11)];
         let text = format_probe_text(&report);
         assert!(text.contains("(SERCOM0+0x1c)"), "{text}");
+    }
+
+    fn synthetic_nul_uart_tx() -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000); // SP
+        push_u32(&mut img, 0x0800_0009); // Reset
+        push_u16(&mut img, 0x4C04); // ldr r4, [pc, #16]
+        push_u16(&mut img, 0x2000); // movs r0, #0
+        push_u16(&mut img, 0x6060); // str r0, [r4, #4]
+        push_u16(&mut img, 0x2000);
+        push_u16(&mut img, 0x6060);
+        push_u16(&mut img, 0xE7FE); // b .
+        push_u16(&mut img, 0xBF00);
+        push_u16(&mut img, 0xBF00);
+        push_u32(&mut img, 0x4001_1000);
+        push_u32(&mut img, 0x4002_3800);
+        push_u32(&mut img, 0x4002_3C00);
+        img
+    }
+
+    fn synthetic_uart_banner_and_rx() -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000);
+        push_u32(&mut img, 0x0800_0009);
+        let insn = ldr_pc(&img, 4, 0x28);
+        push_u16(&mut img, insn); // r4 = UART
+        push_u16(&mut img, 0x204F); // 'O'
+        push_u16(&mut img, 0x6060);
+        push_u16(&mut img, 0x204B); // 'K'
+        push_u16(&mut img, 0x6060);
+        let insn = ldr_pc(&img, 1, 0x2C);
+        push_u16(&mut img, insn); // r1 = UE|TE|RE|RXNEIE
+        push_u16(&mut img, 0x60E1); // str r1, [r4, #0x0C]
+        push_u16(&mut img, 0xE7FE);
+        while img.len() < 0x28 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4001_1000);
+        push_u32(&mut img, 0x0000_202C);
+        push_u32(&mut img, 0x4002_3800);
+        push_u32(&mut img, 0x4002_3C00);
+        img
+    }
+
+    fn synthetic_uart_banner_and_spi(enable_uart_rx: bool) -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000);
+        push_u32(&mut img, 0x0800_0009);
+        let pool = 0x40usize;
+        let insn = ldr_pc(&img, 4, pool);
+        push_u16(&mut img, insn); // r4 = UART
+        push_u16(&mut img, 0x204F);
+        push_u16(&mut img, 0x6060);
+        push_u16(&mut img, 0x204B);
+        push_u16(&mut img, 0x6060);
+        if enable_uart_rx {
+            let insn = ldr_pc(&img, 1, pool + 12);
+            push_u16(&mut img, insn);
+            push_u16(&mut img, 0x60E1);
+        }
+        let insn = ldr_pc(&img, 5, pool + 4);
+        push_u16(&mut img, insn); // r5 = SPI
+        push_u16(&mut img, 0x209F); // movs r0, #0x9F
+        push_u16(&mut img, 0x60E8); // str r0, [r5, #0x0C]
+        push_u16(&mut img, 0xE7FE);
+        while img.len() < pool {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4001_1000); // UART
+        push_u32(&mut img, 0x4001_3000); // dedicated SPI controller
+        push_u32(&mut img, 0x4002_3800);
+        push_u32(&mut img, 0x0000_202C);
+        img
+    }
+
+    fn usart_window_spi_master_image() -> Vec<u8> {
+        // USART-window TX banner, then a second USART window in SPI master mode.
+        vec![
+            0x00, 0x20, 0x00, 0x20, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x1B, 0x48, 0x01, 0x21, 0x01, 0x60, 0x1B, 0x4A, 0x13, 0x68, 0x00, 0x2B,
+            0xFC, 0xD1, 0x06, 0x21, 0x01, 0x60, 0x13, 0x68, 0x00, 0x2B, 0xFC, 0xD1, 0x17, 0x49,
+            0x41, 0x60, 0x13, 0x68, 0x00, 0x2B, 0xFC, 0xD1, 0x16, 0x4C, 0x23, 0x78, 0x01, 0x25,
+            0x2B, 0x42, 0xFB, 0xD0, 0x14, 0x4E, 0x4F, 0x21, 0x31, 0x70, 0x4B, 0x21, 0x31, 0x70,
+            0x13, 0x48, 0x01, 0x21, 0x01, 0x60, 0x12, 0x4A, 0x13, 0x68, 0x00, 0x2B, 0xFC, 0xD1,
+            0x0E, 0x21, 0x01, 0x60, 0x13, 0x68, 0x00, 0x2B, 0xFC, 0xD1, 0x0F, 0x49, 0x41, 0x60,
+            0x13, 0x68, 0x00, 0x2B, 0xFC, 0xD1, 0x0E, 0x4E, 0xA5, 0x21, 0x31, 0x70, 0x0C, 0x4C,
+            0x23, 0x78, 0x04, 0x25, 0x2B, 0x42, 0xFB, 0xD0, 0x31, 0x78, 0x00, 0xBE, 0xFE, 0xE7,
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x42, 0x1C, 0x08, 0x00, 0x42, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x08, 0x00, 0x42, 0x28, 0x08, 0x00, 0x42, 0x00, 0x18, 0x00, 0x42, 0x1C, 0x18,
+            0x00, 0x42, 0x00, 0x00, 0x02, 0x00, 0x18, 0x18, 0x00, 0x42, 0x28, 0x18, 0x00, 0x42,
+        ]
+    }
+
+    fn usart_window_machine(chip: &str) -> MachineConfig {
+        let yaml = format!(
+            "\
+name: usart-window
+arch: cortex-m
+chip: {chip}
+cpu: cortex-m0
+load:
+  base: 0x00000000
+boot:
+  mode: vector
+  vector_base: 0x00000000
+run:
+  execution: block
+  timeout_ms: 500
+  max_instructions: 200000
+  halt_on_bkpt: true
+"
+        );
+        parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("machine yaml")
+    }
+
+    #[test]
+    fn printable_ascii_count_ignores_nuls_and_control_bytes() {
+        assert_eq!(printable_ascii_count(b"\x00\x00"), 0);
+        assert_eq!(printable_ascii_count(b"\x01\x02\n\r\t"), 0);
+        assert_eq!(printable_ascii_count(b"OK\n"), 2);
+        assert_eq!(printable_ascii_count(b"P"), 1);
+    }
+
+    #[test]
+    fn nul_only_uart_tx_does_not_select_ready_uart_channel() {
+        let fw = synthetic_nul_uart_tx();
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("nul uart probe");
+        assert_ne!(report.status, "ready", "{report:?}");
+        assert!(
+            !matches!(
+                report.active_channel,
+                Some(ActiveChannel::Uart { .. } | ActiveChannel::UartRx { .. })
+            ),
+            "NUL TX must not become a UART fuzz channel: {report:?}"
+        );
+        assert!(
+            report.uart_activity.iter().all(|u| u.printable_bytes == 0),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn printable_uart_banner_with_rx_polling_selects_uart() {
+        let fw = synthetic_uart_banner_and_rx();
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("uart rx probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart {
+                peripheral, banner, ..
+            } => {
+                assert_eq!(peripheral, "usart1");
+                assert_eq!(banner, b"OK");
+            }
+            other => panic!("expected uart, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "uart-rx-banner").expect("yaml");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
+    }
+
+    #[test]
+    fn tx_only_uart_banner_with_dedicated_spi_selects_spi() {
+        let fw = synthetic_uart_banner_and_spi(false);
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("spi probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("spi") {
+            ActiveChannel::Spi {
+                peripheral,
+                transfers,
+            } => {
+                assert_eq!(peripheral, "spi1");
+                assert!(*transfers > 0, "{report:?}");
+            }
+            other => panic!("expected spi, got {other:?}"),
+        }
+        assert!(
+            report
+                .uart_activity
+                .iter()
+                .any(|u| u.sample.windows(2).any(|p| p == b"OK")),
+            "debug UART banner should still be recorded: {report:?}"
+        );
+        let text = format_probe_text(&report);
+        assert!(text.contains("active_channel: spi"), "{text}");
+        assert!(text.contains("uart_banner:"), "{text}");
+        let yaml = generate_probe_yaml(&report, "spi-from-probe").expect("yaml");
+        assert!(yaml.contains("kind: spi"), "{yaml}");
+        assert!(yaml.contains("peripheral: spi1"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "spi");
+    }
+
+    #[test]
+    fn printable_uart_banner_and_rx_keeps_uart_even_if_spi_is_active() {
+        let fw = synthetic_uart_banner_and_spi(true);
+        let opts = ProbeOptions {
+            max_instructions: 2_500_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("uart over spi");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart {
+                peripheral, banner, ..
+            } => {
+                assert_eq!(peripheral, "usart1");
+                assert_eq!(banner, b"OK");
+            }
+            other => panic!("expected uart because RX is active, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "uart-rx-spi").expect("yaml");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
+    }
+
+    #[test]
+    fn tx_only_uart_banner_with_usart_window_spi_master_selects_spi() {
+        let image = usart_window_spi_master_image();
+        for chip in ["samd21", "samr21"] {
+            let cfg = usart_window_machine(chip);
+            let report = run_probe(
+                &image,
+                Some(&cfg),
+                &ProbeOptions {
+                    max_instructions: 8_000_000,
+                    timeout_ms: 5_000,
+                    chip_override: Some(chip.to_string()),
+                    base_override: Some(0),
+                    idle_instructions: Some(0),
+                },
+            )
+            .unwrap_or_else(|err| panic!("{chip}: {err}"));
+            match report.active_channel.as_ref() {
+                Some(ActiveChannel::Spi {
+                    peripheral,
+                    transfers,
+                }) => {
+                    assert_eq!(peripheral, "sercom4", "{chip}: {report:?}");
+                    assert!(*transfers > 0, "{chip}: {report:?}");
+                }
+                other => panic!(
+                    "{chip} expected spi, got {other:?} status {}",
+                    report.status
+                ),
+            }
+            assert!(
+                report
+                    .uart_activity
+                    .iter()
+                    .any(|u| u.sample.windows(2).any(|p| p == b"OK")),
+                "{chip} debug UART banner should still be recorded: {report:?}"
+            );
+            let text = format_probe_text(&report);
+            assert!(text.contains("active_channel: spi"), "{text}");
+            assert!(text.contains("uart_banner:"), "{text}");
+            let yaml = generate_probe_yaml(&report, "usart-window-spi").expect("yaml");
+            assert!(yaml.contains("kind: spi"), "{yaml}");
+            let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+            assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "spi");
+        }
     }
 }
