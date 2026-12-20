@@ -831,7 +831,21 @@ fn guess_chip(
     let has = |addr: u32| counts.contains_key(&addr);
     let has_window = |start: u32, end: u32| counts.keys().any(|&addr| addr >= start && addr < end);
     let ahb2_gpio = has_window(0x4800_0000, 0x4800_2000);
-    let rcc_5800 = has_window(0x5800_0000, 0x5802_0000);
+    let mut bus5800 = 0usize;
+    for &addr in &[
+        0x5800_0000, // RCC
+        0x5800_0400, // PWR
+        0x5800_0800, // EXTI
+        0x5800_0C00, // IPCC
+        0x5800_1400, // HSEM
+        0x5800_4000, // FLASH
+        0x5801_0000, // SUBGHZSPI
+    ] {
+        if has(addr) {
+            bus5800 += 1;
+        }
+    }
+    let rival_rcc = usize::from(has(0x4002_3800)) + usize::from(has(0x4002_1000));
     let mut f4_score: usize = 0;
     let mut f1_score: usize = 0;
     let mut l1_score: usize = 0;
@@ -1008,8 +1022,9 @@ fn guess_chip(
         l4_score = 0;
         sam3x_score = 0;
     }
-    if rcc_5800 && stm32_image {
-        if has_window(0x5801_0000, 0x5802_0000) || has(0x5800_1400) {
+    if stm32_image && bus5800 > 0 && bus5800 > rival_rcc {
+        let wb_cues = has(0x5800_0C00) || (has(0x5800_0400) && has(0x5800_0800));
+        if has(0x5801_0000) || (has(0x5800_4000) && !wb_cues) {
             return Some("stm32wl".to_string());
         }
         return Some("stm32wb".to_string());
@@ -2115,8 +2130,57 @@ mod tests {
             0x4001_3800,
         ]);
         let report = inspect_firmware(&flash, None).expect("flash");
-        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
         assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+    }
+
+    #[test]
+    fn guess_chip_weighs_5800_hits_against_f4_and_l4_rcc() {
+        let mut f429 = blob_with_words(&[
+            0x2003_0000,
+            0x0800_0101,
+            0x4002_3800,
+            0x4002_3C00,
+            0x4001_1000,
+            0x4001_6800,
+            0x5801_0000,
+        ]);
+        f429.resize(64 * 1024, 0);
+        let report = inspect_firmware(&f429, None).expect("f429 stray");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f429"));
+
+        let l4 = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4800_0400,
+            0x5800_F000,
+        ]);
+        let report = inspect_firmware(&l4, None).expect("l4 stray");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+
+        let wb = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_0400,
+            0x5800_0800,
+            0x4800_0400,
+            0x4001_3800,
+        ]);
+        let report = inspect_firmware(&wb, None).expect("wb cues");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+
+        let wl = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_4000,
+            0x5801_0000,
+            0x4800_0400,
+            0x4001_3800,
+        ]);
+        let report = inspect_firmware(&wl, None).expect("wl cues");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
     }
 
     #[test]
