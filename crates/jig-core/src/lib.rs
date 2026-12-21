@@ -30,9 +30,10 @@ pub use kinetis::{
     K64_SIM, K64_WDOG,
 };
 pub use engine::{
-    BusSnap, Cbs, Engine, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA, F4_FLASH, F4_IWDG, F4_OTG,
-    F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
+    BusSnap, Cbs, Engine, EngineRuntimeSnap, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA,
+    F4_FLASH, F4_IWDG, F4_OTG, F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
 };
+pub use irqpolicy::IrqState;
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
 pub use usb_fs::{UsbFsSnap, USB_FS_BASE, USB_FS_PMA, USB_FS_WINDOW};
 pub use usb_otg::{CdcMap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ};
@@ -61,9 +62,17 @@ pub type IrqNoteFn = unsafe extern "C" fn(u32, u32, u64, u32, *mut c_void);
 type StopFn = unsafe extern "C" fn(*mut c_void) -> u32;
 type RedirectFn = unsafe extern "C" fn(u32, u32, *mut c_void);
 pub type PollFn = unsafe extern "C" fn(u32, u32, u32, u32, u32, *mut c_void);
+/// `(user, kind, pc, sp) -> stop`. `true` ends the current run at this boundary.
+pub type BoundaryFn = extern "C" fn(user: *mut c_void, kind: u32, pc: u32, sp: u32) -> bool;
+/// `WFE` (`0xBF20`) boundary.
+pub const BOUNDARY_WFE: u32 = 0;
+/// `WFI` (`0xBF30`) boundary.
+pub const BOUNDARY_WFI: u32 = 1;
+/// Quiet instruction counted by `idle_take`.
+pub const BOUNDARY_IDLE: u32 = 2;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JigPollRun {
     pub pc: u32,
     pub addr: u32,
@@ -134,6 +143,7 @@ pub struct JigCpu {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct JigNvic {
     pub prigroup: u32,
     pub vtor: u32,
@@ -175,6 +185,7 @@ pub struct JigUsartInfo {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct JigUsartState {
     pub tx_dropped: u32,
     pub armed: u32,
@@ -188,7 +199,7 @@ pub struct JigUsartState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JigCell {
     pub off: u32,
     pub val: u32,
@@ -247,6 +258,7 @@ pub struct JigTickInfo {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct JigAdcState {
     pub sr: u32,
     pub dr: u32,
@@ -299,6 +311,7 @@ pub struct JigAdcF4State {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct JigSystickState {
     pub ctrl: u32,
     pub load: u32,
@@ -308,6 +321,7 @@ pub struct JigSystickState {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub struct JigDwtState {
     pub ctrl: u32,
     pub cyccnt: u32,

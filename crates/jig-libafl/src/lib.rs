@@ -26,7 +26,7 @@ pub mod triage;
 mod tui;
 pub(crate) mod unicorn_ffi;
 
-pub use campaign::{BootReport, Campaign, SeedReport};
+pub use campaign::{BootReport, Campaign, DevSnap, GuestSnap, SeedReport};
 pub use guest::{ExecReport, Guest, MAP_SIZE};
 pub use image::DAC_CR;
 pub use smoke::{run, SmokeSummary};

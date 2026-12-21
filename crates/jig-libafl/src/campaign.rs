@@ -13,10 +13,10 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use jig_core::{
-    Engine, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell, JigConfig, JigCpu,
-    JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo, JigSpiState,
-    JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate, UsbFsSnap,
-    UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ,
+    Engine, EngineRuntimeSnap, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell,
+    JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo,
+    JigSpiState, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate,
+    UsbFsSnap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ,
 };
 use serde_yaml::Value;
 
@@ -84,7 +84,8 @@ enum DevKind {
     UsbFs,
 }
 
-enum DevSnap {
+#[derive(Clone)]
+pub enum DevSnap {
     Usart {
         state: JigUsartState,
         ctrl: Vec<JigCell>,
@@ -120,12 +121,16 @@ enum DevSnap {
     UsbFs(Box<UsbFsSnap>),
 }
 
-struct GuestSnap {
-    regs: Vec<(u32, u64)>,
-    nvic: JigNvic,
-    it_end: u32,
-    devices: Vec<DevSnap>,
-    fpu: FpuState,
+#[derive(Clone)]
+pub struct GuestSnap {
+    pub regs: Vec<(u32, u64)>,
+    pub nvic: JigNvic,
+    pub it_end: u32,
+    pub devices: Vec<DevSnap>,
+    pub fpu: FpuState,
+    pub runtime: EngineRuntimeSnap,
+    pub rams: Vec<(u32, Vec<u8>)>,
+    pub writable_flash_pages: Vec<u32>,
 }
 
 /// One writable RAM window captured at the checkpoint. Dirty granules are
@@ -193,8 +198,18 @@ pub struct Campaign {
 
 impl Campaign {
     pub fn boot(config: &MachineConfig, firmware: &[u8]) -> Result<Self, String> {
+        Self::boot_with_dirty(config, firmware, true)
+    }
+
+    /// Cold-boot a campaign. `install_dirty` defaults to true through [`Campaign::boot`].
+    /// Pass `false` when the caller restores RAM without the write-dirty hook.
+    pub fn boot_with_dirty(
+        config: &MachineConfig,
+        firmware: &[u8],
+        install_dirty: bool,
+    ) -> Result<Self, String> {
         let started = Instant::now();
-        let mut campaign = Self::boot_raw(config, firmware)?;
+        let mut campaign = Self::boot_raw(config, firmware, install_dirty)?;
         let fuzz = config.fuzz.as_ref();
         let mode = fuzz.map(|f| f.checkpoint_mode.as_str()).unwrap_or("boot");
         let stop = match mode {
@@ -278,7 +293,11 @@ impl Campaign {
         Ok(campaign)
     }
 
-    pub(crate) fn boot_raw(config: &MachineConfig, firmware: &[u8]) -> Result<Self, String> {
+    pub(crate) fn boot_raw(
+        config: &MachineConfig,
+        firmware: &[u8],
+        install_dirty: bool,
+    ) -> Result<Self, String> {
         if config.arch != "cortex-m" {
             return Err(format!(
                 "standalone runner supports cortex-m, not {}",
@@ -360,6 +379,7 @@ impl Campaign {
         protect(uc, config)?;
 
         let mut eng = Box::new(Engine::new());
+        eng.set_install_dirty(install_dirty);
         let gate = StepGate::reserve()?;
         let mut host = Box::new(Host {
             eng: std::ptr::null_mut(),
@@ -585,6 +605,9 @@ impl Campaign {
                 it_end: 0,
                 devices: Vec::new(),
                 fpu: fpu_state,
+                runtime: EngineRuntimeSnap::empty(),
+                rams: Vec::new(),
+                writable_flash_pages: Vec::new(),
             },
             resume_snapshot: false,
             kinds,
@@ -901,6 +924,120 @@ impl Campaign {
         self.uc as usize
     }
 
+    /// Mutable engine for library callers that drive hooks or snapshots directly.
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.eng
+    }
+
+    /// Registered RAM windows as `(base, size)` pairs.
+    pub fn ram_regions(&self) -> Vec<(u32, u32)> {
+        self.eng.ram_regions()
+    }
+
+    /// Copy RAM window `idx` into `dst`. `dst` must hold the whole window.
+    pub fn read_ram_into(&self, idx: usize, dst: &mut [u8]) -> Result<(), String> {
+        let regions = self.eng.ram_regions();
+        let Some(&(base, size)) = regions.get(idx) else {
+            return Err(format!("ram region {idx} is not registered"));
+        };
+        if dst.len() < size as usize {
+            return Err(format!(
+                "ram region {idx} needs {size} bytes, destination holds {}",
+                dst.len()
+            ));
+        }
+        read_mem(self.uc, base, &mut dst[..size as usize])
+    }
+
+    /// Write `data` into the RAM window at `base`, starting at `offset`.
+    pub fn write_ram_slice(&mut self, base: u32, offset: u32, data: &[u8]) -> Result<(), String> {
+        let Some(&(region_base, size)) = self
+            .eng
+            .ram_regions()
+            .iter()
+            .find(|(region_base, _)| *region_base == base)
+        else {
+            return Err(format!("ram window {base:#x} is not registered"));
+        };
+        let end = offset
+            .checked_add(data.len() as u32)
+            .ok_or_else(|| "ram write overflows the window".to_string())?;
+        if end > size {
+            return Err(format!(
+                "ram write {offset:#x}+{} exceeds window {region_base:#x}+{size:#x}",
+                data.len()
+            ));
+        }
+        write_mem(self.uc, region_base.wrapping_add(offset), data)?;
+        self.eng.mark_dirty(region_base.wrapping_add(offset), data.len() as u32);
+        Ok(())
+    }
+
+    /// Capture registers, devices, RAM, flash pages, and engine runtime state.
+    pub fn capture_snapshot(&self) -> Result<GuestSnap, String> {
+        let mut rams = Vec::with_capacity(self.rams.len());
+        for ram in &self.rams {
+            let mut bytes = vec![0u8; ram.bytes.len()];
+            read_mem(self.uc, ram.base, &mut bytes)?;
+            rams.push((ram.base, bytes));
+        }
+        let mut regs = read_regs(self.uc)?;
+        if self.fpu != 0 {
+            regs.extend(read_fpu_regs(self.uc)?);
+        }
+        let mut nvic = clean_nvic(self.vector_base & 0xFFFF_FF80, self.cpuid);
+        self.eng.store_nvic(&mut nvic);
+        let mut cpu = zero_cpu();
+        self.eng.store_cpu(&mut cpu);
+        Ok(GuestSnap {
+            regs,
+            nvic,
+            it_end: cpu.it_end,
+            devices: snap_devices(&self.eng, &self.kinds),
+            fpu: self.eng.store_fpu(),
+            runtime: self.eng.snapshot_runtime_state(),
+            rams,
+            writable_flash_pages: self.writable_flash_pages.clone(),
+        })
+    }
+
+    /// Restore a snapshot captured by [`Campaign::capture_snapshot`].
+    pub fn restore_snapshot(&mut self, snap: &GuestSnap) -> Result<(), String> {
+        for &(reg, value) in &snap.regs {
+            write_reg(self.uc, reg, value)?;
+        }
+        for (base, bytes) in &snap.rams {
+            write_mem(self.uc, *base, bytes)?;
+            if let Some(saved) = self.rams.iter_mut().find(|ram| ram.base == *base) {
+                if saved.bytes.len() == bytes.len() {
+                    saved.bytes.copy_from_slice(bytes);
+                    let baseline = saved.bytes.as_ptr() as u64;
+                    self.eng.set_baseline(*base, baseline);
+                }
+            }
+        }
+        self.eng.load_nvic(&snap.nvic);
+        self.eng.load_fpu(&snap.fpu);
+        restore_devices(&mut self.eng, &snap.devices);
+        self.eng.restore_runtime_state(&snap.runtime);
+        if self.eng.take_flash_close() || !self.writable_flash_pages.is_empty() {
+            for page in self.writable_flash_pages.drain(..) {
+                on_flash_protect(self.uc, page, PAGE, false);
+            }
+            self.eng.flash_pages_open = false;
+        }
+        for &page in &snap.writable_flash_pages {
+            on_flash_protect(self.uc, page, PAGE, true);
+            self.writable_flash_pages.push(page);
+        }
+        if !self.writable_flash_pages.is_empty() {
+            self.eng.flash_pages_open = true;
+        }
+        self.eng.soft_resets_used = 0;
+        self.resume_snapshot = false;
+        Ok(())
+    }
+
     /// Ask Unicorn to leave `uc_emu_start`. Safe to call from the watchdog thread.
     pub fn interrupt_emulation(&self) {
         if !self.uc.is_null() {
@@ -1008,6 +1145,98 @@ impl Campaign {
         let fallbacks = self.host.fallbacks.len() as u64;
         // Registers are read only after a guest fault. A normal exec returns
         // with the PC already sampled in `execute`.
+        let fault = if status == "fault" {
+            Some(self.fault_record(stop.pc, &stop.detail, fallbacks)?)
+        } else {
+            None
+        };
+        Ok(SeedReport {
+            status,
+            detail: stop.detail,
+            instructions: stop.instructions,
+            edges: edge_count(&self.edges[..]),
+            wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fallbacks,
+            slow: self.host.slow,
+            pc: stop.pc,
+            tx,
+            fault,
+        })
+    }
+
+    /// Run `input` from the currently loaded guest state.
+    ///
+    /// Unlike [`Campaign::exec_one`], this does not restore the post-boot
+    /// checkpoint first. Input is injected into the live UART, USB, or bus
+    /// channel, then the same execute and report path runs.
+    pub fn exec_from_current_state(&mut self, input: &[u8]) -> Result<SeedReport, String> {
+        let started = Instant::now();
+        self.resume_snapshot = false;
+        if let Some(index) = self.uart {
+            let input = if self.uart_max > 0 && input.len() > self.uart_max {
+                &input[..self.uart_max]
+            } else {
+                input
+            };
+            let mut state = usart_zero();
+            if !self.eng.store_usart(index, &mut state) {
+                return Err("fuzz uart is not a USART".to_string());
+            }
+            let nctrl = self.eng.usart_ctrls(index, std::ptr::null_mut(), 0).max(0) as usize;
+            let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+            if nctrl > 0 {
+                self.eng
+                    .usart_ctrls(index, ctrl.as_mut_ptr(), nctrl as u32);
+            }
+            let tx = copy_queue(&self.eng, index, true);
+            state.armed = 0;
+            if !self.eng.load_usart(index, &state, &ctrl, &tx, input) {
+                return Err("load_usart rejected the seed".to_string());
+            }
+        }
+        if let Some(index) = self.usb {
+            let framed = frame_usb(input, self.usb_max, self.usb_newline);
+            if !self.eng.usb_cdc_push_out(index as usize, &framed) {
+                return Err(format!(
+                    "usb cdc on {} rejected the input; the host is not ready",
+                    self.usb_name
+                ));
+            }
+        }
+        if let Some(index) = self.bus {
+            let input = if self.bus_max > 0 && input.len() > self.bus_max {
+                &input[..self.bus_max]
+            } else {
+                input
+            };
+            if !self
+                .eng
+                .arm_bus_feed(index, input, self.bus_fallback, self.bus_address)
+            {
+                return Err("bus feed rejected the seed".to_string());
+            }
+        }
+        let idle = self.exec_idle;
+        let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle, true)?;
+        self.eng.irq_finish(stop.status == "fault");
+        let tx = if let Some(index) = self.usb {
+            self.eng.usb_cdc_drain_in(index as usize)
+        } else {
+            self.uart
+                .map(|index| copy_queue(&self.eng, index, true))
+                .unwrap_or_default()
+        };
+        let status =
+            if stop.status == "fault" || self.crash_pcs.iter().any(|pc| pc & !1 == stop.pc & !1) {
+                "fault".to_string()
+            } else if stop.status == "timeout"
+                || (stop.status == "instruction_limit" && self.hang_on_limit)
+            {
+                "timeout".to_string()
+            } else {
+                stop.status.clone()
+            };
+        let fallbacks = self.host.fallbacks.len() as u64;
         let fault = if status == "fault" {
             Some(self.fault_record(stop.pc, &stop.detail, fallbacks)?)
         } else {
@@ -1470,6 +1699,13 @@ impl Campaign {
         self.snap.it_end = cpu.it_end;
         self.snap.devices = snap_devices(&self.eng, &self.kinds);
         self.snap.fpu = self.eng.store_fpu();
+        self.snap.runtime = self.eng.snapshot_runtime_state();
+        self.snap.rams = self
+            .rams
+            .iter()
+            .map(|ram| (ram.base, ram.bytes.clone()))
+            .collect();
+        self.snap.writable_flash_pages = self.writable_flash_pages.clone();
         Ok(())
     }
 
@@ -3454,5 +3690,149 @@ run:
             stop.detail.contains("prot write") || stop.detail.contains("unmapped"),
             "{stop:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_hooks {
+    use super::*;
+    use crate::config::parse_config;
+    use jig_core::{BoundaryFn, BOUNDARY_WFI};
+
+    const FLASH: u32 = 0x0800_0000;
+    const SRAM: u32 = 0x2000_0000;
+
+    fn machine() -> MachineConfig {
+        parse_config(
+            serde_yaml::from_str(
+                r#"
+name: snap
+arch: cortex-m
+chip: stm32f103
+chip_config:
+  flash_kb: 16
+  sram_kb: 8
+run:
+  execution: block
+  block_rejoin: true
+  timeout_ms: 2000
+  max_instructions: 32
+  halt_on_bkpt: true
+"#,
+            )
+            .unwrap(),
+        )
+        .expect("yaml")
+    }
+
+    fn spin_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x20];
+        image[0..4].copy_from_slice(&(SRAM + 0x2000).to_le_bytes());
+        image[4..8].copy_from_slice(&(FLASH + 9).to_le_bytes());
+        image[8..10].copy_from_slice(&0x2001u16.to_le_bytes()); // movs r0, #1
+        image[10..12].copy_from_slice(&0x4901u16.to_le_bytes()); // ldr r1, [pc, #4]
+        image[12..14].copy_from_slice(&0x6008u16.to_le_bytes()); // str r0, [r1]
+        image[14..16].copy_from_slice(&0xE7FEu16.to_le_bytes()); // b .
+        image[16..20].copy_from_slice(&SRAM.to_le_bytes());
+        image
+    }
+
+    fn wfi_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x10];
+        image[0..4].copy_from_slice(&(SRAM + 0x2000).to_le_bytes());
+        image[4..8].copy_from_slice(&(FLASH + 9).to_le_bytes());
+        image[8..10].copy_from_slice(&0xBF30u16.to_le_bytes()); // wfi
+        image[10..12].copy_from_slice(&0xE7FEu16.to_le_bytes()); // b .
+        image
+    }
+
+    struct WaitHits {
+        kinds: Vec<u32>,
+        stop: bool,
+    }
+
+    extern "C" fn on_wait(user: *mut c_void, kind: u32, _pc: u32, _sp: u32) -> bool {
+        let hits = unsafe { &mut *(user as *mut WaitHits) };
+        hits.kinds.push(kind);
+        hits.stop
+    }
+
+    #[test]
+    fn guest_snap_clone_restore_matches_live_state() {
+        let mut campaign = Campaign::boot(&machine(), &spin_image()).expect("boot");
+        let stop = campaign.execute(8, 1000, None, false).expect("run");
+        assert_ne!(stop.status, "fault", "{stop:?}");
+        let snap = campaign.capture_snapshot().expect("capture");
+        let cloned = snap.clone();
+        assert_eq!(cloned.regs, snap.regs);
+        assert_eq!(cloned.it_end, snap.it_end);
+        assert_eq!(cloned.rams, snap.rams);
+        assert_eq!(cloned.runtime, snap.runtime);
+
+        let regions = campaign.ram_regions();
+        assert!(!regions.is_empty());
+        let (base, size) = regions[0];
+        let mut before = vec![0u8; size as usize];
+        campaign.read_ram_into(0, &mut before).expect("read ram");
+        campaign
+            .write_ram_slice(base, 0, &0xA5A5_A5A5u32.to_le_bytes())
+            .expect("mutate ram");
+        let mut mutated = vec![0u8; size as usize];
+        campaign.read_ram_into(0, &mut mutated).expect("read mutated");
+        assert_ne!(mutated, before);
+
+        campaign.restore_snapshot(&cloned).expect("restore");
+        let after = campaign.capture_snapshot().expect("recapture");
+        assert_eq!(after.regs, snap.regs);
+        assert_eq!(after.rams, snap.rams);
+        assert_eq!(after.it_end, snap.it_end);
+        assert_eq!(after.runtime.cycle_acc, snap.runtime.cycle_acc);
+        assert_eq!(after.runtime.it_end, snap.runtime.it_end);
+        assert_eq!(after.runtime.poll_sticky, snap.runtime.poll_sticky);
+        let mut restored = vec![0u8; size as usize];
+        campaign.read_ram_into(0, &mut restored).expect("read restored");
+        assert_eq!(restored, before);
+        assert_eq!(campaign.unicorn_handle(), campaign.uc as usize);
+        let _ = campaign.engine_mut();
+    }
+
+    #[test]
+    fn boundary_callback_stops_wfi_and_continue_keeps_running() {
+        let mut campaign = Campaign::boot(&machine(), &wfi_image()).expect("boot");
+        let mut hits = WaitHits {
+            kinds: Vec::new(),
+            stop: true,
+        };
+        let cb: BoundaryFn = on_wait;
+        campaign.engine_mut().set_boundary_callback(
+            Some(cb),
+            &mut hits as *mut WaitHits as *mut c_void,
+        );
+        let stopped = campaign.execute(16, 1000, None, false).expect("stop");
+        assert_eq!(stopped.status, "halted", "{stopped:?}");
+        assert_eq!(stopped.detail, "boundary", "{stopped:?}");
+        assert!(hits.kinds.contains(&BOUNDARY_WFI), "{:?}", hits.kinds);
+
+        campaign.restore().expect("restore");
+        hits.stop = false;
+        hits.kinds.clear();
+        campaign.engine_mut().set_boundary_callback(
+            Some(cb),
+            &mut hits as *mut WaitHits as *mut c_void,
+        );
+        let continued = campaign.execute(16, 1000, None, false).expect("continue");
+        assert_ne!(continued.detail, "boundary", "{continued:?}");
+        assert!(hits.kinds.contains(&BOUNDARY_WFI), "{:?}", hits.kinds);
+        assert!(continued.instructions > stopped.instructions, "{continued:?}");
+
+        campaign.restore().expect("restore");
+        campaign
+            .engine_mut()
+            .set_boundary_callback(None, std::ptr::null_mut());
+        hits.kinds.clear();
+        let plain = campaign.execute(16, 1000, None, false).expect("plain");
+        assert_ne!(plain.detail, "boundary", "{plain:?}");
+        assert!(hits.kinds.is_empty());
+        assert_eq!(plain.instructions, continued.instructions, "{plain:?}");
     }
 }

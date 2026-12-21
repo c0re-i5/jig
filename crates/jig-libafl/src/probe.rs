@@ -166,7 +166,7 @@ pub fn run_probe(
         inspect.has_usb_fs = true;
     }
 
-    let mut campaign = Campaign::boot_raw(cfg, raw)?;
+    let mut campaign = Campaign::boot_raw(cfg, raw, true)?;
     campaign.enable_i2c_discovery();
 
     let mut total_instructions: u64 = 0;
@@ -1998,7 +1998,7 @@ run:
             generate_init_yaml(&inspect, None, "probe", true).expect("probe boot yaml");
         assert!(boot_yaml.contains("kind: usb_cdc"), "{boot_yaml}");
         let cfg = parse_config(serde_yaml::from_str(&boot_yaml).unwrap()).expect("parse boot yaml");
-        let mut campaign = Campaign::boot_raw(&cfg, &fw).expect("boot");
+        let mut campaign = Campaign::boot_raw(&cfg, &fw, true).expect("boot");
         campaign.enable_i2c_discovery();
         let _ = campaign.probe_step(250_000, 5_000).expect("probe step");
         assert!(

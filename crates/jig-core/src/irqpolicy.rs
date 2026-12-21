@@ -39,7 +39,7 @@ const FLAG_MASK: u32 = F_KEPT
     | F_COMPLETED;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JigIrqLine {
     pub enabled_at: u64,
     pub handler_edges: u32,
@@ -47,7 +47,7 @@ pub struct JigIrqLine {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JigIrqEvent {
     pub irq: u32,
     pub reason: u32,
@@ -56,13 +56,13 @@ pub struct JigIrqEvent {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JigIrqHit {
     pub pc: u32,
     pub count: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Line {
     enabled_at: u64,
     handler_edges: u32,
@@ -85,6 +85,7 @@ impl Line {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrqState {
     pub enabled: bool,
     idle_hits: u32,

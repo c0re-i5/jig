@@ -24,7 +24,7 @@ struct Condition {
     immediate: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
     pub count: u32,
     pub value: u32,
@@ -43,6 +43,7 @@ pub struct Hit {
     pub fresh: Option<Fresh>,
 }
 
+#[derive(Clone, Debug)]
 pub struct PollState {
     pub enabled: bool,
     pub threshold: u32,
