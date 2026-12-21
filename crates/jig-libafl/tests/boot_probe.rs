@@ -210,7 +210,7 @@ fn wb_and_wl_uart_tx_irq_drains_without_stalling() {
     };
     let wb = uart_tx_irq_image(
         37,
-        &[0x5800_0400, 0x4800_0400, 0x4001_3800],
+        &[0x5800_0000, 0x5800_0400, 0x4800_0400, 0x4001_3800],
         0xE000_E104,
         1 << 5,
     );
@@ -221,7 +221,7 @@ fn wb_and_wl_uart_tx_irq_drains_without_stalling() {
 
     let wl = uart_tx_irq_image(
         27,
-        &[0x5801_0000, 0x4800_0400, 0x4001_3800],
+        &[0x5800_0000, 0x5801_0000, 0x4800_0400, 0x4001_3800],
         0xE000_E100,
         1 << 27,
     );

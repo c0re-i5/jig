@@ -781,11 +781,14 @@ fn arm_vendor_cpu_arch(body: &[u8]) -> Option<u8> {
                 return None;
             }
             let sub_len = u32::from_le_bytes(body[index..index + 4].try_into().ok()?) as usize;
-            if sub_len < 5 || index + sub_len > body.len() {
+            // Subsection length includes the 1-byte tag that was already consumed.
+            let sub_start = index - 1;
+            let sub_end = sub_start.checked_add(sub_len)?;
+            if sub_len < 5 || sub_end > body.len() {
                 return None;
             }
             let mut cursor = index + 4;
-            let end = index + sub_len;
+            let end = sub_end;
             while cursor < end {
                 let (sub_tag, next) = read_uleb128(body, cursor)?;
                 cursor = next;
@@ -1046,7 +1049,7 @@ fn guess_chip(
         l4_score = 0;
         sam3x_score = 0;
     }
-    if stm32_image && bus5800 > 0 && bus5800 > rival_rcc {
+    if stm32_image && has(0x5800_0000) && bus5800 > rival_rcc {
         let wb_cues = has(0x5800_0C00) || (has(0x5800_0400) && has(0x5800_0800));
         if has(0x5801_0000) || (has(0x5800_4000) && !wb_cues) {
             return Some("stm32wl".to_string());
@@ -2195,7 +2198,7 @@ mod tests {
     }
 
     #[test]
-    fn inspect_detects_ahb2_gpio_and_5800_windows_without_port_a_or_rcc_base() {
+    fn inspect_detects_ahb2_gpio_and_5800_windows_without_port_a() {
         let gpiob = blob_with_words(&[
             0x2001_0000,
             0x0800_0101,
@@ -2212,24 +2215,26 @@ mod tests {
         let pwr = blob_with_words(&[
             0x2001_0000,
             0x0800_0101,
+            0x5800_0000,
             0x5800_0400,
             0x4800_0400,
             0x4001_3800,
         ]);
         let report = inspect_firmware(&pwr, None).expect("pwr");
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
-        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+        assert!(report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
 
         let flash = blob_with_words(&[
             0x2001_0000,
             0x0800_0101,
+            0x5800_0000,
             0x5800_4000,
             0x4800_0800,
             0x4001_3800,
         ]);
         let report = inspect_firmware(&flash, None).expect("flash");
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
-        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+        assert!(report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
     }
 
     #[test]
@@ -2261,6 +2266,7 @@ mod tests {
         let wb = blob_with_words(&[
             0x2001_0000,
             0x0800_0101,
+            0x5800_0000,
             0x5800_0400,
             0x5800_0800,
             0x4800_0400,
@@ -2272,6 +2278,7 @@ mod tests {
         let wl = blob_with_words(&[
             0x2001_0000,
             0x0800_0101,
+            0x5800_0000,
             0x5800_4000,
             0x5801_0000,
             0x4800_0400,
@@ -2335,6 +2342,102 @@ mod tests {
 
         let report = inspect_firmware(&elf, None).expect("elf f0");
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32f0"));
+    }
+
+    fn elf_with_file_cpu_arch(vectors: &[u8], arch: u8) -> Vec<u8> {
+        let mut elf = make_elf32(&[(0x0800_0000, vectors)], 0x0800_0009);
+        let shstr = b"\0.ARM.attributes\0.shstrtab\0";
+        let mut attrs = vec![b'A'];
+        let mut body = b"aeabi\0".to_vec();
+        body.push(1); // Tag_File
+        let payload_at = body.len();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(4); // Tag_CPU_name
+        body.extend_from_slice(b"CORTEX-M4\0");
+        body.push(6); // Tag_CPU_arch
+        body.push(arch);
+        // EABI subsection length includes the Tag_File byte and ends at the
+        // remaining section length.
+        let sub_len = (body.len() - payload_at + 1) as u32;
+        body[payload_at..payload_at + 4].copy_from_slice(&sub_len.to_le_bytes());
+        let vendor_len = (body.len() as u32 + 4).to_le_bytes();
+        attrs.extend_from_slice(&vendor_len);
+        attrs.extend_from_slice(&body);
+
+        let shoff = elf.len() as u32;
+        let shstr_off = shoff + 40 * 3;
+        let attr_off = shstr_off + shstr.len() as u32;
+        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf[48..50].copy_from_slice(&3u16.to_le_bytes());
+        elf[50..52].copy_from_slice(&2u16.to_le_bytes());
+        elf.resize(attr_off as usize + attrs.len(), 0);
+        let sh1 = shoff as usize + 40;
+        elf[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[sh1 + 16..sh1 + 20].copy_from_slice(&attr_off.to_le_bytes());
+        elf[sh1 + 20..sh1 + 24].copy_from_slice(&(attrs.len() as u32).to_le_bytes());
+        let sh2 = shoff as usize + 80;
+        elf[sh2..sh2 + 4].copy_from_slice(&17u32.to_le_bytes());
+        elf[sh2 + 16..sh2 + 20].copy_from_slice(&shstr_off.to_le_bytes());
+        elf[sh2 + 20..sh2 + 24].copy_from_slice(&(shstr.len() as u32).to_le_bytes());
+        elf[shstr_off as usize..shstr_off as usize + shstr.len()].copy_from_slice(shstr);
+        elf[attr_off as usize..attr_off as usize + attrs.len()].copy_from_slice(&attrs);
+        elf
+    }
+
+    #[test]
+    fn arm_file_subsection_len_includes_tag_and_keeps_l4_off_f0() {
+        let mut body = b"aeabi\0".to_vec();
+        body.push(1);
+        let payload_at = body.len();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(4);
+        body.extend_from_slice(b"CORTEX-M4\0");
+        body.push(6);
+        body.push(13);
+        let sub_len = (body.len() - payload_at + 1) as u32;
+        body[payload_at..payload_at + 4].copy_from_slice(&sub_len.to_le_bytes());
+        assert_eq!(arm_vendor_cpu_arch(&body), Some(13));
+
+        let mut vectors = blob_with_words(&[
+            0x2000_4000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4001_381C,
+            0x4800_0000,
+            0x4000_8000,
+        ]);
+        vectors.resize(0x40, 0);
+        let elf = elf_with_file_cpu_arch(&vectors, 13);
+        assert_eq!(elf_cpu_arch(&elf), Some(13));
+        let report = inspect_firmware(&elf, None).expect("elf l4");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+        assert_ne!(report.suggested_chip.as_deref(), Some("stm32f0"));
+    }
+
+    #[test]
+    fn f103_flash_window_literals_do_not_select_5800_family() {
+        let mut f103 = blob_with_words(&[
+            0x2000_C000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_0000,
+            0x4001_0800,
+            0x4001_0C00,
+            0x4001_3800,
+            0x5800_4000,
+            0x5800_4000,
+            0x5800_4000,
+            0x5800_4004,
+        ]);
+        f103.resize(80 * 1024, 0);
+        let report = inspect_firmware(&f103, None).expect("f103 flash literals");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
+        assert_ne!(report.suggested_chip.as_deref(), Some("stm32wl"));
+        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
     }
 
     #[test]

@@ -406,7 +406,7 @@ impl UsbFs {
     }
 
     fn deliver_setup(&mut self) -> bool {
-        if !self.ep_rx_valid(0) || self.ep[0] & EP_CTR_RX != 0 {
+        if !self.ep_rx_valid(0) || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0 {
             return false;
         }
         let setup = self.setup;
@@ -645,21 +645,43 @@ impl UsbFs {
         }
     }
 
-    fn refresh_ctr(&mut self) {
-        let pending = self.ep.iter().any(|reg| reg & (EP_CTR_RX | EP_CTR_TX) != 0);
-        if pending {
-            self.istr |= ISTR_CTR;
-        } else {
-            self.istr &= !ISTR_CTR;
+    fn pending_ctr(&self) -> Option<(usize, bool)> {
+        // OUT completions are reported first when both directions are pending.
+        for (index, reg) in self.ep.iter().enumerate() {
+            if reg & EP_CTR_RX != 0 {
+                return Some((index, true));
+            }
         }
+        for (index, reg) in self.ep.iter().enumerate() {
+            if reg & EP_CTR_TX != 0 {
+                return Some((index, false));
+            }
+        }
+        None
+    }
+
+    fn apply_pending_ctr(istr: u16, pending: Option<(usize, bool)>) -> u16 {
+        let mut value = istr;
+        if let Some((ep, dir_out)) = pending {
+            value |= ISTR_CTR;
+            value = (value & !(ISTR_EP_ID | ISTR_DIR)) | (ep as u16 & ISTR_EP_ID);
+            if dir_out {
+                value |= ISTR_DIR;
+            } else {
+                value &= !ISTR_DIR;
+            }
+        } else {
+            value &= !ISTR_CTR;
+        }
+        value
+    }
+
+    fn refresh_ctr(&mut self) {
+        self.istr = Self::apply_pending_ctr(self.istr, self.pending_ctr());
     }
 
     fn istr_view(&self) -> u16 {
-        let mut value = self.istr;
-        if self.ep.iter().any(|reg| reg & (EP_CTR_RX | EP_CTR_TX) != 0) {
-            value |= ISTR_CTR;
-        }
-        value
+        Self::apply_pending_ctr(self.istr, self.pending_ctr())
     }
 
     fn read_reg(&mut self, word: u32) -> u32 {
@@ -1230,6 +1252,60 @@ mod tests {
         assert_ne!(usb.read(ISTR, 4).unwrap() as u16 & ISTR_RESET, 0);
         assert!(usb.irq_asserted());
         assert_eq!(usb.irq(), 31);
+    }
+
+    #[test]
+    fn set_address_status_in_holds_next_setup_until_ctr_tx_clears() {
+        let mut usb = packed();
+        attach(&mut usb);
+        wr(&mut usb, ISTR, 0);
+        arm_ep0(&mut usb);
+        usb.tick(0);
+
+        let first = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(first[1], GET_DESCRIPTOR);
+        handle_setup(&mut usb, false);
+        // Status OUT of the device-descriptor transfer is still pending.
+        clear_ctr_rx(&mut usb, 0);
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        usb.tick(0);
+
+        let set_addr = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(set_addr[1], SET_ADDRESS);
+        clear_ctr_rx(&mut usb, 0);
+        set_stat_tx(&mut usb, 0, STAT_VALID);
+        pma_wr16(&mut usb, 2, 0);
+        usb.tick(0);
+
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_TX, 0);
+        let istr = rd(&mut usb, ISTR) as u16;
+        assert_ne!(istr & ISTR_CTR, 0);
+        assert_eq!(istr & ISTR_DIR, 0, "pending Status IN must report DIR=0");
+        assert_eq!(rd(&mut usb, DADDR) as u16 & 0x7F, 0);
+
+        usb.tick(0);
+        usb.tick(1);
+        assert_eq!(
+            rd(&mut usb, 0) as u16 & EP_CTR_RX,
+            0,
+            "next SETUP must wait until firmware clears CTR_TX"
+        );
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_TX, 0);
+        assert_eq!(pma_read_bytes(&mut usb, 0x80, 8)[1], SET_ADDRESS);
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_DIR, 0);
+
+        // Firmware applies the address only after observing the IN completion.
+        wr(&mut usb, DADDR, u32::from(DADDR_EF | 7));
+        clear_ctr_tx(&mut usb, 0);
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        usb.tick(0);
+
+        assert_eq!(rd(&mut usb, DADDR) as u16 & 0x7F, 7);
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+        let next = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(next[1], GET_DESCRIPTOR);
+        assert_eq!(next[3], 2);
+        assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_DIR, 0);
     }
 
     #[test]
