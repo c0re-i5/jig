@@ -159,7 +159,7 @@ pub fn run_probe(
         inspect.has_usb_fs = true;
     }
 
-    let mut campaign = Campaign::boot_raw(cfg, raw)?;
+    let mut campaign = Campaign::boot_raw(cfg, raw, true)?;
 
     let mut total_instructions: u64 = 0;
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();

@@ -14,6 +14,7 @@ use super::kinetis::{K64Block, K64Info};
 use super::usb_fs::{UsbFs, UsbFsSnap};
 use super::usb_otg::{UsbOtg, UsbSnap};
 use super::irqpolicy::{self, IrqState};
+use super::{BoundaryFn, BOUNDARY_IDLE, BOUNDARY_WFE, BOUNDARY_WFI};
 use super::mmio_trace::{self, OP_READ, OP_WRITE};
 use super::poll::{self, Hit as PollHit};
 use super::{
@@ -41,6 +42,47 @@ pub struct TraceItem {
     pub addr: u32,
     pub size: u32,
     pub value: u32,
+}
+
+/// Live engine fields that peripheral and NVIC snapshots do not carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineRuntimeSnap {
+    pub poll_enabled: bool,
+    pub poll_threshold: u32,
+    pub poll_sticky: Vec<JigCell>,
+    pub poll_runs: Vec<JigPollRun>,
+    pub irq: IrqState,
+    pub cycle_acc: u64,
+    pub usb_frac: u64,
+    pub in_handler: bool,
+    pub it_end: u32,
+    pub counter_poll_addr: u32,
+    pub counter_polls: u32,
+    /// Flash-page tracking owned by the engine. Hosts that keep a separate
+    /// writable-page list capture that list beside this snapshot.
+    pub flash_pages_open: bool,
+    pub flash_open_page: Option<u32>,
+}
+
+impl EngineRuntimeSnap {
+    /// Empty runtime image matching a freshly constructed engine.
+    pub fn empty() -> Self {
+        Self {
+            poll_enabled: true,
+            poll_threshold: 8,
+            poll_sticky: Vec::new(),
+            poll_runs: Vec::new(),
+            irq: IrqState::new(),
+            cycle_acc: 0,
+            usb_frac: 0,
+            in_handler: false,
+            it_end: 0,
+            counter_poll_addr: 0,
+            counter_polls: 0,
+            flash_pages_open: false,
+            flash_open_page: None,
+        }
+    }
 }
 
 pub struct Cbs {
@@ -741,6 +783,10 @@ pub struct Engine {
     flash_skip_erase_pc: Option<u32>,
     counter_poll_addr: u32,
     counter_polls: u32,
+    /// When false, `install_dirty` succeeds without adding the write hook.
+    dirty_hook: bool,
+    boundary: Option<BoundaryFn>,
+    boundary_user: *mut c_void,
 }
 
 impl Engine {
@@ -906,6 +952,9 @@ impl Engine {
             flash_skip_erase_pc: None,
             counter_poll_addr: 0,
             counter_polls: 0,
+            dirty_hook: true,
+            boundary: None,
+            boundary_user: std::ptr::null_mut(),
         }
     }
 
@@ -961,6 +1010,89 @@ impl Engine {
             baseline: 0,
         });
         Some(self.rams.len() - 1)
+    }
+
+    /// Registered RAM windows as `(base, size)` pairs, in registration order.
+    pub fn ram_regions(&self) -> Vec<(u32, u32)> {
+        self.rams.iter().map(|ram| (ram.base, ram.size)).collect()
+    }
+
+    /// Opt in or out of the `UC_HOOK_MEM_WRITE` dirty-tracking hook.
+    ///
+    /// The default is `true`, which keeps the existing restore path. Callers
+    /// that rewrite RAM themselves can set this to `false` before
+    /// `install_dirty`.
+    pub fn set_install_dirty(&mut self, install: bool) {
+        self.dirty_hook = install;
+    }
+
+    /// True when dirty-tracking hooks are installed. Default is true.
+    pub fn install_dirty_enabled(&self) -> bool {
+        self.dirty_hook
+    }
+
+    /// Capture poll, IRQ policy, cycle, USB fraction, handler, IT, counter-poll,
+    /// and flash-page fields that peripheral snapshots leave out.
+    pub fn snapshot_runtime_state(&self) -> EngineRuntimeSnap {
+        let mut poll_sticky = Vec::with_capacity(self.poll.sticky.len());
+        for (addr, value) in &self.poll.sticky {
+            poll_sticky.push(JigCell {
+                off: *addr,
+                val: *value,
+            });
+        }
+        let mut poll_runs = Vec::with_capacity(self.poll.runs.len());
+        for ((pc, addr), run) in &self.poll.runs {
+            poll_runs.push(JigPollRun {
+                pc: *pc,
+                addr: *addr,
+                count: run.count,
+                value: run.value,
+            });
+        }
+        EngineRuntimeSnap {
+            poll_enabled: self.poll.enabled,
+            poll_threshold: self.poll.threshold,
+            poll_sticky,
+            poll_runs,
+            irq: self.irq.clone(),
+            cycle_acc: self.cycle_acc,
+            usb_frac: self.usb_frac,
+            in_handler: self.in_handler,
+            it_end: self.it_end,
+            counter_poll_addr: self.counter_poll_addr,
+            counter_polls: self.counter_polls,
+            flash_pages_open: self.flash_pages_open,
+            flash_open_page: self.flash_open_page,
+        }
+    }
+
+    /// Restore the fields captured by [`Engine::snapshot_runtime_state`].
+    pub fn restore_runtime_state(&mut self, snap: &EngineRuntimeSnap) {
+        self.poll.enabled = snap.poll_enabled;
+        self.poll.threshold = snap.poll_threshold;
+        self.poll_load(&snap.poll_sticky, &snap.poll_runs);
+        self.irq = snap.irq.clone();
+        self.cycle_acc = snap.cycle_acc;
+        self.usb_frac = snap.usb_frac;
+        self.in_handler = snap.in_handler;
+        self.it_end = snap.it_end;
+        self.counter_poll_addr = snap.counter_poll_addr;
+        self.counter_polls = snap.counter_polls;
+        self.flash_pages_open = snap.flash_pages_open;
+        self.flash_open_page = snap.flash_open_page;
+    }
+
+    /// Install or clear the idle/`WFI`/`WFE` boundary callback.
+    ///
+    /// `None` is the default and leaves run behavior unchanged.
+    pub fn set_boundary_callback(&mut self, cb: Option<BoundaryFn>, user: *mut c_void) {
+        self.boundary = cb;
+        self.boundary_user = if cb.is_some() {
+            user
+        } else {
+            std::ptr::null_mut()
+        };
     }
 
     /// Register a bit-band alias. ``size`` is the alias span in bytes.
@@ -2035,6 +2167,9 @@ impl Engine {
         if size == 0 {
             return false;
         }
+        if !self.dirty_hook {
+            return true;
+        }
         self.hook(write_type, on_ram as *mut c_void, base as u64, base as u64 + size as u64 - 1)
     }
 
@@ -3090,12 +3225,48 @@ impl Engine {
             need = 1;
         }
         if (count as u64) < need {
+            return self.consume_quiet(count);
+        }
+        let taken = self.consume_quiet(need as u32);
+        if !self.idle_halted && taken == need as u32 {
+            self.idle_halted = true;
+        }
+        taken
+    }
+
+    /// Count quiet idle instructions. A boundary callback can stop the run
+    /// on any of those ticks. With no callback this is a plain add.
+    fn consume_quiet(&mut self, count: u32) -> u32 {
+        if self.boundary.is_none() {
             self.idle_quiet += count as u64;
             return count;
         }
-        self.idle_quiet += need;
+        let mut taken = 0u32;
+        while taken < count {
+            self.idle_quiet += 1;
+            taken += 1;
+            if self.note_boundary(BOUNDARY_IDLE, self.guest_pc()) {
+                break;
+            }
+        }
+        taken
+    }
+
+    /// Invoke the boundary callback when one is installed. `true` means stop.
+    fn note_boundary(&mut self, kind: u32, pc: u32) -> bool {
+        let Some(cb) = self.boundary else {
+            return false;
+        };
+        let sp = self.r32(self.reg_sp).unwrap_or(0);
+        if !cb(self.boundary_user, kind, pc, sp) {
+            return false;
+        }
         self.idle_halted = true;
-        need as u32
+        if self.stop_detail.is_empty() {
+            self.stop_detail = "boundary".to_string();
+        }
+        self.emu_stop();
+        true
     }
 
     fn idle_view(&self) -> Option<(u32, bool)> {
@@ -3183,6 +3354,20 @@ impl Engine {
             self.clear_it_block();
         }
         let inside_it = self.hostless && self.it_end != 0 && addr < self.it_end;
+        if self.boundary.is_some() && !inside_it {
+            let half = self.read_u16(addr).unwrap_or(0);
+            if half == 0xBF20 || half == 0xBF30 {
+                let kind = if half == 0xBF20 {
+                    BOUNDARY_WFE
+                } else {
+                    BOUNDARY_WFI
+                };
+                if self.note_boundary(kind, addr) {
+                    self.disarm_step();
+                    return;
+                }
+            }
+        }
         if self.reset_request != 0 || (self.it_end != 0 && !self.hostless) {
             if self.hostless && self.reset_request != 0 {
                 self.disarm_step();
@@ -13327,5 +13512,125 @@ mod tests {
             Effect::Done
         ));
         assert_eq!(eng.usart_rx_active(0).1, true);
+    }
+
+    #[test]
+    fn runtime_state_round_trips_poll_irq_and_cycle_fields() {
+        let mut eng = Engine::new();
+        assert!(eng.add_ram(0x2000_0000, 0x1000).is_some());
+        assert_eq!(eng.ram_regions(), vec![(0x2000_0000, 0x1000)]);
+        assert!(eng.install_dirty_enabled());
+        eng.set_install_dirty(false);
+        assert!(!eng.install_dirty_enabled());
+        assert!(eng.install_dirty(0x2000_0000, 0x1000, 0));
+        eng.set_install_dirty(true);
+
+        eng.poll_load(
+            &[JigCell {
+                off: 0x4000_0000,
+                val: 0x11,
+            }],
+            &[JigPollRun {
+                pc: 0x0800_0100,
+                addr: 0x4000_0000,
+                count: 3,
+                value: 0x11,
+            }],
+        );
+        eng.irq_load(&[], &[], &[], 1, 8, 32);
+        eng.cycle_acc = 17;
+        eng.usb_frac = 9;
+        eng.in_handler = true;
+        eng.it_end = 0x0800_0200;
+        eng.counter_poll_addr = 0x4000_1000;
+        eng.counter_polls = 4;
+        eng.flash_pages_open = true;
+        eng.flash_open_page = Some(0x0800_1000);
+
+        let snap = eng.snapshot_runtime_state();
+        eng.poll_load(&[], &[]);
+        eng.irq_load(&[], &[], &[], 0, 8, 32);
+        eng.cycle_acc = 0;
+        eng.usb_frac = 0;
+        eng.in_handler = false;
+        eng.it_end = 0;
+        eng.counter_poll_addr = 0;
+        eng.counter_polls = 0;
+        eng.flash_pages_open = false;
+        eng.flash_open_page = None;
+
+        eng.restore_runtime_state(&snap);
+        assert_eq!(eng.snapshot_runtime_state(), snap);
+        assert_eq!(snap.poll_sticky, vec![JigCell { off: 0x4000_0000, val: 0x11 }]);
+        assert_eq!(snap.cycle_acc, 17);
+        assert_eq!(snap.usb_frac, 9);
+        assert!(snap.in_handler);
+        assert_eq!(snap.it_end, 0x0800_0200);
+        assert_eq!(snap.counter_polls, 4);
+        assert_eq!(snap.flash_open_page, Some(0x0800_1000));
+    }
+
+    struct BoundaryHits {
+        kinds: Vec<u32>,
+        stop: bool,
+    }
+
+    extern "C" fn on_boundary(user: *mut c_void, kind: u32, _pc: u32, _sp: u32) -> bool {
+        let hits = unsafe { &mut *(user as *mut BoundaryHits) };
+        hits.kinds.push(kind);
+        hits.stop
+    }
+
+    #[test]
+    fn boundary_callback_stops_or_continues_idle_and_wait_hints() {
+        let mut eng = usart(&[], &[]);
+        let mut hits = BoundaryHits {
+            kinds: Vec::new(),
+            stop: false,
+        };
+        eng.set_boundary_callback(
+            Some(on_boundary),
+            &mut hits as *mut BoundaryHits as *mut c_void,
+        );
+
+        assert_eq!(eng.idle_take(1), 1);
+        assert!(!eng.idle_halted);
+        assert_eq!(hits.kinds, vec![crate::BOUNDARY_IDLE]);
+
+        hits.stop = true;
+        eng.idle_halted = false;
+        eng.idle_quiet = 0;
+        eng.stop_detail.clear();
+        assert_eq!(eng.idle_take(4), 1);
+        assert!(eng.idle_halted);
+        assert_eq!(eng.stop_detail, "boundary");
+        assert_eq!(hits.kinds, vec![crate::BOUNDARY_IDLE, crate::BOUNDARY_IDLE]);
+
+        hits.stop = false;
+        hits.kinds.clear();
+        eng.idle_halted = false;
+        eng.stop_detail.clear();
+        assert!(!eng.note_boundary(crate::BOUNDARY_WFI, 0x0800_0100));
+        assert!(!eng.idle_halted);
+        assert_eq!(hits.kinds, vec![crate::BOUNDARY_WFI]);
+
+        hits.stop = true;
+        assert!(eng.note_boundary(crate::BOUNDARY_WFE, 0x0800_0102));
+        assert!(eng.idle_halted);
+        assert_eq!(eng.stop_detail, "boundary");
+        assert_eq!(
+            hits.kinds,
+            vec![crate::BOUNDARY_WFI, crate::BOUNDARY_WFE]
+        );
+
+        eng.set_boundary_callback(None, std::ptr::null_mut());
+        eng.idle_halted = false;
+        eng.idle_quiet = 0;
+        eng.stop_detail.clear();
+        hits.kinds.clear();
+        assert_eq!(eng.idle_take(4), 4);
+        assert!(eng.idle_halted);
+        assert!(hits.kinds.is_empty());
+        assert!(eng.stop_detail.is_empty());
     }
 }
