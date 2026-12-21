@@ -180,7 +180,9 @@ fn l4_pmc_and_gclk_ready_bits_release_clock_polls() {
     for (chip, base, periph, enable, ready, cpu) in cases {
         let dir = work_dir(chip);
         let image = if chip == "sam3x" {
-            sam3x_pmc_poll(base)
+            let mut image = sam3x_pmc_poll(base);
+            image[0..4].copy_from_slice(&0x2008_8000u32.to_le_bytes());
+            image
         } else if chip == "samd21" {
             samd_sysctrl_poll(base)
         } else if chip == "samr21" {

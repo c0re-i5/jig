@@ -19,6 +19,11 @@ const SYSTEM_F1: u32 = 0x1FFF_F000;
 const SYSTEM_F4: u32 = 0x1FFF_0000;
 const CCM: u32 = 0x1000_0000;
 const SRAM: u32 = 0x2000_0000;
+const SAM3X_SRAM: u32 = 0x2007_0000;
+/// Cortex-M SRAM window used when firmware names RAM the chip template missed.
+const CORTEX_M_SRAM_LO: u32 = 0x2000_0000;
+const CORTEX_M_SRAM_HI: u32 = 0x4000_0000;
+const SRAM_PAGE: u32 = 0x1000;
 const BITBAND_SRAM: u32 = 0x2200_0000;
 const BITBAND_PERIPH: u32 = 0x4200_0000;
 
@@ -1271,7 +1276,7 @@ fn expand_sam3x(
     }
     let mut regions = vec![
         flash_region(0x0008_0000, flash_kb * 1024),
-        plain("sram", SRAM, sram_kb * 1024, "rw"),
+        plain("sram", SAM3X_SRAM, sram_kb * 1024, "rw"),
         slot_sized("pmc", 0x400E_0600, 0x200, "sam_pmc"),
         uart_ie_sized("uart", 0x400E_0800, 0x200, 8),
         uart_ie("usart0", 0x4009_8000, 17),
@@ -2122,6 +2127,198 @@ fn periph(
         config,
         read_default: 0,
         save: false,
+    }
+}
+
+/// Register firmware SRAM that the chip template does not already snapshot.
+/// Writable ELF `PT_LOAD` / HEX spans and the vector-table initial SP are
+/// taken from the image. Call this before mapping guest memory so snapshot
+/// restore covers the live stack, `.data`, and `.bss`.
+pub fn register_firmware_sram(
+    config: &mut MachineConfig,
+    firmware: &[u8],
+    loaded: &crate::firmware::LoadedFirmware,
+    vector_base: u32,
+) -> Result<(), String> {
+    let spans = crate::firmware::firmware_sram_spans(firmware);
+    register_sram_spans(config, &spans)?;
+    if let Some(sp) = crate::firmware::firmware_initial_sp(loaded, vector_base) {
+        let probe = sp.saturating_sub(1);
+        if !saved_rw_covers(&config.memory, probe) {
+            let window = stack_window_below_sp(sp, &spans, &config.memory);
+            register_sram_spans(config, &[window])?;
+        }
+    }
+    Ok(())
+}
+
+fn saved_rw_covers(memory: &[Region], addr: u32) -> bool {
+    memory.iter().any(|region| {
+        region.save
+            && region.perms.contains('w')
+            && addr >= region.base
+            && addr < region.base.saturating_add(region.size)
+    })
+}
+
+fn stack_window_below_sp(sp: u32, spans: &[(u32, u32)], memory: &[Region]) -> (u32, u32) {
+    let slack = crate::firmware::sp_sram_slack();
+    let mut lo = sp.saturating_sub(slack).max(CORTEX_M_SRAM_LO);
+    if let Some(start) = spans
+        .iter()
+        .map(|(start, _)| *start)
+        .filter(|start| *start < sp)
+        .min()
+    {
+        lo = lo.min(start);
+    }
+    let nearest_end = memory
+        .iter()
+        .filter(|region| {
+            region.save
+                && region.perms.contains('w')
+                && region.base >= CORTEX_M_SRAM_LO
+                && region.base < CORTEX_M_SRAM_HI
+        })
+        .map(|region| region.base.saturating_add(region.size))
+        .filter(|end| *end <= sp)
+        .max();
+    if let Some(end) = nearest_end {
+        if sp.saturating_sub(end) <= 256 * 1024 {
+            lo = lo.min(end);
+        }
+    }
+    (lo, sp)
+}
+
+/// Append page-aligned `save: true` RW windows for firmware SRAM spans that
+/// the current map does not already snapshot. Spans outside Cortex-M SRAM
+/// (`0x20000000..0x40000000`) are ignored. Existing `save: true` writable
+/// coverage is left unchanged, and a new window is clipped so it cannot
+/// overlap any mapped region.
+pub fn register_sram_spans(config: &mut MachineConfig, spans: &[(u32, u32)]) -> Result<(), String> {
+    let mut pending: Vec<(u32, u32)> = Vec::new();
+    for &(start, end) in spans {
+        if end <= start {
+            continue;
+        }
+        let clipped_start = start.max(CORTEX_M_SRAM_LO);
+        let clipped_end = end.min(CORTEX_M_SRAM_HI);
+        if clipped_end <= clipped_start {
+            continue;
+        }
+        pending.extend(uncovered_saved_rw(
+            clipped_start,
+            clipped_end,
+            &config.memory,
+        ));
+    }
+    pending = coalesce_spans(pending);
+    let mut added = Vec::new();
+    for (start, end) in pending {
+        let aligned_start = start & !(SRAM_PAGE - 1);
+        let aligned_end = end
+            .checked_add(SRAM_PAGE - 1)
+            .map(|value| value & !(SRAM_PAGE - 1))
+            .unwrap_or(CORTEX_M_SRAM_HI)
+            .min(CORTEX_M_SRAM_HI);
+        if aligned_end <= aligned_start {
+            continue;
+        }
+        for (clip_start, clip_end) in clip_against_map(aligned_start, aligned_end, &config.memory) {
+            if clip_end <= clip_start {
+                continue;
+            }
+            added.push((clip_start, clip_end));
+        }
+    }
+    added = coalesce_spans(added);
+    for (index, (base, end)) in added.into_iter().enumerate() {
+        let name = unique_sram_name(&config.memory, index);
+        config.memory.push(plain(&name, base, end - base, "rw"));
+    }
+    check_region_overlap(&config.memory)
+}
+
+fn saved_rw_spans(memory: &[Region]) -> Vec<(u32, u32)> {
+    memory
+        .iter()
+        .filter(|region| region.save && region.perms.contains('w'))
+        .map(|region| (region.base, region.base.saturating_add(region.size)))
+        .collect()
+}
+
+fn uncovered_saved_rw(start: u32, end: u32, memory: &[Region]) -> Vec<(u32, u32)> {
+    subtract_spans(start, end, &saved_rw_spans(memory))
+}
+
+fn clip_against_map(start: u32, end: u32, memory: &[Region]) -> Vec<(u32, u32)> {
+    let occupied: Vec<(u32, u32)> = memory
+        .iter()
+        .map(|region| (region.base, region.base.saturating_add(region.size)))
+        .collect();
+    subtract_spans(start, end, &occupied)
+}
+
+fn subtract_spans(start: u32, end: u32, covered: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut remaining = vec![(start, end)];
+    for &(cov_start, cov_end) in covered {
+        if cov_end <= cov_start {
+            continue;
+        }
+        let mut next = Vec::new();
+        for (span_start, span_end) in remaining {
+            if cov_end <= span_start || cov_start >= span_end {
+                next.push((span_start, span_end));
+                continue;
+            }
+            if span_start < cov_start {
+                next.push((span_start, cov_start));
+            }
+            if cov_end < span_end {
+                next.push((cov_end, span_end));
+            }
+        }
+        remaining = next;
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    remaining
+}
+
+fn coalesce_spans(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    spans.retain(|(start, end)| end > start);
+    spans.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = out.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
+}
+
+fn unique_sram_name(memory: &[Region], index: usize) -> String {
+    let base = if index == 0 {
+        "sram_auto".to_string()
+    } else {
+        format!("sram_auto{index}")
+    };
+    if memory.iter().all(|region| region.name != base) {
+        return base;
+    }
+    let mut n = index + 1;
+    loop {
+        let candidate = format!("sram_auto{n}");
+        if memory.iter().all(|region| region.name != candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -4108,6 +4305,15 @@ firmware: firmware.img
         .unwrap();
         assert_eq!(sam3.cpu.as_deref(), Some("cortex-m3"));
         assert_eq!(region(&sam3, "flash").base, 0x0008_0000);
+        assert_eq!(
+            (
+                region(&sam3, "sram").base,
+                region(&sam3, "sram").size,
+                region(&sam3, "sram").perms.as_str()
+            ),
+            (0x2007_0000, 96 * 1024, "rw")
+        );
+        assert!(region(&sam3, "sram").save);
         assert_eq!(region(&sam3, "pmc").peripheral.as_deref(), Some("sam_pmc"));
         assert_eq!(region(&sam3, "pmc").base, 0x400E_0600);
         assert_eq!(region(&sam3, "uart").peripheral.as_deref(), Some("uart"));
@@ -4778,5 +4984,108 @@ run:
         assert!(err.contains("overlap"), "{err}");
         assert!(err.contains("slot_a"), "{err}");
         assert!(err.contains("slot_b"), "{err}");
+    }
+
+    fn covers(cfg: &MachineConfig, addr: u32) -> bool {
+        cfg.memory.iter().any(|region| {
+            region.save
+                && region.perms.contains('w')
+                && addr >= region.base
+                && addr < region.base.saturating_add(region.size)
+        })
+    }
+
+    #[test]
+    fn sam3x_and_sam3x8e_map_sram0_sram1_at_0x20070000() {
+        for chip in ["sam3x", "sam3x8e"] {
+            let cfg = parse_config(
+                serde_yaml::from_str(&format!("name: s3\narch: cortex-m\nchip: {chip}\n")).unwrap(),
+            )
+            .unwrap();
+            let sram = region(&cfg, "sram");
+            assert_eq!((sram.base, sram.size), (0x2007_0000, 96 * 1024), "{chip}");
+            assert!(sram.save, "{chip}");
+            assert!(covers(&cfg, 0x2007_0000), "{chip}");
+            assert!(covers(&cfg, 0x2008_7FFC), "{chip}");
+            assert!(!covers(&cfg, 0x2000_0000), "{chip}");
+        }
+    }
+
+    #[test]
+    fn firmware_sram_registration_covers_unmapped_writable_span_and_stack() {
+        let mut cfg = parse_config(
+            serde_yaml::from_str(
+                "name: t\narch: cortex-m\nchip: stm32f103\nload:\n  base: 0x08000000\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let before = cfg.memory.len();
+        assert!(covers(&cfg, 0x2000_0000));
+        assert!(!covers(&cfg, 0x2007_0000));
+
+        let mut flash = vec![0u8; 16];
+        flash[0..4].copy_from_slice(&0x2008_8000u32.to_le_bytes());
+        flash[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        let loaded = crate::firmware::load_firmware(&flash, 0x0800_0000).unwrap();
+        register_firmware_sram(&mut cfg, &flash, &loaded, 0x0800_0000).unwrap();
+        assert!(covers(&cfg, 0x2007_0000), "{:?}", cfg.memory);
+        assert!(covers(&cfg, 0x2008_7FFC), "{:?}", cfg.memory);
+        assert!(cfg.memory.len() > before);
+        let auto: Vec<_> = cfg
+            .memory
+            .iter()
+            .filter(|region| region.name.starts_with("sram_auto"))
+            .collect();
+        assert!(!auto.is_empty());
+        assert!(auto
+            .iter()
+            .all(|region| region.save && region.perms.contains('w')));
+
+        let again = cfg.memory.len();
+        register_firmware_sram(&mut cfg, &flash, &loaded, 0x0800_0000).unwrap();
+        assert_eq!(
+            cfg.memory.len(),
+            again,
+            "already-covered SRAM must not duplicate"
+        );
+    }
+
+    #[test]
+    fn firmware_sram_registration_leaves_covered_and_non_sram_addresses_alone() {
+        let mut cfg = parse_config(
+            serde_yaml::from_str("name: t\narch: cortex-m\nchip: stm32f103\n").unwrap(),
+        )
+        .unwrap();
+        let before: Vec<(String, u32, u32)> = cfg
+            .memory
+            .iter()
+            .map(|region| (region.name.clone(), region.base, region.size))
+            .collect();
+        let mut flash = vec![0u8; 16];
+        flash[0..4].copy_from_slice(&0x2000_2000u32.to_le_bytes());
+        flash[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        let loaded = crate::firmware::load_firmware(&flash, 0x0800_0000).unwrap();
+        register_firmware_sram(&mut cfg, &flash, &loaded, 0x0800_0000).unwrap();
+        let after: Vec<(String, u32, u32)> = cfg
+            .memory
+            .iter()
+            .map(|region| (region.name.clone(), region.base, region.size))
+            .collect();
+        assert_eq!(before, after);
+
+        let mut peri = vec![0u8; 16];
+        peri[0..4].copy_from_slice(&0x4000_1000u32.to_le_bytes());
+        peri[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        let loaded = crate::firmware::load_firmware(&peri, 0x0800_0000).unwrap();
+        register_firmware_sram(&mut cfg, &peri, &loaded, 0x0800_0000).unwrap();
+        assert!(
+            cfg.memory.iter().all(|region| region.base != 0x4000_0000
+                || region.peripheral.is_some()
+                || region.name != "sram_auto"),
+            "{:?}",
+            cfg.memory
+        );
+        assert!(!covers(&cfg, 0x4000_0FFC));
     }
 }

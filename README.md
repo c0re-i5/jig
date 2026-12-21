@@ -111,7 +111,7 @@ jig-libafl [N]
 | `stm32f429` | Cortex-M4F | 2 MiB flash, 192 KiB SRAM, 64 KiB CCM, Ethernet and USB OTG HS |
 | `stm32l152`, `stm32l1` | Cortex-M3 | 512 KiB flash at `0x08000000`, 80 KiB SRAM |
 | `stm32l4`, `stm32l476`, `stm32l432` | Cortex-M4F | 1 MiB flash at `0x08000000`, 128 KiB SRAM |
-| `sam3x`, `sam3x8e` | Cortex-M3 | 512 KiB flash at `0x00080000`, 96 KiB SRAM |
+| `sam3x`, `sam3x8e` | Cortex-M3 | 512 KiB flash at `0x00080000`, 96 KiB SRAM at `0x20070000` |
 | `samd21`, `samd`, `samr21` | Cortex-M0 | 256 KiB flash at `0x00000000`, 32 KiB SRAM |
 | `kinetis_k64f`, `mk64f12` | Cortex-M4F | 1 MiB flash at `0x00000000`, 256 KiB SRAM at `0x1FFF0000` |
 

@@ -335,6 +335,9 @@ impl Campaign {
                 }
             }
         }
+        let mut prepared = config.clone();
+        crate::config::register_firmware_sram(&mut prepared, firmware, &loaded, vector_base)?;
+        let config = &prepared;
         let mut uc = std::ptr::null_mut();
         let mode = unicorn_ffi::UC_MODE_THUMB
             | unicorn_ffi::UC_MODE_MCLASS

@@ -10,8 +10,14 @@ const ELF_CLASS_32: u8 = 1;
 const ELF_DATA_LSB: u8 = 1;
 const EM_ARM: u16 = 40;
 const PT_LOAD: u32 = 1;
+const PF_W: u32 = 2;
 const MAX_IMAGE_SPAN: u64 = 16 * 1024 * 1024;
 const DEFAULT_FLASH_BASE: u32 = 0x0800_0000;
+const CORTEX_M_SRAM_LO: u32 = 0x2000_0000;
+const CORTEX_M_SRAM_HI: u32 = 0x4000_0000;
+/// Stack window reserved below an uncovered initial SP when the image has no
+/// writable SRAM `PT_LOAD` to bound the live RAM.
+const SP_SRAM_SLACK: u32 = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirmwareFormat {
@@ -247,6 +253,10 @@ fn parse_elf32(raw: &[u8]) -> Result<LoadedFirmware, String> {
     if chunks.is_empty() {
         return Err("ELF image has no file-backed PT_LOAD segments".to_string());
     }
+    drop_ram_chunks_when_flash_present(&mut chunks);
+    if chunks.is_empty() {
+        return Err("ELF image has no file-backed PT_LOAD segments".to_string());
+    }
     flatten_chunks(FirmwareFormat::Elf32, &mut chunks, Some(e_entry))
 }
 
@@ -280,6 +290,28 @@ fn hex_byte(hi: u8, lo: u8) -> Result<u8, String> {
 }
 
 fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
+    let parsed = ihex_records(raw)?;
+    if parsed.records.is_empty() {
+        return Err("Intel HEX image has no data records".to_string());
+    }
+    let mut refs: Vec<(u32, &[u8])> = parsed
+        .records
+        .iter()
+        .map(|(a, d)| (*a, d.as_slice()))
+        .collect();
+    drop_ram_chunks_when_flash_present(&mut refs);
+    if refs.is_empty() {
+        return Err("Intel HEX image has no data records".to_string());
+    }
+    flatten_chunks(FirmwareFormat::IntelHex, &mut refs, parsed.entry)
+}
+
+struct IhexRecords {
+    records: Vec<(u32, Vec<u8>)>,
+    entry: Option<u32>,
+}
+
+fn ihex_records(raw: &[u8]) -> Result<IhexRecords, String> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| "Intel HEX image contains non-UTF-8 bytes".to_string())?;
     let mut upper: u32 = 0;
@@ -373,11 +405,150 @@ fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
             }
         }
     }
-    if records.is_empty() {
-        return Err("Intel HEX image has no data records".to_string());
+    Ok(IhexRecords { records, entry })
+}
+
+fn cortex_m_ram_addr(addr: u32) -> bool {
+    (0x1000_0000..0x1002_0000).contains(&addr) || (0x1FFF_0000..CORTEX_M_SRAM_HI).contains(&addr)
+}
+
+fn drop_ram_chunks_when_flash_present(chunks: &mut Vec<(u32, &[u8])>) {
+    if chunks.iter().any(|(addr, _)| !cortex_m_ram_addr(*addr)) {
+        chunks.retain(|(addr, _)| !cortex_m_ram_addr(*addr));
     }
-    let mut refs: Vec<(u32, &[u8])> = records.iter().map(|(a, d)| (*a, d.as_slice())).collect();
-    flatten_chunks(FirmwareFormat::IntelHex, &mut refs, entry)
+}
+
+fn in_cortex_m_sram(addr: u32) -> bool {
+    (CORTEX_M_SRAM_LO..CORTEX_M_SRAM_HI).contains(&addr)
+}
+
+/// Writable SRAM spans named by a firmware image: ELF `PT_LOAD` windows with
+/// `PF_W` and `p_memsz > 0`, plus Intel HEX records in SRAM. Addresses outside
+/// `0x20000000..0x40000000` are omitted.
+pub fn firmware_sram_spans(raw: &[u8]) -> Vec<(u32, u32)> {
+    let mut spans = Vec::new();
+    if raw.starts_with(ELF_MAGIC) {
+        spans.extend(elf_writable_sram_spans(raw));
+    } else if looks_like_ihex(raw) {
+        spans.extend(ihex_sram_spans(raw));
+    }
+    coalesce_addr_spans(spans)
+}
+
+/// Vector-table initial SP (`word[0]`) when it lands in Cortex-M SRAM.
+pub fn firmware_initial_sp(loaded: &LoadedFirmware, vector_base: u32) -> Option<u32> {
+    let sp = if let Some(sp) = read_image_u32(loaded, vector_base) {
+        sp
+    } else if loaded.image.len() >= 4 {
+        u32::from_le_bytes(loaded.image[0..4].try_into().ok()?)
+    } else {
+        return None;
+    };
+    if sp > CORTEX_M_SRAM_LO && sp <= CORTEX_M_SRAM_HI && sp & 3 == 0 {
+        Some(sp)
+    } else {
+        None
+    }
+}
+
+/// Bytes reserved below an uncovered initial SP when no tighter bound exists.
+pub fn sp_sram_slack() -> u32 {
+    SP_SRAM_SLACK
+}
+
+fn elf_writable_sram_spans(raw: &[u8]) -> Vec<(u32, u32)> {
+    if raw.len() < 52 || raw[4] != ELF_CLASS_32 || raw[5] != ELF_DATA_LSB {
+        return Vec::new();
+    }
+    let Ok(e_phoff) = read_u32_le(raw, 28) else {
+        return Vec::new();
+    };
+    let Ok(e_phentsize) = read_u16_le(raw, 42) else {
+        return Vec::new();
+    };
+    let Ok(e_phnum) = read_u16_le(raw, 44) else {
+        return Vec::new();
+    };
+    if e_phentsize < 32 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for i in 0..e_phnum as usize {
+        let Some(off) = (e_phoff as usize).checked_add(i.saturating_mul(e_phentsize as usize))
+        else {
+            break;
+        };
+        if off + 32 > raw.len() {
+            break;
+        }
+        let Ok(p_type) = read_u32_le(raw, off) else {
+            break;
+        };
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let Ok(p_vaddr) = read_u32_le(raw, off + 8) else {
+            break;
+        };
+        let Ok(p_paddr) = read_u32_le(raw, off + 12) else {
+            break;
+        };
+        let Ok(p_memsz) = read_u32_le(raw, off + 20) else {
+            break;
+        };
+        let Ok(p_flags) = read_u32_le(raw, off + 24) else {
+            break;
+        };
+        if p_flags & PF_W == 0 || p_memsz == 0 {
+            continue;
+        }
+        let addr = if in_cortex_m_sram(p_vaddr) {
+            p_vaddr
+        } else if in_cortex_m_sram(p_paddr) {
+            p_paddr
+        } else {
+            continue;
+        };
+        let end = addr.saturating_add(p_memsz).min(CORTEX_M_SRAM_HI);
+        if end > addr {
+            spans.push((addr, end));
+        }
+    }
+    spans
+}
+
+fn ihex_sram_spans(raw: &[u8]) -> Vec<(u32, u32)> {
+    let Ok(parsed) = ihex_records(raw) else {
+        return Vec::new();
+    };
+    let spans = parsed
+        .records
+        .into_iter()
+        .filter(|(addr, data)| in_cortex_m_sram(*addr) && !data.is_empty())
+        .map(|(addr, data)| {
+            (
+                addr,
+                addr.saturating_add(data.len() as u32).min(CORTEX_M_SRAM_HI),
+            )
+        })
+        .collect();
+    coalesce_addr_spans(spans)
+}
+
+fn coalesce_addr_spans(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    spans.retain(|(start, end)| end > start);
+    spans.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = out.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
 }
 
 fn flatten_chunks(
@@ -636,7 +807,7 @@ fn read_image_u32(loaded: &LoadedFirmware, address: u32) -> Option<u32> {
 fn plausible_sp(sp: u32) -> bool {
     sp != 0
         && sp & 3 == 0
-        && ((0x1FFF_0000..0x2008_0000).contains(&sp) || (0x1000_0000..0x1002_0000).contains(&sp))
+        && ((0x1FFF_0000..0x4000_0000).contains(&sp) || (0x1000_0000..0x1002_0000).contains(&sp))
 }
 
 fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
@@ -1711,6 +1882,45 @@ mod tests {
         out
     }
 
+    fn make_elf32_with_flags(segments: &[(u32, u32, u32, &[u8])], entry: u32) -> Vec<u8> {
+        let phoff: u32 = 52;
+        let phentsize: u16 = 32;
+        let phnum: u16 = segments.len() as u16;
+        let data_start = phoff as usize + (phentsize as usize) * segments.len();
+        let mut out = vec![0u8; data_start];
+        out[0..4].copy_from_slice(ELF_MAGIC);
+        out[4] = ELF_CLASS_32;
+        out[5] = ELF_DATA_LSB;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&2u16.to_le_bytes());
+        out[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[24..28].copy_from_slice(&entry.to_le_bytes());
+        out[28..32].copy_from_slice(&phoff.to_le_bytes());
+        out[40..42].copy_from_slice(&52u16.to_le_bytes());
+        out[42..44].copy_from_slice(&phentsize.to_le_bytes());
+        out[44..46].copy_from_slice(&phnum.to_le_bytes());
+
+        for (i, &(vaddr, paddr, flags, data)) in segments.iter().enumerate() {
+            let p_offset = out.len() as u32;
+            out.extend_from_slice(data);
+            let off = phoff as usize + i * (phentsize as usize);
+            out[off..off + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&p_offset.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&vaddr.to_le_bytes());
+            out[off + 12..off + 16].copy_from_slice(&paddr.to_le_bytes());
+            out[off + 16..off + 20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            let memsz = if flags & PF_W != 0 {
+                (data.len() as u32).saturating_add(0x100)
+            } else {
+                data.len() as u32
+            };
+            out[off + 20..off + 24].copy_from_slice(&memsz.to_le_bytes());
+            out[off + 24..off + 28].copy_from_slice(&flags.to_le_bytes());
+        }
+        out
+    }
+
     #[test]
     fn loads_ihex_with_extended_linear_address_and_ff_gaps() {
         let mut hex = String::new();
@@ -2540,5 +2750,61 @@ mod tests {
         assert_eq!(infer_raw_bin_base(&image), 0x0800_C000);
         let report = inspect_firmware(&image, None).expect("offset even");
         assert_eq!(report.base, 0x0800_C000);
+    }
+
+    #[test]
+    fn elf_flash_image_keeps_boot_bytes_when_a_writable_sram_segment_is_present() {
+        let mut flash = vec![0u8; 16];
+        flash[0..4].copy_from_slice(&0x2008_8000u32.to_le_bytes());
+        flash[4..8].copy_from_slice(&0x0008_0101u32.to_le_bytes());
+        let ram = [0x11u8, 0x22, 0x33, 0x44];
+        let elf = make_elf32_with_flags(
+            &[
+                (0x0008_0000, 0x0008_0000, 5, &flash),
+                (0x2007_0000, 0x0008_0100, 6, &ram),
+            ],
+            0x0008_0101,
+        );
+        let loaded = load_firmware(&elf, 0x0008_0000).expect("elf with sram");
+        assert_eq!(loaded.base, 0x0008_0000);
+        assert_eq!(&loaded.image[..16], &flash);
+        let spans = firmware_sram_spans(&elf);
+        assert!(
+            spans
+                .iter()
+                .any(|&(start, end)| start <= 0x2007_0000 && end >= 0x2007_0104),
+            "{spans:?}"
+        );
+        assert_eq!(firmware_initial_sp(&loaded, 0x0008_0000), Some(0x2008_8000));
+    }
+
+    #[test]
+    fn firmware_sram_spans_skip_non_writable_and_non_sram_segments() {
+        let flash = [0u8; 16];
+        let ram = [0xAAu8; 8];
+        let peri = [0x55u8; 8];
+        let elf = make_elf32_with_flags(
+            &[
+                (0x0800_0000, 0x0800_0000, 5, &flash),
+                (0x2007_0000, 0x2007_0000, 5, &ram),
+                (0x4000_0000, 0x4000_0000, 6, &peri),
+            ],
+            0x0800_0001,
+        );
+        let spans = firmware_sram_spans(&elf);
+        assert!(
+            spans.iter().all(|&(start, _)| start != 0x2007_0000),
+            "RX SRAM segment must not register: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .all(|&(start, end)| start >= 0x2000_0000 && end <= 0x4000_0000),
+            "{spans:?}"
+        );
+        assert!(
+            spans.iter().all(|&(start, _)| start != 0x4000_0000),
+            "{spans:?}"
+        );
     }
 }
