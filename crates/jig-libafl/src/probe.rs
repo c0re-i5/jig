@@ -134,7 +134,7 @@ pub fn run_probe(
     let cfg = match config_override {
         Some(c) => c,
         None => {
-            let yaml = generate_init_yaml(&inspect, opts.chip_override.as_deref(), "probe", false)?;
+            let yaml = generate_init_yaml(&inspect, opts.chip_override.as_deref(), "probe", true)?;
             let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
                 .map_err(|err| format!("generated probe yaml invalid: {err}"))?;
             owned_cfg = parse_config(value)?;
@@ -1983,5 +1983,50 @@ run:
         assert_eq!(fuzz.bus_name.as_deref(), Some("i2c_0x50"));
         let picked = crate::config::bus_fuzz_device(fuzz, &parsed.devices).expect("bus device");
         assert_eq!(picked.address, Some(0x50));
+    }
+
+    #[test]
+    fn non_usb_uart_probe_keeps_uart_when_otg_is_modeled() {
+        let fw = synthetic_uart_banner_f4();
+        assert!(
+            !fw.windows(4).any(|bytes| bytes == 0x5000_0000u32.to_le_bytes()),
+            "fixture must not place the USB window in the literal pool"
+        );
+        let inspect = inspect_firmware(&fw, None).expect("inspect");
+        assert!(!inspect.has_usb_otg_fs);
+        let boot_yaml =
+            generate_init_yaml(&inspect, None, "probe", true).expect("probe boot yaml");
+        assert!(boot_yaml.contains("kind: usb_cdc"), "{boot_yaml}");
+        let cfg = parse_config(serde_yaml::from_str(&boot_yaml).unwrap()).expect("parse boot yaml");
+        let mut campaign = Campaign::boot_raw(&cfg, &fw).expect("boot");
+        campaign.enable_i2c_discovery();
+        let _ = campaign.probe_step(250_000, 5_000).expect("probe step");
+        assert!(
+            !campaign.usb_touched(),
+            "untouched USB window must stay idle"
+        );
+
+        let report = run_probe(
+            &fw,
+            None,
+            &ProbeOptions {
+                max_instructions: 2_500_000,
+                ..Default::default()
+            },
+        )
+        .expect("uart probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart { peripheral, banner, .. } => {
+                assert_eq!(peripheral, "usart1");
+                assert_eq!(banner, b"OK\n");
+            }
+            other => panic!("expected uart, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "uart-without-usb-literal").expect("yaml");
+        assert!(!yaml.contains("usb_cdc"), "{yaml}");
+        assert!(!yaml.contains("kind: usb_cdc"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
     }
 }

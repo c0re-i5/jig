@@ -4134,6 +4134,19 @@ impl Engine {
         if addr == 0xE000_E010 || addr == 0xE000_E018 {
             return Some(0xE000_E010);
         }
+        if addr == 0xE000_1004 {
+            let Some(index) = self.dwt_index else {
+                return None;
+            };
+            let Dev::Dwt(dwt) = &self.devs[index] else {
+                return None;
+            };
+            return if dwt.ctrl & 1 != 0 {
+                Some(0xE000_1004)
+            } else {
+                None
+            };
+        }
         let index = self.find_dev(addr)?;
         let Dev::Tim(tim) = &self.devs[index] else {
             return None;
@@ -4151,6 +4164,12 @@ impl Engine {
         if key == 0xE000_E010 {
             if let Some(index) = self.systick_index {
                 self.systick_chunk(index, ticks);
+            }
+            return;
+        }
+        if key == 0xE000_1004 {
+            if let Some(index) = self.dwt_index {
+                self.dwt_chunk(index, 1, ticks);
             }
             return;
         }
@@ -13098,6 +13117,43 @@ mod tests {
             eng.counter_polls > 0,
             "status-register clear must not reset the CNT poll count"
         );
+    }
+
+    #[test]
+    fn repeated_dwt_cyccnt_polls_fast_forward_only_when_enabled() {
+        let mut eng = Engine::new();
+        eng.add_dwt(&JigTickInfo {
+            base: 0xE000_1000,
+            size: 0x10,
+            calib: 0,
+        });
+        for _ in 0..24 {
+            assert_eq!(eng.on_mmio_read(0xE000_1004, 4), Some(0));
+        }
+        assert_eq!(
+            eng.on_mmio_read(0xE000_1004, 4),
+            Some(0),
+            "disabled CYCCNT must not advance on repeated polls"
+        );
+
+        assert!(eng.guest_write(0xE000_1000, 4, 1));
+        for _ in 0..4 {
+            assert_eq!(eng.on_mmio_read(0xE000_1004, 4), Some(0));
+        }
+        let mut last = 0;
+        for _ in 0..24 {
+            last = eng.on_mmio_read(0xE000_1004, 4).unwrap();
+        }
+        assert!(
+            last > 0,
+            "enabled CYCCNT polls must fast-forward, got {last}"
+        );
+
+        assert!(eng.guest_write(0xE000_1000, 4, 0));
+        let frozen = eng.on_mmio_read(0xE000_1004, 4).unwrap();
+        for _ in 0..24 {
+            assert_eq!(eng.on_mmio_read(0xE000_1004, 4), Some(frozen));
+        }
     }
 
     fn assert_cnt_wrap_reaches_ccr(bits32: u32, arr: u32, cnt: u32, ccr: u32) {
