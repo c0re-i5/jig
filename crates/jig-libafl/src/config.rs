@@ -2495,7 +2495,7 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     if mode != "uart" && raw.contains_key("uart") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.uart"));
     }
-    if mode != "usb_cdc" && raw.contains_key("peripheral") {
+    if mode != "usb_cdc" && mode != "i2c" && raw.contains_key("peripheral") {
         return Err(format!("fuzz.mode {mode} does not use fuzz.peripheral"));
     }
     if mode != "usb_cdc" && raw.contains_key("usb_cdc") {
@@ -2530,13 +2530,13 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     } else {
         (None, None)
     };
-    let peripheral = if mode == "usb_cdc" {
+    let peripheral = if mode == "usb_cdc" || mode == "i2c" {
         match raw.get("peripheral") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
             Some(_) => {
                 return Err(
-                    "fuzz.peripheral must name a usb_cdc device or the peripheral it attaches to"
+                    "fuzz.peripheral must name a usb_cdc or i2c device or the peripheral it attaches to"
                         .into(),
                 );
             }

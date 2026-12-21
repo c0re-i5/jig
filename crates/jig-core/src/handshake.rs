@@ -79,6 +79,13 @@ struct SpiBody {
 struct I2cBody {
     /// Bit `n` set means 7-bit address `n` is acknowledged.
     ack: u128,
+    /// When set, every nonzero 7-bit address is acknowledged. Probe discovery
+    /// turns this on; fuzzing leaves it off so the configured list still NACKs.
+    ack_all: bool,
+    /// Address phases observed on this bus.
+    xfers: u32,
+    /// Bit `n` set means 7-bit address `n` was seen on an address phase.
+    seen_addrs: u128,
     sr1: u32,
     sr1_read: bool,
     master: bool,
@@ -180,6 +187,9 @@ impl Handshake {
             cells: BTreeMap::new(),
             body: Body::I2c(I2cBody {
                 ack,
+                ack_all: false,
+                xfers: 0,
+                seen_addrs: 0,
                 sr1: 0,
                 sr1_read: false,
                 master: false,
@@ -469,6 +479,19 @@ impl Handshake {
         }
     }
 
+    pub fn set_i2c_ack_all(&mut self, enable: bool) {
+        if let Body::I2c(i2c) = &mut self.body {
+            i2c.ack_all = enable;
+        }
+    }
+
+    pub fn i2c_activity(&self) -> Option<(u32, u128)> {
+        match &self.body {
+            Body::I2c(i2c) => Some((i2c.xfers, i2c.seen_addrs)),
+            _ => None,
+        }
+    }
+
     pub fn store_i2c(&self) -> Option<JigI2cState> {
         let Body::I2c(i2c) = &self.body else {
             return None;
@@ -677,7 +700,9 @@ fn i2c_address(i2c: &mut I2cBody, byte: u8) {
     i2c.expect_address = false;
     let address = (byte >> 1) & 0x7F;
     let read = byte & 1 != 0;
-    let acked = i2c.ack & (1u128 << address) != 0;
+    i2c.xfers = i2c.xfers.saturating_add(1);
+    i2c.seen_addrs |= 1u128 << address;
+    let acked = (i2c.ack_all && address != 0) || (i2c.ack & (1u128 << address) != 0);
     i2c.addr = address;
     i2c.reading = read;
     i2c.tra = !read;
@@ -819,4 +844,63 @@ fn insert(word: u32, offset: u32, size: u32, word_off: u32, value: u32) -> u32 {
     let shift = 8 * (offset - word_off);
     let field = mask(size) << shift;
     (word & !field) | ((value & mask(size)) << shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const I2C_PE: u32 = 1;
+    const I2C_START: u32 = 1 << 8;
+    const I2C_ADDR: u32 = 1 << 1;
+    const I2C_AF: u32 = 1 << 10;
+
+    fn i2c_start(bus: &mut Handshake, addr7: u8) {
+        assert!(bus.write(0x00, 4, I2C_PE | I2C_START));
+        assert!(bus.write(0x10, 4, u32::from(addr7) << 1));
+    }
+
+    fn sr1(bus: &mut Handshake) -> u32 {
+        bus.read(0x14, 4).expect("sr1")
+    }
+
+    #[test]
+    fn i2c_ack_all_defaults_off_and_unknown_addresses_nack() {
+        let mut bus = Handshake::i2c(0x2000, 0x400, &[0x50]);
+        assert_eq!(bus.i2c_activity(), Some((0, 0)));
+        i2c_start(&mut bus, 0x68);
+        assert_ne!(sr1(&mut bus) & I2C_AF, 0);
+        assert_eq!(sr1(&mut bus) & I2C_ADDR, 0);
+        assert_eq!(bus.i2c_activity(), Some((1, 1u128 << 0x68)));
+    }
+
+    #[test]
+    fn i2c_ack_all_acks_nonzero_addresses_and_tracks_the_seen_mask() {
+        let mut bus = Handshake::i2c(0x2000, 0x400, &[]);
+        bus.set_i2c_ack_all(true);
+        i2c_start(&mut bus, 0x50);
+        assert_ne!(sr1(&mut bus) & I2C_ADDR, 0);
+        assert_eq!(sr1(&mut bus) & I2C_AF, 0);
+        assert!(bus.write(0x00, 4, I2C_PE | (1 << 9)));
+        i2c_start(&mut bus, 0x68);
+        assert_ne!(sr1(&mut bus) & I2C_ADDR, 0);
+        let (xfers, seen) = bus.i2c_activity().expect("i2c activity");
+        assert_eq!(xfers, 2);
+        assert_eq!(seen, (1u128 << 0x50) | (1u128 << 0x68));
+
+        i2c_start(&mut bus, 0);
+        assert_ne!(sr1(&mut bus) & I2C_AF, 0, "general call stays unacked");
+        assert_eq!(sr1(&mut bus) & I2C_ADDR, 0);
+        let (xfers, seen) = bus.i2c_activity().expect("i2c activity");
+        assert_eq!(xfers, 3);
+        assert_eq!(seen & 1, 1);
+    }
+
+    #[test]
+    fn i2c_listed_address_still_acks_when_ack_all_is_off() {
+        let mut bus = Handshake::i2c(0x2000, 0x400, &[0x50]);
+        i2c_start(&mut bus, 0x50);
+        assert_ne!(sr1(&mut bus) & I2C_ADDR, 0);
+        assert_eq!(bus.i2c_activity(), Some((1, 1u128 << 0x50)));
+    }
 }

@@ -1660,6 +1660,21 @@ impl Engine {
         }
     }
 
+    /// Probe-only: acknowledge every nonzero 7-bit address on this I2C bus.
+    pub fn set_i2c_ack_all(&mut self, index: u32, enable: bool) {
+        if let Some(Dev::Bus(bus)) = self.devs.get_mut(index as usize) {
+            bus.set_i2c_ack_all(enable);
+        }
+    }
+
+    /// `(xfers, seen_addrs)` for an I2C handshake. Other devices return zeros.
+    pub fn i2c_activity(&self, index: u32) -> (u32, u128) {
+        match self.devs.get(index as usize) {
+            Some(Dev::Bus(bus)) => bus.i2c_activity().unwrap_or((0, 0)),
+            _ => (0, 0),
+        }
+    }
+
     pub fn add_adc_f4(&mut self, base: u32, size: u32, default_sample: u32, channels: &[(u32, u32)]) -> Option<usize> {
         if size == 0 || base.checked_add(size).is_none() {
             return None;
@@ -5928,6 +5943,13 @@ impl Engine {
         if !ok {
             return Effect::Fallback;
         }
+        // Compare registers are unmodeled timer words, so CCR writes land
+        // here instead of `write_tim`. A compare rewrite is still a
+        // reschedule and must drop the CNT spin count.
+        if matches!(self.devs[index], Dev::Tim(_)) && offset != 0x10 {
+            self.counter_polls = 0;
+            self.counter_poll_addr = 0;
+        }
         self.poll.observe_write(addr, size);
         Effect::Done
     }
@@ -6165,6 +6187,13 @@ impl Engine {
             tim.write(offset, size, value)
         };
         if !ok { return Effect::Fallback; }
+        // Status-register clears (offset 0x10) are part of a delay poll.
+        // Any other timer write is a reschedule: drop the CNT spin count so
+        // a compare rewrite cannot be treated as a passive wait.
+        if offset != 0x10 {
+            self.counter_polls = 0;
+            self.counter_poll_addr = 0;
+        }
         let now = {
             let Dev::Tim(tim) = &self.devs[index] else { return Effect::Done };
             tim.cells.get(0) & 1 != 0
@@ -12992,8 +13021,9 @@ mod tests {
         if let Dev::Tim(tim) = &mut eng.devs[0] {
             tim.cells.set(0x10, 0);
         }
+        assert_eq!(eng.counter_polls, 0, "CCR/DIER writes reset the CNT poll count");
         let mut after = warmed;
-        for _ in 0..8 {
+        for _ in 0..24 {
             after = eng.on_mmio_read(0x4000_0024, 4).unwrap();
             assert!(
                 after <= target,
@@ -13005,10 +13035,69 @@ mod tests {
         }
         assert!(
             after > warmed,
-            "CCR/DIER rewrite must keep CNT fast-forward armed, warmed={warmed} after={after}"
+            "CNT polls re-arm fast-forward after the CCR/DIER rewrite, warmed={warmed} after={after}"
         );
         assert_eq!(after, target, "CNT must land at the rewritten CCR, got {after}");
         assert_eq!(eng.ext_pending[28], 1, "compare IRQ fires when CNT reaches the rewritten CCR");
+    }
+
+    #[test]
+    fn alternating_tim_cnt_reads_and_ccr_writes_reset_counter_polls() {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo {
+            base: 0x4000_0000,
+            size: 0x400,
+            irq: 28,
+            bits32: 1,
+            apb2: 0,
+            rcc_index: -1,
+        });
+        eng.ext_enabled[28] = 1;
+        assert!(eng.guest_write(0x4000_0028, 4, 0));
+        assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF_FFFF));
+        assert!(eng.guest_write(0x4000_0024, 4, 0));
+        assert!(eng.guest_write(0x4000_0034, 4, 0x80));
+        assert!(eng.guest_write(0x4000_000C, 4, 0x03));
+        assert!(eng.guest_write(0x4000_0000, 4, 1));
+        eng.refresh_clock_live();
+
+        for _ in 0..4 {
+            let _ = eng.on_mmio_read(0x4000_0024, 4);
+        }
+        assert!(eng.counter_polls > 0, "CNT reads accumulate poll count");
+        assert_eq!(eng.counter_poll_addr, 0x4000_0024);
+
+        assert!(eng.guest_write(0x4000_0034, 4, 0x90));
+        assert_eq!(eng.counter_polls, 0, "CCR1 write resets counter_polls");
+        assert_eq!(eng.counter_poll_addr, 0);
+
+        let start = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+        for step in 0..32 {
+            let target = 0x90u32.saturating_add(step);
+            assert!(eng.guest_write(0x4000_0034, 4, target));
+            assert_eq!(eng.counter_polls, 0, "each CCR1 rewrite clears the poll count");
+            let now = eng.on_mmio_read(0x4000_0024, 4).unwrap();
+            assert_eq!(
+                now, start,
+                "alternating CNT reads and CCR1 writes must not fast-forward, start={start} now={now}"
+            );
+            assert_eq!(eng.counter_polls, 1);
+        }
+
+        assert!(eng.guest_write(0x4000_0024, 4, start));
+        assert_eq!(eng.counter_polls, 0, "CNT write resets counter_polls");
+        assert!(eng.guest_write(0x4000_002C, 4, 0xFFFF));
+        assert_eq!(eng.counter_polls, 0, "ARR write resets counter_polls");
+
+        for _ in 0..3 {
+            let _ = eng.on_mmio_read(0x4000_0024, 4);
+        }
+        assert!(eng.counter_polls > 0);
+        assert!(eng.guest_write(0x4000_0010, 4, 0));
+        assert!(
+            eng.counter_polls > 0,
+            "status-register clear must not reset the CNT poll count"
+        );
     }
 
     fn assert_cnt_wrap_reaches_ccr(bits32: u32, arr: u32, cnt: u32, ccr: u32) {
