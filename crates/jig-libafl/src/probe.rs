@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-//! Single-core firmware auto-boot probe: observes all UARTs and USB OTG CDC
-//! enumeration, selects the active input channel and checkpoint, and reports
-//! hot spin PCs and polled MMIO registers when boot stalls.
+//! Single-core firmware auto-boot probe: observes all UARTs, USB CDC
+//! enumeration, SPI transfers, and I2C address phases, selects the active
+//! input channel and checkpoint, and reports hot spin PCs and polled MMIO
+//! registers when boot stalls.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -95,6 +96,12 @@ pub enum ActiveChannel {
         peripheral: String,
         transfers: u32,
     },
+    I2c {
+        peripheral: String,
+        xfers: u32,
+        addresses: Vec<u8>,
+        first_insn: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +134,7 @@ pub fn run_probe(
     let cfg = match config_override {
         Some(c) => c,
         None => {
-            let yaml = generate_init_yaml(&inspect, opts.chip_override.as_deref(), "probe", false)?;
+            let yaml = generate_init_yaml(&inspect, opts.chip_override.as_deref(), "probe", true)?;
             let value: serde_yaml::Value = serde_yaml::from_str(&yaml)
                 .map_err(|err| format!("generated probe yaml invalid: {err}"))?;
             owned_cfg = parse_config(value)?;
@@ -160,12 +167,14 @@ pub fn run_probe(
     }
 
     let mut campaign = Campaign::boot_raw(cfg, raw, true)?;
+    campaign.enable_i2c_discovery();
 
     let mut total_instructions: u64 = 0;
     let mut uarts: BTreeMap<String, UartActivity> = BTreeMap::new();
     let mut rx_uarts_seen: BTreeMap<String, RxUartTrack> = BTreeMap::new();
     let mut uart_step_prev: BTreeMap<String, (usize, u32)> = BTreeMap::new();
     let mut spi_seen: BTreeMap<String, (u64, u64, u32)> = BTreeMap::new();
+    let mut i2c_seen: BTreeMap<String, (u64, u64, u32, Vec<u8>)> = BTreeMap::new();
     let mut usb_ready: Option<(String, u64, Vec<u8>)> = None;
     let mut usb_settle_until: Option<u64> = None;
     let mut fault_detail: Option<String> = None;
@@ -224,6 +233,20 @@ pub fn run_probe(
             if xfers > entry.2 {
                 entry.1 = total_instructions;
                 entry.2 = xfers;
+            }
+        }
+
+        for (name, xfers, addresses) in campaign.active_i2c() {
+            let entry = i2c_seen.entry(name).or_insert((
+                total_instructions,
+                total_instructions,
+                xfers,
+                addresses.clone(),
+            ));
+            if xfers > entry.2 {
+                entry.1 = total_instructions;
+                entry.2 = xfers;
+                entry.3 = addresses;
             }
         }
 
@@ -312,6 +335,23 @@ pub fn run_probe(
                 stopped_status = "ready".to_string();
                 break;
             }
+        } else if !inspect.has_usb_otg_fs
+            && !inspect.has_usb_fs
+            && !campaign.usb_touched()
+            && !has_printable_uart_tx(&uarts)
+            && rx_uarts_seen.is_empty()
+            && spi_seen.is_empty()
+            && !i2c_seen.is_empty()
+        {
+            let earliest_i2c = i2c_seen
+                .values()
+                .map(|v| v.0)
+                .min()
+                .unwrap_or(total_instructions);
+            if total_instructions.saturating_sub(earliest_i2c) >= UART_RX_QUIET_SETTLE {
+                stopped_status = "ready".to_string();
+                break;
+            }
         }
     }
 
@@ -329,6 +369,7 @@ pub fn run_probe(
     let uart_rx_active = rx_uarts_seen.values().any(RxUartTrack::genuine_rx);
     let uart_rx_seen = !rx_uarts_seen.is_empty();
     let spi_active = spi_seen.values().any(|(_, _, xfers)| *xfers > 0);
+    let i2c_active = i2c_seen.values().any(|(_, _, xfers, _)| *xfers > 0);
 
     let pick_uart = |top: &UartActivity| {
         let ckpt = (top.last_tx_insn + 250_000).min(total_instructions.max(top.last_tx_insn));
@@ -379,6 +420,24 @@ pub fn run_probe(
             Some(ckpt),
         )
     };
+    let pick_i2c = |i2c_seen: BTreeMap<String, (u64, u64, u32, Vec<u8>)>| {
+        let mut i2c_list: Vec<(String, u64, u32, Vec<u8>)> = i2c_seen
+            .into_iter()
+            .map(|(k, (ins, _, xfers, addrs))| (k, ins, xfers, addrs))
+            .collect();
+        i2c_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        let (periph, first_insn, xfers, addresses) = i2c_list.remove(0);
+        let ckpt = (first_insn + 500_000).min(total_instructions.max(first_insn));
+        (
+            Some(ActiveChannel::I2c {
+                peripheral: periph,
+                xfers,
+                addresses,
+                first_insn,
+            }),
+            Some(ckpt),
+        )
+    };
 
     let (active_channel, recommended_checkpoint) =
         if let Some((periph, ready_insn, banner)) = usb_ready {
@@ -414,6 +473,8 @@ pub fn run_probe(
             }
         } else if spi_active {
             pick_spi(spi_seen)
+        } else if i2c_active {
+            pick_i2c(i2c_seen)
         } else if uart_rx_seen {
             pick_uart_rx(rx_uarts_seen)
         } else {
@@ -457,7 +518,7 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
     let channel = report
         .active_channel
         .as_ref()
-        .ok_or("probe did not detect an active UART, USB CDC, or SPI channel")?;
+        .ok_or("probe did not detect an active UART, USB CDC, SPI, or I2C channel")?;
     let include_usb = matches!(channel, ActiveChannel::UsbCdc { .. });
     let mut yaml = generate_init_yaml(&report.inspect, Some(&report.chip), name, include_usb)?;
     let timeout_ms = probe_boot_timeout_ms(report.wall_ms);
@@ -473,6 +534,27 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
             let _ = writeln!(yaml);
             let _ = writeln!(yaml, "devices:");
             yaml.push_str(&entry);
+        }
+    }
+    if let ActiveChannel::I2c {
+        peripheral,
+        addresses,
+        ..
+    } = channel
+    {
+        let mut entries = String::new();
+        for addr in addresses {
+            let _ = writeln!(
+                entries,
+                "  - {{name: i2c_0x{addr:02x}, kind: i2c, peripheral: {peripheral}, address: 0x{addr:02x}}}"
+            );
+        }
+        if let Some(pos) = yaml.find("devices:\n") {
+            yaml.insert_str(pos + "devices:\n".len(), &entries);
+        } else {
+            let _ = writeln!(yaml);
+            let _ = writeln!(yaml, "devices:");
+            yaml.push_str(&entries);
         }
     }
     if let ActiveChannel::UsbCdc { peripheral, .. } = channel {
@@ -507,6 +589,21 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
             let _ = writeln!(yaml, "  mode: spi");
             let _ = writeln!(yaml, "  spi:");
             let _ = writeln!(yaml, "    name: bus");
+            let _ = writeln!(yaml, "    max_size: 256");
+        }
+        ActiveChannel::I2c {
+            peripheral,
+            addresses,
+            ..
+        } => {
+            let _ = writeln!(yaml, "  mode: i2c");
+            let _ = writeln!(yaml, "  peripheral: {peripheral}");
+            let _ = writeln!(yaml, "  i2c:");
+            if let Some(addr) = addresses.first() {
+                let _ = writeln!(yaml, "    name: i2c_0x{addr:02x}");
+            } else {
+                let _ = writeln!(yaml, "    name: {peripheral}");
+            }
             let _ = writeln!(yaml, "    max_size: 256");
         }
     }
@@ -652,6 +749,25 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
                 let _ = writeln!(out, "uart_banner: \"{}\"", preview_ascii(banner));
             }
         }
+        Some(ActiveChannel::I2c {
+            peripheral,
+            xfers,
+            addresses,
+            first_insn,
+        }) => {
+            let addr_list = addresses
+                .iter()
+                .map(|addr| format!("0x{addr:02x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "active_channel: i2c ({peripheral}, {xfers} transfers, first at {first_insn} insns, addresses [{addr_list}])"
+            );
+            if let Some(banner) = first_printable_banner(&report.uart_activity) {
+                let _ = writeln!(out, "uart_banner: \"{}\"", preview_ascii(banner));
+            }
+        }
         None => {
             let _ = writeln!(out, "active_channel: none");
         }
@@ -662,7 +778,7 @@ pub fn format_probe_text(report: &ProbeReport) -> String {
     if report.uart_activity.len() > 1
         || (matches!(
             report.active_channel,
-            Some(ActiveChannel::UsbCdc { .. } | ActiveChannel::Spi { .. })
+            Some(ActiveChannel::UsbCdc { .. } | ActiveChannel::Spi { .. } | ActiveChannel::I2c { .. })
         ) && !report.uart_activity.is_empty())
     {
         let _ = writeln!(out, "uart_activity:");
@@ -790,6 +906,38 @@ pub fn format_probe_json(report: &ProbeReport) -> String {
                     "  \"active_channel\": {{\"kind\": \"spi\", \"peripheral\": \"{}\", \"transfers\": {}}},",
                     escape_json(peripheral),
                     transfers
+                );
+            }
+        }
+        Some(ActiveChannel::I2c {
+            peripheral,
+            xfers,
+            addresses,
+            first_insn,
+        }) => {
+            let addr_json = addresses
+                .iter()
+                .map(|addr| format!("\"0x{addr:02x}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Some(banner) = first_printable_banner(&report.uart_activity) {
+                let _ = writeln!(
+                    out,
+                    "  \"active_channel\": {{\"kind\": \"i2c\", \"peripheral\": \"{}\", \"xfers\": {}, \"addresses\": [{}], \"first_insn\": {}, \"uart_banner\": \"{}\"}},",
+                    escape_json(peripheral),
+                    xfers,
+                    addr_json,
+                    first_insn,
+                    escape_json(&preview_ascii(banner))
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  \"active_channel\": {{\"kind\": \"i2c\", \"peripheral\": \"{}\", \"xfers\": {}, \"addresses\": [{}], \"first_insn\": {}}},",
+                    escape_json(peripheral),
+                    xfers,
+                    addr_json,
+                    first_insn
                 );
             }
         }
@@ -1721,5 +1869,164 @@ run:
             let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
             assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "spi");
         }
+    }
+
+    fn synthetic_i2c_address_probe() -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2002_0000);
+        push_u32(&mut img, 0x0800_0009);
+        let pool = 0x40usize;
+        let insn = ldr_pc(&img, 4, pool);
+        push_u16(&mut img, insn); // r4 = I2C controller
+        let insn = ldr_pc(&img, 1, pool + 4);
+        push_u16(&mut img, insn); // r1 = PE|START
+        push_u16(&mut img, 0x6021); // str r1, [r4, #0]
+        push_u16(&mut img, 0x20A0); // movs r0, #0xA0  (7-bit 0x50 write)
+        push_u16(&mut img, 0x6120); // str r0, [r4, #0x10]
+        let insn = ldr_pc(&img, 1, pool + 8);
+        push_u16(&mut img, insn); // r1 = PE|STOP
+        push_u16(&mut img, 0x6021);
+        let insn = ldr_pc(&img, 1, pool + 4);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6021);
+        push_u16(&mut img, 0x20D0); // movs r0, #0xD0  (7-bit 0x68 write)
+        push_u16(&mut img, 0x6120);
+        let insn = ldr_pc(&img, 1, pool + 8);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x6021);
+        push_u16(&mut img, 0xE7FE); // b .
+        while img.len() < pool {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4000_5400); // I2C controller window
+        push_u32(&mut img, 0x0000_0101); // PE|START
+        push_u32(&mut img, 0x0000_0201); // PE|STOP
+        push_u32(&mut img, 0x4002_3800);
+        push_u32(&mut img, 0x4002_3C00);
+        img
+    }
+
+    #[test]
+    fn i2c_address_probe_selects_i2c_and_emits_parseable_yaml() {
+        let fw = synthetic_i2c_address_probe();
+        let opts = ProbeOptions {
+            max_instructions: 4_000_000,
+            ..Default::default()
+        };
+        let report = run_probe(&fw, None, &opts).expect("i2c probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("i2c") {
+            ActiveChannel::I2c {
+                peripheral,
+                xfers,
+                addresses,
+                ..
+            } => {
+                assert_eq!(peripheral, "i2c1");
+                assert!(*xfers >= 2, "{report:?}");
+                assert_eq!(addresses, &vec![0x50, 0x68]);
+            }
+            other => panic!("expected i2c, got {other:?}"),
+        }
+        let text = format_probe_text(&report);
+        assert!(text.contains("active_channel: i2c"), "{text}");
+        let json = format_probe_json(&report);
+        assert!(json.contains("\"kind\": \"i2c\""), "{json}");
+        let yaml = generate_probe_yaml(&report, "i2c-from-probe").expect("yaml");
+        assert!(yaml.contains("kind: i2c"), "{yaml}");
+        assert!(yaml.contains("address: 0x50"), "{yaml}");
+        assert!(yaml.contains("address: 0x68"), "{yaml}");
+        assert!(yaml.contains("mode: i2c"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        let fuzz = parsed.fuzz.as_ref().expect("fuzz");
+        assert_eq!(fuzz.mode, "i2c");
+        assert_eq!(fuzz.bus_max, Some(256));
+        assert!(
+            parsed.devices.iter().any(|dev| dev.kind == "i2c" && dev.address == Some(0x50)),
+            "{yaml}"
+        );
+        assert!(
+            parsed.devices.iter().any(|dev| dev.kind == "i2c" && dev.address == Some(0x68)),
+            "{yaml}"
+        );
+    }
+
+    #[test]
+    fn generated_i2c_probe_yaml_parses_through_config() {
+        let fw = synthetic_i2c_address_probe();
+        let report = run_probe(
+            &fw,
+            None,
+            &ProbeOptions {
+                max_instructions: 4_000_000,
+                ..Default::default()
+            },
+        )
+        .expect("i2c probe");
+        let yaml = generate_probe_yaml(&report, "i2c-yaml").expect("yaml");
+        assert!(
+            yaml.contains("  - {name: i2c_0x50, kind: i2c, peripheral: i2c1, address: 0x50}"),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains("  - {name: i2c_0x68, kind: i2c, peripheral: i2c1, address: 0x68}"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("  mode: i2c"), "{yaml}");
+        assert!(yaml.contains("  peripheral: i2c1"), "{yaml}");
+        assert!(yaml.contains("    name: i2c_0x50"), "{yaml}");
+        assert!(yaml.contains("    max_size: 256"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        let fuzz = parsed.fuzz.as_ref().expect("fuzz");
+        assert_eq!(fuzz.mode, "i2c");
+        assert_eq!(fuzz.peripheral.as_deref(), Some("i2c1"));
+        assert_eq!(fuzz.bus_name.as_deref(), Some("i2c_0x50"));
+        let picked = crate::config::bus_fuzz_device(fuzz, &parsed.devices).expect("bus device");
+        assert_eq!(picked.address, Some(0x50));
+    }
+
+    #[test]
+    fn non_usb_uart_probe_keeps_uart_when_otg_is_modeled() {
+        let fw = synthetic_uart_banner_f4();
+        assert!(
+            !fw.windows(4).any(|bytes| bytes == 0x5000_0000u32.to_le_bytes()),
+            "fixture must not place the USB window in the literal pool"
+        );
+        let inspect = inspect_firmware(&fw, None).expect("inspect");
+        assert!(!inspect.has_usb_otg_fs);
+        let boot_yaml =
+            generate_init_yaml(&inspect, None, "probe", true).expect("probe boot yaml");
+        assert!(boot_yaml.contains("kind: usb_cdc"), "{boot_yaml}");
+        let cfg = parse_config(serde_yaml::from_str(&boot_yaml).unwrap()).expect("parse boot yaml");
+        let mut campaign = Campaign::boot_raw(&cfg, &fw).expect("boot");
+        campaign.enable_i2c_discovery();
+        let _ = campaign.probe_step(250_000, 5_000).expect("probe step");
+        assert!(
+            !campaign.usb_touched(),
+            "untouched USB window must stay idle"
+        );
+
+        let report = run_probe(
+            &fw,
+            None,
+            &ProbeOptions {
+                max_instructions: 2_500_000,
+                ..Default::default()
+            },
+        )
+        .expect("uart probe");
+        assert_eq!(report.status, "ready", "{report:?}");
+        match report.active_channel.as_ref().expect("uart") {
+            ActiveChannel::Uart { peripheral, banner, .. } => {
+                assert_eq!(peripheral, "usart1");
+                assert_eq!(banner, b"OK\n");
+            }
+            other => panic!("expected uart, got {other:?}"),
+        }
+        let yaml = generate_probe_yaml(&report, "uart-without-usb-literal").expect("yaml");
+        assert!(!yaml.contains("usb_cdc"), "{yaml}");
+        assert!(!yaml.contains("kind: usb_cdc"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
     }
 }

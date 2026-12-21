@@ -714,6 +714,38 @@ impl Campaign {
         out
     }
 
+    /// Probe-only: acknowledge every nonzero 7-bit address on modeled I2C buses.
+    pub(crate) fn enable_i2c_discovery(&mut self) {
+        for (_, index) in &self.all_buses {
+            if matches!(self.kinds.get(*index as usize), Some(DevKind::I2c)) {
+                self.eng.set_i2c_ack_all(*index, true);
+            }
+        }
+    }
+
+    /// `(name, xfers, sorted_7bit_addrs)` for each I2C bus that saw an address phase.
+    pub(crate) fn active_i2c(&self) -> Vec<(String, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (name, index) in &self.all_buses {
+            if !matches!(self.kinds.get(*index as usize), Some(DevKind::I2c)) {
+                continue;
+            }
+            let (xfers, seen) = self.eng.i2c_activity(*index);
+            if xfers == 0 {
+                continue;
+            }
+            let mut addresses = Vec::new();
+            for addr in 0..128u8 {
+                if seen & (1u128 << addr) != 0 {
+                    addresses.push(addr);
+                }
+            }
+            out.push((name.clone(), xfers, addresses));
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
     /// Transfer counts from dedicated SPI controllers and USART windows in SPI master mode.
     pub(crate) fn active_spi(&self) -> Vec<(String, u32)> {
         let mut seen = std::collections::BTreeSet::new();
