@@ -475,6 +475,18 @@ pub fn generate_probe_yaml(report: &ProbeReport, name: &str) -> Result<String, S
             yaml.push_str(&entry);
         }
     }
+    if let ActiveChannel::UsbCdc { peripheral, .. } = channel {
+        if !yaml.contains("kind: usb_cdc") {
+            let entry = format!("  - {{name: usb_cdc, kind: usb_cdc, peripheral: {peripheral}}}\n");
+            if let Some(pos) = yaml.find("devices:\n") {
+                yaml.insert_str(pos + "devices:\n".len(), &entry);
+            } else {
+                let _ = writeln!(yaml);
+                let _ = writeln!(yaml, "devices:");
+                yaml.push_str(&entry);
+            }
+        }
+    }
     let _ = writeln!(yaml);
     let _ = writeln!(yaml, "fuzz:");
     match channel {
@@ -1465,6 +1477,47 @@ run:
         let yaml = generate_probe_yaml(&report, "uart-rx-banner").expect("yaml");
         let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
         assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "uart");
+    }
+
+    #[test]
+    fn probe_yaml_emits_usb_cdc_device_when_inspection_missed_usb() {
+        let inspect = InspectReport {
+            format: crate::firmware::FirmwareFormat::RawBin,
+            base: 0x0800_0000,
+            size: 16,
+            segments: vec![(0x0800_0000, 0x0800_0010)],
+            entry: None,
+            vector: None,
+            peripherals: Vec::new(),
+            suggested_chip: Some("stm32f103".to_string()),
+            has_usb_otg_fs: false,
+            has_usb_fs: false,
+        };
+        let report = ProbeReport {
+            inspect,
+            chip: "stm32f103".to_string(),
+            status: "ready".to_string(),
+            total_instructions: 12,
+            wall_ms: 1.0,
+            active_channel: Some(ActiveChannel::UsbCdc {
+                peripheral: "usb".to_string(),
+                ready_insn: 12,
+                banner: Vec::new(),
+            }),
+            uart_activity: Vec::new(),
+            recommended_checkpoint: Some(250_000),
+            recommended_idle: 0,
+            fault_detail: None,
+            fault_pc: None,
+            fallbacks: Vec::new(),
+            hot_pcs: Vec::new(),
+            polled_mmio: Vec::new(),
+        };
+        let yaml = generate_probe_yaml(&report, "usb-from-probe").expect("yaml");
+        assert!(yaml.contains("kind: usb_cdc"), "{yaml}");
+        assert!(yaml.contains("peripheral: usb"), "{yaml}");
+        let parsed = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("parse");
+        assert_eq!(parsed.fuzz.as_ref().unwrap().mode, "usb_cdc");
     }
 
     #[test]
