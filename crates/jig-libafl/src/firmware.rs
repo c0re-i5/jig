@@ -466,6 +466,9 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         }
         off += 2;
     }
+    // Literal pools in Thumb-2 images are often 2-byte aligned, so the RCC
+    // base can sit off a 4-byte boundary even when other windows are counted.
+    let has_5800_rcc = image_has_u32_at_halfword(&loaded.image, 0x5800_0000);
 
     let suggested_chip = guess_chip(
         &counts,
@@ -474,6 +477,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         loaded.base,
         usart_isr,
         elf_cpu_arch(raw),
+        has_5800_rcc,
     );
     let family = chip_family(suggested_chip.as_deref());
     let has_usb_otg_fs = counts.contains_key(&0x5000_0000);
@@ -844,6 +848,18 @@ fn cortex_m0_hint(cpu_arch: Option<u8>, sp: u32) -> bool {
     matches!(cpu_arch, Some(11 | 12)) || (cpu_arch.is_none() && sp != 0 && sp <= 0x2000_4000)
 }
 
+fn image_has_u32_at_halfword(image: &[u8], value: u32) -> bool {
+    let needle = value.to_le_bytes();
+    let mut off = 0usize;
+    while off + 4 <= image.len() {
+        if image[off..off + 4] == needle {
+            return true;
+        }
+        off += 2;
+    }
+    false
+}
+
 fn guess_chip(
     counts: &BTreeMap<u32, usize>,
     vector: Option<&VectorInfo>,
@@ -851,6 +867,7 @@ fn guess_chip(
     image_base: u32,
     usart_isr: bool,
     cpu_arch: Option<u8>,
+    has_5800_rcc: bool,
 ) -> Option<String> {
     let has = |addr: u32| counts.contains_key(&addr);
     let has_window = |start: u32, end: u32| counts.keys().any(|&addr| addr >= start && addr < end);
@@ -1049,7 +1066,7 @@ fn guess_chip(
         l4_score = 0;
         sam3x_score = 0;
     }
-    if stm32_image && has(0x5800_0000) && bus5800 > rival_rcc {
+    if stm32_image && has_5800_rcc && bus5800 > rival_rcc {
         let wb_cues = has(0x5800_0C00) || (has(0x5800_0400) && has(0x5800_0800));
         if has(0x5801_0000) || (has(0x5800_4000) && !wb_cues) {
             return Some("stm32wl".to_string());
@@ -2438,6 +2455,51 @@ mod tests {
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
         assert_ne!(report.suggested_chip.as_deref(), Some("stm32wl"));
         assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+    }
+
+    #[test]
+    fn unaligned_5800_rcc_still_selects_wb_and_wl() {
+        let mut wb = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_0400,
+            0x5800_0800,
+            0x4800_0400,
+            0x4001_3800,
+        ]);
+        wb.extend_from_slice(&[0x00, 0x11]);
+        wb.extend_from_slice(&0x5800_0000u32.to_le_bytes());
+        assert_eq!(wb.len() % 4, 2);
+        let report = inspect_firmware(&wb, None).expect("wb unaligned rcc");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wb"));
+        assert!(!report.peripherals.iter().any(|hit| hit.base == 0x5800_0000));
+
+        let mut wl = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x5800_4000,
+            0x5801_0000,
+            0x4800_0400,
+            0x4001_3800,
+        ]);
+        wl.extend_from_slice(&[0x00, 0x11]);
+        wl.extend_from_slice(&0x5800_0000u32.to_le_bytes());
+        let report = inspect_firmware(&wl, None).expect("wl unaligned rcc");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32wl"));
+
+        let mut f103 = blob_with_words(&[
+            0x2000_C000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_0800,
+            0x4001_3800,
+            0x5800_4000,
+        ]);
+        f103.resize(80 * 1024, 0);
+        let report = inspect_firmware(&f103, None).expect("f103 no rcc");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
+        assert!(!image_has_u32_at_halfword(&f103, 0x5800_0000));
     }
 
     #[test]

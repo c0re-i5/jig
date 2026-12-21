@@ -55,8 +55,10 @@ const EP_TOGGLE: u16 = EP_DTOG_RX | EP_STAT_RX | EP_DTOG_TX | EP_STAT_TX;
 const EP_RW: u16 = EP_TYPE | EP_KIND | EP_EA;
 const EP_RC_W0: u16 = EP_CTR_RX | EP_CTR_TX;
 
+const STAT_DISABLED: u16 = 0;
 const STAT_NAK: u16 = 2;
 const STAT_VALID: u16 = 3;
+const EP_RX_DIS: u16 = STAT_DISABLED << 12;
 
 const GET_DESCRIPTOR: u8 = 6;
 const SET_ADDRESS: u8 = 5;
@@ -406,7 +408,10 @@ impl UsbFs {
     }
 
     fn deliver_setup(&mut self) -> bool {
-        if !self.ep_rx_valid(0) || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0 {
+        // CONTROL SETUP is accepted whenever STAT_RX is not DISABLED.
+        if (self.ep[0] & EP_STAT_RX) == EP_RX_DIS
+            || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0
+        {
             return false;
         }
         let setup = self.setup;
@@ -1306,6 +1311,53 @@ mod tests {
         assert_eq!(next[1], GET_DESCRIPTOR);
         assert_eq!(next[3], 2);
         assert_ne!(rd(&mut usb, ISTR) as u16 & ISTR_DIR, 0);
+    }
+
+    #[test]
+    fn setup_is_accepted_when_ep0_rx_is_nak_after_set_address() {
+        let mut usb = packed();
+        attach(&mut usb);
+        wr(&mut usb, ISTR, 0);
+        arm_ep0(&mut usb);
+        usb.tick(0);
+
+        let first = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(first[1], GET_DESCRIPTOR);
+        handle_setup(&mut usb, false);
+        clear_ctr_rx(&mut usb, 0);
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        usb.tick(0);
+
+        let set_addr = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(set_addr[1], SET_ADDRESS);
+        clear_ctr_rx(&mut usb, 0);
+        set_stat_tx(&mut usb, 0, STAT_VALID);
+        pma_wr16(&mut usb, 2, 0);
+        usb.tick(0);
+
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_TX, 0);
+        usb.tick(0);
+        assert_eq!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+
+        wr(&mut usb, DADDR, 0x87);
+        clear_ctr_tx(&mut usb, 0);
+        // Leave STAT_RX=NAK and STAT_TX=STALL, matching the post-address state
+        // where SETUP must still be accepted on the control endpoint.
+        let cur = rd(&mut usb, 0) as u16;
+        let cur_rx = (cur & EP_STAT_RX) >> 12;
+        let cur_tx = (cur & EP_STAT_TX) >> 4;
+        let mut value = (cur | EP_CTR_RX | EP_CTR_TX) & !EP_TOGGLE;
+        value |= (cur_rx ^ STAT_NAK) << 12;
+        value |= (cur_tx ^ 1) << 4; // STAT_TX = STALL
+        wr(&mut usb, 0, u32::from(value));
+        usb.tick(0);
+
+        assert_eq!(rd(&mut usb, DADDR) as u16, 0x87);
+        assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_TX) >> 4, 1);
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+        let next = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(next[1], GET_DESCRIPTOR);
+        assert_eq!(next[3], 2);
     }
 
     #[test]
