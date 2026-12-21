@@ -129,6 +129,7 @@ pub struct UsbFs {
     saw_cdc: bool,
     comm_if: u8,
     config_value: u8,
+    ep0_mps: usize,
     out_ep: Option<u8>,
     out_mps: u16,
     in_ep: Option<u8>,
@@ -171,6 +172,7 @@ impl UsbFs {
             saw_cdc: false,
             comm_if: 0,
             config_value: 1,
+            ep0_mps: 64,
             out_ep: None,
             out_mps: 64,
             in_ep: None,
@@ -215,7 +217,7 @@ impl UsbFs {
             return false;
         }
         self.bulk_q.extend(bytes);
-        self.poll();
+        self.poll(true);
         true
     }
 
@@ -231,7 +233,7 @@ impl UsbFs {
     pub fn tick(&mut self, us: u64) {
         self.now_us = self.now_us.saturating_add(us);
         self.fnr = self.fnr.wrapping_add((us / 1000) as u16) & 0x7FF;
-        self.poll();
+        self.poll(true);
     }
 
     pub fn advance_us(&mut self, us: u64) {
@@ -276,7 +278,7 @@ impl UsbFs {
         let word = aligned(offset, size, USB_FS_WINDOW)?;
         let full = self.read_reg(word);
         let value = extract(full, offset, size, word);
-        self.poll();
+        self.poll(false);
         Some(value)
     }
 
@@ -284,7 +286,7 @@ impl UsbFs {
         if offset >= USB_FS_WINDOW {
             let ok = self.pma_write(offset - USB_FS_WINDOW, size, value);
             if ok {
-                self.poll();
+                self.poll(false);
             }
             return ok;
         }
@@ -297,7 +299,7 @@ impl UsbFs {
         let old = u32::from(self.peek_reg(word));
         let merged = insert(old, offset, size, word, value);
         self.write_reg(word, merged);
-        self.poll();
+        self.poll(false);
         true
     }
 
@@ -317,16 +319,16 @@ impl UsbFs {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, allow_nak_setup: bool) {
         for _ in 0..24 {
-            if !self.progress() {
+            if !self.progress(allow_nak_setup) {
                 break;
             }
         }
         self.refresh_ctr();
     }
 
-    fn progress(&mut self) -> bool {
+    fn progress(&mut self, allow_nak_setup: bool) -> bool {
         match self.link {
             Link::Wait => {
                 if !self.attached() {
@@ -350,7 +352,7 @@ impl UsbFs {
                 self.begin_enum();
                 true
             }
-            Link::Enum => self.enum_progress(),
+            Link::Enum => self.enum_progress(allow_nak_setup),
             Link::Run => self.run_progress(),
         }
     }
@@ -361,6 +363,7 @@ impl UsbFs {
         self.istr |= ISTR_RESET;
         self.link = Link::Reset;
         self.ready = false;
+        self.ep0_mps = 64;
         self.ctrl = Ctrl::Idle;
         self.current = None;
         self.steps.clear();
@@ -368,6 +371,7 @@ impl UsbFs {
 
     fn begin_enum(&mut self) {
         self.link = Link::Enum;
+        self.ep0_mps = 64;
         self.steps.clear();
         self.steps.push_back(Step::DevDesc(64));
         self.steps.push_back(Step::SetAddr);
@@ -377,10 +381,10 @@ impl UsbFs {
         self.current = None;
     }
 
-    fn enum_progress(&mut self) -> bool {
+    fn enum_progress(&mut self, allow_nak_setup: bool) -> bool {
         match self.ctrl {
-            Ctrl::Idle => self.start_step(),
-            Ctrl::Setup => self.deliver_setup(),
+            Ctrl::Idle => self.start_step(allow_nak_setup),
+            Ctrl::Setup => self.deliver_setup(allow_nak_setup),
             Ctrl::DataIn { .. } => self.take_ep0_in(),
             Ctrl::DataOut { .. } => self.deliver_ep0_out(),
             Ctrl::StatusIn => self.take_ep0_in(),
@@ -395,7 +399,7 @@ impl UsbFs {
         self.deliver_bulk_out()
     }
 
-    fn start_step(&mut self) -> bool {
+    fn start_step(&mut self, allow_nak_setup: bool) -> bool {
         let Some(step) = self.steps.pop_front() else {
             self.finish_enum();
             return true;
@@ -404,14 +408,19 @@ impl UsbFs {
         self.setup = packet_for(step, self.config_value, self.comm_if);
         self.in_data.clear();
         self.ctrl = Ctrl::Setup;
-        self.deliver_setup()
+        self.deliver_setup(allow_nak_setup)
     }
 
-    fn deliver_setup(&mut self) -> bool {
-        // CONTROL SETUP is accepted whenever STAT_RX is not DISABLED.
-        if (self.ep[0] & EP_STAT_RX) == EP_RX_DIS
-            || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0
-        {
+    fn deliver_setup(&mut self, allow_nak_setup: bool) -> bool {
+        // Register reads/writes only deliver SETUP after STAT_RX is VALID so
+        // firmware can finish re-arming COUNT_RX. A later tick may deliver
+        // SETUP while STAT_RX is still NAK.
+        let rx_ready = if allow_nak_setup {
+            (self.ep[0] & EP_STAT_RX) != EP_RX_DIS
+        } else {
+            self.ep_rx_valid(0)
+        };
+        if !rx_ready || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0 {
             return false;
         }
         let setup = self.setup;
@@ -453,7 +462,7 @@ impl UsbFs {
                 // A short packet, or enough bytes for the request, ends the
                 // control IN stage. COUNT_TX is the packet length, not the
                 // endpoint max packet size.
-                if data.len() < 64 || self.in_data.len() >= left as usize {
+                if data.len() < self.ep0_mps || self.in_data.len() >= left as usize {
                     self.ctrl = Ctrl::StatusOut;
                 }
                 true
@@ -507,7 +516,11 @@ impl UsbFs {
 
     fn on_step_done(&mut self, step: Step, data: &[u8]) {
         match step {
-            Step::DevDesc(_) => {}
+            Step::DevDesc(_) => {
+                if data.len() >= 8 && data[7] > 0 {
+                    self.ep0_mps = usize::from(data[7]);
+                }
+            }
             Step::CfgDesc(len) => {
                 let total = if data.len() >= 4 {
                     u16::from_le_bytes([data[2], data[3]])
@@ -1463,6 +1476,130 @@ mod tests {
         assert!(usb.out_ep.is_none());
         assert!(!usb.ready());
         assert!(!usb.push_out(b"x"));
+    }
+
+    fn device_desc_mps(mps: u8) -> Vec<u8> {
+        let mut d = device_desc();
+        d[7] = mps;
+        d
+    }
+
+    fn config_desc_long() -> Vec<u8> {
+        let mut d = vec![
+            9, 2, 0, 0, 1, 1, 0, 0x80, 50, // config, length patched below
+            9, 4, 0, 0, 2, 0xFF, 0, 0, 0, // interface with two endpoints
+            7, 5, 0x81, 0x02, 64, 0, 0, // bulk in
+            7, 5, 0x02, 0x02, 64, 0, 0, // bulk out
+            9, 4, 1, 0, 0, 0xFF, 0, 0, 0, // extra interface so total > 32
+        ];
+        let total = d.len() as u16;
+        d[2] = total as u8;
+        d[3] = (total >> 8) as u8;
+        d
+    }
+
+    fn reply_in_mps(usb: &mut UsbFs, data: &[u8], mps: usize) {
+        let mut offset = 0usize;
+        loop {
+            let end = (offset + mps).min(data.len());
+            let chunk = &data[offset..end];
+            pma_write_bytes(usb, 0x40, chunk);
+            pma_wr16(usb, 2, chunk.len() as u16);
+            clear_ctr_rx(usb, 0);
+            set_stat_tx(usb, 0, STAT_VALID);
+            usb.tick(0);
+            clear_ctr_tx(usb, 0);
+            offset = end;
+            if chunk.len() < mps || offset >= data.len() {
+                set_stat_rx(usb, 0, STAT_VALID);
+                usb.tick(0);
+                clear_ctr_rx(usb, 0);
+                set_stat_rx(usb, 0, STAT_VALID);
+                usb.tick(0);
+                break;
+            }
+        }
+    }
+
+    fn advance_to_cfg_short(usb: &mut UsbFs, mps: u8) {
+        attach(usb);
+        wr(usb, ISTR, 0);
+        arm_ep0(usb);
+        usb.tick(0);
+        let first = pma_read_bytes(usb, 0x80, 8);
+        assert_eq!(first[1], GET_DESCRIPTOR);
+        reply_in_mps(usb, &device_desc_mps(mps), usize::from(mps));
+        let set_addr = pma_read_bytes(usb, 0x80, 8);
+        assert_eq!(set_addr[1], SET_ADDRESS);
+        ack_out(usb);
+        let cfg = pma_read_bytes(usb, 0x80, 8);
+        assert_eq!(cfg[1], GET_DESCRIPTOR);
+        assert_eq!(cfg[3], 2);
+        assert_eq!(u16::from_le_bytes([cfg[6], cfg[7]]), 9);
+    }
+
+    #[test]
+    fn ep0_mps_32_collects_a_multi_packet_configuration_descriptor() {
+        let mut usb = packed();
+        advance_to_cfg_short(&mut usb, 32);
+        let cfg = config_desc_long();
+        assert!(cfg.len() > 32);
+        reply_in_mps(&mut usb, &cfg[..9], 32);
+        let full = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(full[1], GET_DESCRIPTOR);
+        assert_eq!(u16::from_le_bytes([full[6], full[7]]), cfg.len() as u16);
+        reply_in_mps(&mut usb, &cfg, 32);
+        ack_out(&mut usb);
+        assert_eq!(usb.out_ep, Some(2));
+        assert!(usb.ready());
+    }
+
+    fn finish_in_data_until_status_out(usb: &mut UsbFs, data: &[u8]) {
+        pma_write_bytes(usb, 0x40, data);
+        pma_wr16(usb, 2, data.len() as u16);
+        clear_ctr_rx(usb, 0);
+        set_stat_tx(usb, 0, STAT_VALID);
+        usb.tick(0);
+        clear_ctr_tx(usb, 0);
+        set_stat_rx(usb, 0, STAT_VALID);
+        usb.tick(0);
+    }
+
+    #[test]
+    fn status_out_rearm_keeps_count_rx_when_setup_waits_for_valid() {
+        let mut usb = packed();
+        advance_to_cfg_short(&mut usb, 64);
+        let cfg = config_desc(false);
+        finish_in_data_until_status_out(&mut usb, &cfg[..9]);
+        assert_ne!(usb.ep[0] & EP_CTR_RX, 0);
+        clear_ctr_rx(&mut usb, 0);
+        assert_eq!((usb.ep[0] & EP_STAT_RX) >> 12, STAT_NAK);
+        pma_wr16(&mut usb, 6, 0x8400);
+        assert_eq!(pma_rd16(&mut usb, 6), 0x8400);
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        usb.tick(0);
+
+        assert_eq!(pma_rd16(&mut usb, 6) & 0x3FF, 8);
+        let next = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(next[1], GET_DESCRIPTOR);
+        assert_eq!(next[3], 2);
+        assert_eq!(u16::from_le_bytes([next[6], next[7]]), cfg.len() as u16);
+    }
+
+    #[test]
+    fn tick_delivers_setup_while_stat_rx_stays_nak() {
+        let mut usb = packed();
+        advance_to_cfg_short(&mut usb, 64);
+        let cfg = config_desc(false);
+        finish_in_data_until_status_out(&mut usb, &cfg[..9]);
+        clear_ctr_rx(&mut usb, 0);
+        assert_eq!((usb.ep[0] & EP_STAT_RX) >> 12, STAT_NAK);
+        usb.tick(0);
+
+        assert_ne!(usb.ep[0] & EP_CTR_RX, 0);
+        let next = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(next[1], GET_DESCRIPTOR);
+        assert_eq!(u16::from_le_bytes([next[6], next[7]]), cfg.len() as u16);
     }
 
     #[test]
