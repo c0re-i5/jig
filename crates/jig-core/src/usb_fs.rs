@@ -194,7 +194,7 @@ impl UsbFs {
     }
 
     pub fn ready(&self) -> bool {
-        self.ready
+        self.ready && self.out_ep.is_some()
     }
 
     /// Firmware has written the connect registers. A mapped window alone is not enough.
@@ -419,7 +419,10 @@ impl UsbFs {
             return false;
         }
         self.ep[0] |= EP_SETUP | EP_CTR_RX;
+        // A SETUP token NAKs both directions so a stale IN buffer cannot
+        // complete before firmware services CTR_RX and reloads COUNT_TX.
         self.set_stat_rx(0, STAT_NAK);
+        self.set_stat_tx(0, STAT_NAK);
         self.note_ctr(0, true);
         let len = u16::from_le_bytes([setup[6], setup[7]]);
         let dir_in = setup[0] & 0x80 != 0;
@@ -539,13 +542,7 @@ impl UsbFs {
     }
 
     fn finish_enum(&mut self) {
-        self.ready = self.out_ep.is_some() || self.saw_cdc;
-        if self.out_ep.is_none() {
-            // Configuration with no OUT endpoint still counts as enumerated
-            // once SET_CONFIGURATION completed; payload injection then fails
-            // closed until an OUT endpoint exists.
-            self.ready = true;
-        }
+        self.ready = self.out_ep.is_some();
         self.link = Link::Run;
     }
 
@@ -1013,7 +1010,8 @@ mod tests {
         let toggle = cur ^ want;
         let mut value = rd(usb, ep * 4) as u16;
         value |= EP_CTR_RX | EP_CTR_TX;
-        value = (value & !EP_STAT_RX) | (toggle << 12);
+        value &= !EP_TOGGLE;
+        value |= toggle << 12;
         wr(usb, ep * 4, u32::from(value));
     }
 
@@ -1022,7 +1020,8 @@ mod tests {
         let toggle = cur ^ want;
         let mut value = rd(usb, ep * 4) as u16;
         value |= EP_CTR_RX | EP_CTR_TX;
-        value = (value & !EP_STAT_TX) | (toggle << 4);
+        value &= !EP_TOGGLE;
+        value |= toggle << 4;
         wr(usb, ep * 4, u32::from(value));
     }
 
@@ -1340,24 +1339,130 @@ mod tests {
         assert_eq!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
 
         wr(&mut usb, DADDR, 0x87);
-        clear_ctr_tx(&mut usb, 0);
-        // Leave STAT_RX=NAK and STAT_TX=STALL, matching the post-address state
-        // where SETUP must still be accepted on the control endpoint.
-        let cur = rd(&mut usb, 0) as u16;
+        // Program STALL/NAK while CTR_TX is still set so the next SETUP cannot
+        // land until firmware clears the IN completion.
+        let cur = usb.ep[0];
         let cur_rx = (cur & EP_STAT_RX) >> 12;
         let cur_tx = (cur & EP_STAT_TX) >> 4;
         let mut value = (cur | EP_CTR_RX | EP_CTR_TX) & !EP_TOGGLE;
         value |= (cur_rx ^ STAT_NAK) << 12;
         value |= (cur_tx ^ 1) << 4; // STAT_TX = STALL
         wr(&mut usb, 0, u32::from(value));
+        clear_ctr_tx(&mut usb, 0);
         usb.tick(0);
 
         assert_eq!(rd(&mut usb, DADDR) as u16, 0x87);
-        assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_TX) >> 4, 1);
+        assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_TX) >> 4, STAT_NAK);
         assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
         let next = pma_read_bytes(&mut usb, 0x80, 8);
         assert_eq!(next[1], GET_DESCRIPTOR);
         assert_eq!(next[3], 2);
+    }
+
+    #[test]
+    fn setup_naks_stale_ep0_tx_until_firmware_reloads_count() {
+        for stale_count in [0u16, 9] {
+            let mut usb = packed();
+            attach(&mut usb);
+            wr(&mut usb, ISTR, 0);
+            arm_ep0(&mut usb);
+            usb.tick(0);
+
+            let first = pma_read_bytes(&mut usb, 0x80, 8);
+            assert_eq!(first[1], GET_DESCRIPTOR);
+            handle_setup(&mut usb, false);
+            clear_ctr_rx(&mut usb, 0);
+            set_stat_rx(&mut usb, 0, STAT_VALID);
+            usb.tick(0);
+
+            let set_addr = pma_read_bytes(&mut usb, 0x80, 8);
+            assert_eq!(set_addr[1], SET_ADDRESS);
+            clear_ctr_rx(&mut usb, 0);
+            set_stat_tx(&mut usb, 0, STAT_VALID);
+            pma_wr16(&mut usb, 2, 0);
+            usb.tick(0);
+            wr(&mut usb, DADDR, 0x87);
+            pma_wr16(&mut usb, 2, stale_count);
+            set_stat_tx(&mut usb, 0, STAT_VALID);
+            clear_ctr_tx(&mut usb, 0);
+            set_stat_rx(&mut usb, 0, STAT_NAK);
+            usb.tick(0);
+
+            let cfg = pma_read_bytes(&mut usb, 0x80, 8);
+            assert_eq!(cfg[1], GET_DESCRIPTOR);
+            assert_eq!(cfg[3], 2);
+            assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+            assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_TX) >> 4, STAT_NAK);
+            usb.tick(0);
+            assert_eq!(
+                rd(&mut usb, 0) as u16 & EP_CTR_TX,
+                0,
+                "stale IN must wait while CTR_RX is set"
+            );
+
+            clear_ctr_rx(&mut usb, 0);
+            usb.tick(0);
+            assert_eq!(
+                rd(&mut usb, 0) as u16 & EP_CTR_TX,
+                0,
+                "stale IN must wait until firmware reloads COUNT_TX"
+            );
+
+            let desc = config_desc(false);
+            let n = desc.len().min(9);
+            pma_write_bytes(&mut usb, 0x40, &desc[..n]);
+            pma_wr16(&mut usb, 2, n as u16);
+            set_stat_tx(&mut usb, 0, STAT_VALID);
+            usb.tick(0);
+            assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_TX, 0);
+        }
+    }
+
+    fn config_desc_in_only() -> Vec<u8> {
+        let mut d = vec![
+            9, 2, 9 + 9 + 7, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 0xFF, 0, 0, 0, 7, 5, 0x81, 0x02,
+            64, 0, 0,
+        ];
+        let total = d.len() as u16;
+        d[2] = total as u8;
+        d[3] = (total >> 8) as u8;
+        d
+    }
+
+    #[test]
+    fn finish_enum_stays_unready_without_a_bulk_out_endpoint() {
+        let mut usb = packed();
+        attach(&mut usb);
+        wr(&mut usb, ISTR, 0);
+        arm_ep0(&mut usb);
+        usb.tick(0);
+        for _ in 0..16 {
+            if usb.link == Link::Run {
+                break;
+            }
+            if rd(&mut usb, ISTR) & u32::from(ISTR_CTR) != 0 {
+                let setup = pma_read_bytes(&mut usb, 0x80, 8);
+                match setup[1] {
+                    GET_DESCRIPTOR => {
+                        let data = if setup[3] == 1 {
+                            device_desc()
+                        } else {
+                            config_desc_in_only()
+                        };
+                        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+                        let n = data.len().min(length);
+                        reply_in(&mut usb, &data[..n]);
+                    }
+                    _ => ack_out(&mut usb),
+                }
+            } else {
+                usb.tick(1);
+            }
+        }
+        assert_eq!(usb.link, Link::Run);
+        assert!(usb.out_ep.is_none());
+        assert!(!usb.ready());
+        assert!(!usb.push_out(b"x"));
     }
 
     #[test]
