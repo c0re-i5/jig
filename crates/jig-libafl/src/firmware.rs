@@ -1635,7 +1635,7 @@ pub fn generate_init_yaml(
             out,
             "  - {{name: usb_cdc, kind: usb_cdc, peripheral: otg_fs}}"
         );
-    } else if report.has_usb_fs && (include_usb_cdc || report.has_usb_fs) {
+    } else if report.has_usb_fs {
         let _ = writeln!(out);
         let _ = writeln!(out, "devices:");
         let _ = writeln!(
