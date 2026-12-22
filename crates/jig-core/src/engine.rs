@@ -780,7 +780,7 @@ pub struct Engine {
     pub soft_resets_used: u32,
     soft_reset_pending: bool,
     flash_pending_erase: Option<(u32, u32)>,
-    flash_skip_erase_pc: Option<u32>,
+    flash_skip_erase: Option<(u32, u32, u32)>,
     counter_poll_addr: u32,
     counter_polls: u32,
     /// When false, `install_dirty` succeeds without adding the write hook.
@@ -949,7 +949,7 @@ impl Engine {
             soft_resets_used: 0,
             soft_reset_pending: false,
             flash_pending_erase: None,
-            flash_skip_erase_pc: None,
+            flash_skip_erase: None,
             counter_poll_addr: 0,
             counter_polls: 0,
             dirty_hook: true,
@@ -1332,7 +1332,15 @@ impl Engine {
         self.flash_open_page = None;
         self.flash_close_pending = false;
         self.flash_pending_erase = None;
-        self.flash_skip_erase_pc = None;
+        self.flash_skip_erase = None;
+    }
+
+    /// Boot-alias address for a main-flash location, when the bank sits at `0x08000000`.
+    pub fn flash_alias_addr(&self, addr: u32) -> Option<u32> {
+        if self.flash_base != 0x0800_0000 || !self.in_flash_window(u64::from(addr)) {
+            return None;
+        }
+        Some(addr - self.flash_base)
     }
 
     /// True if address lies strictly inside the registered flash bank (never 0x0).
@@ -1461,7 +1469,7 @@ impl Engine {
         self.defer = false;
         self.disarm_step();
         self.flash_pending_erase = None;
-        self.flash_skip_erase_pc = None;
+        self.flash_skip_erase = None;
         self.flash_open_page = None;
         self.flash_close_pending = false;
         self.stacks_need_align = true;
@@ -6015,10 +6023,10 @@ impl Engine {
                 if is_flash {
                     if let Some((ebase, esize)) = erase {
                         let pc = self.reg_read(self.reg_pc).unwrap_or(0) as u32 & !1;
-                        if self.flash_skip_erase_pc == Some(pc) {
-                            self.flash_skip_erase_pc = None;
+                        if self.flash_skip_erase == Some((pc, ebase, esize)) {
+                            self.flash_skip_erase = None;
                         } else {
-                            self.flash_skip_erase_pc = Some(pc);
+                            self.flash_skip_erase = Some((pc, ebase, esize));
                             self.flash_pending_erase = Some((ebase, esize));
                             if self.uc != 0 && self.emu_stop != 0 {
                                 self.emu_stop();

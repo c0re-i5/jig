@@ -265,10 +265,12 @@ impl UsbFs {
             return false;
         }
         if self.mux {
-            return self.push_mux(bytes);
+            self.push_mux(bytes);
+            return true;
         }
         if self.ep0_fuzz && self.out_ep.is_none() {
-            return self.push_ep0(bytes);
+            self.push_ep0(bytes);
+            return true;
         }
         if self.out_ep.is_none() {
             return false;
@@ -728,43 +730,49 @@ impl UsbFs {
             .max(1)
     }
 
-    fn push_mux(&mut self, bytes: &[u8]) -> bool {
-        let Some((&sel, rest)) = bytes.split_first() else {
-            return true;
-        };
-        if sel == 0 {
-            return self.push_ep0(rest);
-        }
-        let ep = if (1..EP_COUNT as u8).contains(&sel) {
-            sel
-        } else {
-            match self.out_ep {
-                Some(ep) => ep,
-                None => return false,
-            }
-        };
-        if !self.out_pipes[..self.out_count as usize]
+    fn discovered_out(&self, ep: u8) -> bool {
+        self.out_pipes[..self.out_count as usize]
             .iter()
             .any(|(num, _)| *num == ep)
-        {
-            return false;
+    }
+
+    fn map_mux_ep(&self, sel: u8) -> Option<u8> {
+        if self.discovered_out(sel) {
+            return Some(sel);
         }
+        if self.out_count == 0 {
+            return self.out_ep;
+        }
+        let index = (sel as usize) % (self.out_count as usize);
+        Some(self.out_pipes[index].0)
+    }
+
+    fn push_mux(&mut self, bytes: &[u8]) {
+        let Some((&sel, rest)) = bytes.split_first() else {
+            return;
+        };
+        if sel == 0 {
+            self.push_ep0(rest);
+            return;
+        }
+        let Some(ep) = self.map_mux_ep(sel) else {
+            return;
+        };
         self.route_ep = Some(ep);
         self.route_mps = self.pipe_mps(ep);
         self.bulk_q.extend(rest);
         self.poll(true);
-        true
     }
 
-    fn push_ep0(&mut self, bytes: &[u8]) -> bool {
+    fn push_ep0(&mut self, bytes: &[u8]) {
         if !self.ep0_fuzz || bytes.len() < 8 || self.ctrl != Ctrl::Idle {
-            return false;
+            return;
         }
         let mut setup = [0u8; 8];
         setup.copy_from_slice(&bytes[..8]);
         let kind = setup[0] & REQ_TYPE_MASK;
         if kind != REQ_TYPE_CLASS && kind != REQ_TYPE_VENDOR {
-            return false;
+            return;
         }
         let len = u16::from_le_bytes([setup[6], setup[7]]);
         let dir_in = setup[0] & 0x80 != 0;
@@ -782,7 +790,6 @@ impl UsbFs {
         self.in_data.clear();
         self.ctrl = Ctrl::Setup;
         self.poll(true);
-        true
     }
 
     fn take_data_in(&mut self) -> bool {
@@ -1963,10 +1970,75 @@ mod tests {
         handle_class_setup(&mut usb);
         assert_eq!(usb.drain_in(), vec![0xA5, 0xA5]);
 
-        // Standard requests stay on the enumeration path.
+        // Standard requests stay on the enumeration path and do not abort.
         set_stat_rx(&mut usb, 0, STAT_VALID);
         let mut standard = vec![0u8];
         standard.extend_from_slice(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
-        assert!(!usb.push_out(&standard));
+        assert!(usb.push_out(&standard));
+        assert_eq!(usb.ctrl, Ctrl::Idle);
+    }
+
+    fn composite_eps_1_2_4() -> Vec<u8> {
+        let mut d = vec![
+            9, 2, 0, 0, 3, 1, 0, 0x80, 50, // config
+            9, 4, 0, 0, 1, 0xFF, 0, 0, 0, // interface 0
+            7, 5, 0x01, 0x02, 64, 0, 0, // bulk out 1
+            9, 4, 1, 0, 1, 0xFF, 0, 0, 0, // interface 1
+            7, 5, 0x02, 0x02, 64, 0, 0, // bulk out 2
+            9, 4, 2, 0, 1, 0xFF, 0, 0, 0, // interface 2
+            7, 5, 0x04, 0x02, 64, 0, 0, // bulk out 4
+        ];
+        let total = d.len() as u16;
+        d[2] = total as u8;
+        d[3] = (total >> 8) as u8;
+        d
+    }
+
+    #[test]
+    fn mux_and_ep0_drop_short_unknown_and_unready_inputs_without_failing() {
+        let mut usb = packed();
+        usb.configure(None, true, true);
+        enumerate_desc(&mut usb, &composite_eps_1_2_4());
+        assert!(usb.ready());
+
+        assert!(usb.push_out(&[]));
+        assert!(usb.push_out(&[0x00]));
+        assert!(usb.push_out(&[0x00, 0x01, 0x02]));
+        assert!(usb.push_out(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a]));
+        assert!(usb.push_out(&[0xFF]));
+        assert!(usb.push_out(&[0x05, 0xAA]));
+        // Endpoint 2 is discovered but STAT_RX is still NAK.
+        assert!(usb.push_out(&[0x02, b'z']));
+        usb.tick(0);
+        assert!(usb.ready());
+    }
+
+    #[test]
+    fn mux_routes_composite_bulk_out_endpoints_1_2_and_4() {
+        let mut usb = packed();
+        usb.configure(None, true, true);
+        enumerate_desc(&mut usb, &composite_eps_1_2_4());
+        let found: Vec<u8> = usb.out_endpoints().collect();
+        assert_eq!(found, vec![1, 2, 4]);
+
+        arm_out(&mut usb, 1, 0xC0, 64);
+        arm_out(&mut usb, 2, 0x100, 64);
+        arm_out(&mut usb, 4, 0x140, 64);
+
+        assert!(usb.push_out(&[1, b'a', b'1']));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0xC0, 2), b"a1");
+        clear_ctr_rx(&mut usb, 1);
+
+        assert!(usb.push_out(&[2, b'b', b'2']));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0x100, 2), b"b2");
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_EP_ID, 2);
+        clear_ctr_rx(&mut usb, 2);
+
+        assert!(usb.push_out(&[4, b'c', b'4']));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0x140, 2), b"c4");
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_EP_ID, 4);
     }
 }

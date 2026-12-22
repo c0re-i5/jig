@@ -67,6 +67,9 @@ struct Host {
     slow: u64,
     read_default: u32,
     action_log: bool,
+    flash_alias_size: u32,
+    flash_alias_pending: Vec<(u32, u8, [u8; 8])>,
+    flash_alias_replay: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -385,12 +388,21 @@ impl Campaign {
         let mut eng = Box::new(Engine::new());
         eng.set_install_dirty(install_dirty);
         let gate = StepGate::reserve()?;
+        let flash_alias_size = config
+            .memory
+            .iter()
+            .find(|region| region.name == "flash_alias")
+            .map(|region| region.size)
+            .unwrap_or(0);
         let mut host = Box::new(Host {
+            flash_alias_size,
             eng: std::ptr::null_mut(),
             fallbacks: Vec::new(),
             slow: 0,
             read_default: config.unmapped.read_default,
             action_log: config.unmapped.action == "log",
+            flash_alias_pending: Vec::new(),
+            flash_alias_replay: false,
         });
         host.eng = eng.as_mut() as *mut Engine;
         let host_ptr = host.as_mut() as *mut Host;
@@ -495,6 +507,19 @@ impl Campaign {
         ) {
             unsafe { uc_close(uc) };
             return Err("uc_hook_add rejected the protection hook".to_string());
+        }
+        if flash_alias_size > 0 {
+            let flash_end = u64::from(flash.base) + u64::from(flash.size) - 1;
+            if !eng.install_hook_user(
+                unicorn_ffi::UC_HOOK_MEM_WRITE,
+                on_flash_write as *mut c_void,
+                host_ptr as *mut c_void,
+                u64::from(flash.base),
+                flash_end,
+            ) {
+                unsafe { uc_close(uc) };
+                return Err("uc_hook_add rejected the flash alias hook".to_string());
+            }
         }
         let fuzz = config.fuzz.as_ref();
         let (exec_max, exec_timeout_ms, exec_idle, hang_on_limit, uart_max, crash_pcs) = match fuzz
@@ -1120,7 +1145,9 @@ impl Campaign {
         }
         if let Some(index) = self.usb {
             let framed = frame_usb(input, self.usb_max, self.usb_newline);
-            if !self.eng.usb_cdc_push_out(index as usize, &framed) {
+            if !self.eng.usb_cdc_push_out(index as usize, &framed)
+                && !self.eng.usb_cdc_ready(index as usize)
+            {
                 return Err(format!(
                     "usb cdc on {} rejected the input; the host is not ready",
                     self.usb_name
@@ -1214,7 +1241,9 @@ impl Campaign {
         }
         if let Some(index) = self.usb {
             let framed = frame_usb(input, self.usb_max, self.usb_newline);
-            if !self.eng.usb_cdc_push_out(index as usize, &framed) {
+            if !self.eng.usb_cdc_push_out(index as usize, &framed)
+                && !self.eng.usb_cdc_ready(index as usize)
+            {
                 return Err(format!(
                     "usb cdc on {} rejected the input; the host is not ready",
                     self.usb_name
@@ -1394,6 +1423,13 @@ impl Campaign {
         unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb()) };
     }
 
+    fn flush_flash_alias(&mut self) -> Result<(), String> {
+        for (alias, size, buf) in self.host.flash_alias_pending.drain(..) {
+            write_mem(self.uc, alias, &buf[..size as usize])?;
+        }
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         max_instructions: u64,
@@ -1517,10 +1553,29 @@ impl Campaign {
             if let Some((ebase, esize)) = self.eng.take_flash_erase() {
                 let ff = vec![0xFFu8; esize as usize];
                 write_mem(self.uc, ebase, &ff)?;
+                if self.host.flash_alias_size > 0 {
+                    mirror_flash_bytes(self.uc, ebase, &ff)?;
+                }
                 unsafe {
                     unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
                 }
                 self.eng.note_flash_eop();
+                flash_resumed = true;
+            }
+            if !self.host.flash_alias_pending.is_empty() {
+                self.flush_flash_alias()?;
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                self.host.flash_alias_replay = true;
+                let replay = unsafe {
+                    uc_emu_start(self.uc, u64::from(pc & !1) | 1, 0, 0, 2)
+                };
+                self.host.flash_alias_replay = false;
+                self.flush_flash_alias()?;
+                if replay != unicorn_ffi::UC_ERR_OK {
+                    status = replay;
+                } else {
+                    status = unicorn_ffi::UC_ERR_OK;
+                }
                 flash_resumed = true;
             }
             if let Some(page) = self.eng.flash_open_page.take() {
@@ -2435,6 +2490,16 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
     Ok(())
 }
 
+fn mirror_flash_bytes(uc: *mut c_void, addr: u32, bytes: &[u8]) -> Result<(), String> {
+    if addr < 0x0800_0000 || bytes.is_empty() {
+        return Ok(());
+    }
+    let alias = addr - 0x0800_0000;
+    // The boot alias is optional. A missing window is not an erase failure.
+    let _ = write_mem(uc, alias, bytes);
+    Ok(())
+}
+
 fn fill_erased_flash(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
     let Some(flash) = config.memory.iter().find(|region| region.name == "flash") else {
         return Ok(());
@@ -3253,6 +3318,42 @@ extern "C" fn on_intr(_uc: *mut c_void, intno: u32, user: *mut c_void) {
     unsafe { (*(user as *mut Engine)).on_unicorn_intr(intno) };
 }
 
+extern "C" fn on_flash_write(
+    uc: *mut c_void,
+    _access: i32,
+    address: u64,
+    size: i32,
+    value: i64,
+    user: *mut c_void,
+) {
+    if user.is_null() || size <= 0 || size > 8 {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if host.flash_alias_size == 0 || host.eng.is_null() {
+        return;
+    }
+    let eng = unsafe { &*host.eng };
+    let Some(alias) = eng.flash_alias_addr(address as u32) else {
+        return;
+    };
+    if alias.saturating_add(size as u32) > host.flash_alias_size {
+        return;
+    }
+    let mut buf = [0u8; 8];
+    let n = size as usize;
+    buf[..n].copy_from_slice(&(value as u64).to_le_bytes()[..n]);
+    if host.flash_alias_pending.len() < 32 {
+        host.flash_alias_pending.push((alias, size as u8, buf));
+    }
+    if host.flash_alias_replay {
+        return;
+    }
+    unsafe {
+        unicorn_ffi::uc_emu_stop(uc);
+    }
+}
+
 extern "C" fn on_mem_fault(
     uc: *mut c_void,
     kind: i32,
@@ -3799,6 +3900,77 @@ run:
         assert_eq!(page_tail, vec![0xFF; 4]);
         let next_page = campaign.read_bytes(0x0800_4800, 4).expect("next");
         assert_eq!(next_page, vec![0xFF; 4]);
+        let alias = campaign.read_bytes(0x0000_4000, 8).expect("alias");
+        assert_eq!(alias, want);
+    }
+
+    #[test]
+    fn l4_flash_two_word_program_and_consecutive_page_erases_persist() {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2000_5000);
+        push_u32(&mut img, 0x0800_0009);
+        let insn = ldr_pc(&img, 4, 0x60);
+        push_u16(&mut img, insn); // r4 = FLASH
+        let insn = ldr_pc(&img, 1, 0x64);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // KEY1
+        let insn = ldr_pc(&img, 1, 0x68);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // KEY2
+        let insn = ldr_pc(&img, 1, 0x6C);
+        push_u16(&mut img, insn); // erase page 8
+        push_u16(&mut img, 0x6161);
+        let insn = ldr_pc(&img, 1, 0x70);
+        push_u16(&mut img, insn); // erase page 9
+        push_u16(&mut img, 0x6161);
+        push_u16(&mut img, 0x2101); // PG
+        push_u16(&mut img, 0x6161);
+        let insn = ldr_pc(&img, 2, 0x74);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
+        let insn = ldr_pc(&img, 0, 0x78);
+        push_u16(&mut img, insn); // low
+        let insn = ldr_pc(&img, 1, 0x7C);
+        push_u16(&mut img, insn); // high
+        push_u16(&mut img, 0x6010); // str r0, [r2]
+        push_u16(&mut img, 0x6051); // str r1, [r2, #4]
+        push_u16(&mut img, 0xBE00); // bkpt
+        while img.len() < 0x60 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4002_2000);
+        push_u32(&mut img, 0x4567_0123);
+        push_u32(&mut img, 0xCDEF_89AB);
+        push_u32(&mut img, (1 << 1) | (8 << 3) | (1 << 16));
+        push_u32(&mut img, (1 << 1) | (9 << 3) | (1 << 16));
+        push_u32(&mut img, 0x0800_4000);
+        push_u32(&mut img, 0x1111_2222);
+        push_u32(&mut img, 0x3333_4444);
+
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: l4flash2\narch: cortex-m\nchip: stm32l4\ncpu: cortex-m4f\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n  halt_on_bkpt: true\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut campaign = Campaign::boot(&cfg, &img).expect("boot");
+        let stop = campaign.execute(80, 1000, None, false).expect("program");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        let mut want = Vec::new();
+        want.extend_from_slice(&0x1111_2222u32.to_le_bytes());
+        want.extend_from_slice(&0x3333_4444u32.to_le_bytes());
+        assert_eq!(campaign.read_bytes(0x0800_4000, 8).expect("words"), want);
+        assert_eq!(campaign.read_bytes(0x0000_4000, 8).expect("alias"), want);
+        assert_eq!(
+            campaign.read_bytes(0x0800_4800, 4).expect("erased page 9"),
+            vec![0xFF; 4]
+        );
+        assert_eq!(
+            campaign.read_bytes(0x0000_4800, 4).expect("alias page 9"),
+            vec![0xFF; 4]
+        );
+        let sr = campaign.read_bytes(0x4002_2010, 4).expect("sr");
+        assert_eq!(u32::from_le_bytes(sr.try_into().unwrap()) & (1 << 16), 0);
     }
 }
 
