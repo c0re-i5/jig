@@ -659,7 +659,14 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
     // A raw image can name the USB window only through MOVW/MOVT, so a missing
     // chip guess must not hide a later `--chip` override. F4 uses this address
     // for a different block, so that family stays excluded.
-    let has_usb_fs = counts.contains_key(&0x4000_5C00) && (usb_fs_family || suggested_chip.is_none());
+    let usb_fs_base = match family {
+        ChipFamily::L4 | ChipFamily::Wb => 0x4000_6800,
+        _ => 0x4000_5C00,
+    };
+    let has_usb_fs = (counts.contains_key(&usb_fs_base)
+        || (suggested_chip.is_none()
+            && (counts.contains_key(&0x4000_5C00) || counts.contains_key(&0x4000_6800))))
+        && (usb_fs_family || suggested_chip.is_none());
 
     let mut peripherals: Vec<PeripheralHit> = counts
         .into_iter()
@@ -1385,8 +1392,8 @@ fn label_wb_wl(base: u32) -> Option<&'static str> {
         0x4000_2800 => Some("RTC"),
         0x4000_3800 => Some("SPI2"),
         0x4000_4400 => Some("USART2"),
-        0x4000_5C00 => Some("USB"),
-        0x4000_6000 => Some("USB_PMA"),
+        0x4000_6800 => Some("USB"),
+        0x4000_6C00 => Some("USB_PMA"),
         0x4000_8000 => Some("LPUART1"),
         0x4001_3000 => Some("SPI1"),
         0x4001_3800 => Some("USART1"),
@@ -1430,8 +1437,8 @@ fn label_l4(base: u32) -> Option<&'static str> {
         0x4000_4C00 => Some("UART4"),
         0x4000_3800 => Some("SPI2"),
         0x4000_5000 => Some("UART5"),
-        0x4000_5C00 => Some("USB"),
-        0x4000_6000 => Some("USB_PMA"),
+        0x4000_6800 => Some("USB"),
+        0x4000_6C00 => Some("USB_PMA"),
         0x4000_7000 => Some("PWR"),
         0x4000_8000 => Some("LPUART1"),
         0x4001_0000 => Some("SYSCFG"),
@@ -2257,6 +2264,29 @@ mod tests {
         assert_eq!(label_for_chip("stm32l4", 0x4000_4C00), Some("UART4"));
         assert_eq!(label_for_chip("stm32l4", 0x4000_5000), Some("UART5"));
         assert_eq!(label_for_chip("stm32l4", 0x4000_8000), Some("LPUART1"));
+        assert_eq!(label_for_chip("stm32l4", 0x4000_6800), Some("USB"));
+        assert_eq!(label_for_chip("stm32l4", 0x4000_6C00), Some("USB_PMA"));
+        assert_eq!(label_for_chip("stm32wb", 0x4000_6800), Some("USB"));
+        assert_eq!(label_for_chip("stm32wb", 0x4000_6C00), Some("USB_PMA"));
+        assert_eq!(label_for_chip("stm32f0", 0x4000_5C00), Some("USB"));
+        assert_eq!(label_for_chip("stm32f103", 0x4000_5C00), Some("USB"));
+        let l4_usb = blob_with_words(&[
+            0x2001_0000,
+            0x0800_0101,
+            0x4002_1000,
+            0x4002_2000,
+            0x4001_3800,
+            0x4800_0000,
+            0x4000_8000,
+            0x4000_6800,
+        ]);
+        let report = inspect_firmware(&l4_usb, None).expect("l4 usb");
+        assert_eq!(report.suggested_chip.as_deref(), Some("stm32l4"));
+        assert!(report.has_usb_fs);
+        assert!(report
+            .peripherals
+            .iter()
+            .any(|hit| hit.base == 0x4000_6800 && hit.label == Some("USB")));
         assert_eq!(label_for_chip("stm32l432", 0x4000_4C00), Some("UART4"));
         assert_eq!(label_for_chip("samd21", 0x4000_0C00), Some("GCLK"));
         assert_eq!(label_for_chip("samr21", 0x4000_0800), Some("SYSCTRL"));

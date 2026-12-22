@@ -148,7 +148,17 @@ pub fn run_probe(
         .unwrap_or_else(|| "unknown".to_string());
     let mut inspect = inspect;
     if !inspect.has_usb_fs
-        && inspect.peripherals.iter().any(|hit| hit.base == 0x4000_5C00)
+        && inspect.peripherals.iter().any(|hit| {
+            hit.base
+                == if matches!(
+                    chip.as_str(),
+                    "stm32l4" | "stm32l476" | "stm32l432" | "stm32wb"
+                ) {
+                    0x4000_6800
+                } else {
+                    0x4000_5C00
+                }
+        })
         && matches!(
             chip.as_str(),
             "stm32f0"

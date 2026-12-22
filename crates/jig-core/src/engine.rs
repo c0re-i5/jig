@@ -1388,6 +1388,21 @@ impl Engine {
     }
 
     /// True when a flash controller is unlocked (LOCK == 0) and PG == 1.
+    /// Raise FLASH_SR.EOP after an erase or program completes. BSY stays clear.
+    pub fn note_flash_eop(&mut self) {
+        for dev in &mut self.devs {
+            let Dev::F4(block) = dev else {
+                continue;
+            };
+            if block.kind != F4_FLASH {
+                continue;
+            }
+            let sr = flash_sr_off(block.flash_layout);
+            let value = block.word_value(sr) | 1;
+            block.cells.insert(sr, value);
+        }
+    }
+
     pub fn flash_programming_active(&self) -> bool {
         self.devs.iter().any(|dev| {
             let Dev::F4(block) = dev else {
@@ -1849,6 +1864,16 @@ impl Engine {
         self.usb_index.push(index);
         self.refresh_clock_live();
         Some(index)
+    }
+
+    /// Apply optional USB FS OUT routing and EP0 injection. No-op on OTG.
+    pub fn usb_fs_configure(&mut self, index: usize, out_ep: Option<u8>, mux: bool, ep0: bool) {
+        let Some(slot) = self.usb_slot(index) else {
+            return;
+        };
+        if let Some(Dev::UsbFs(usb)) = self.devs.get_mut(slot) {
+            usb.configure(out_ep, mux, ep0);
+        }
     }
 
     fn usb_slot(&self, index: usize) -> Option<usize> {
@@ -9458,6 +9483,11 @@ impl F4Block {
                     } else if new & MER != 0 {
                         self.pending_erase = Some((0x0800_0000, u32::MAX));
                     }
+                    if self.pending_erase.is_some() {
+                        let sr = flash_sr_off(self.flash_layout);
+                        let status = self.word_value(sr) | 1;
+                        self.cells.insert(sr, status);
+                    }
                     return new & !strt;
                 }
                 new
@@ -13454,6 +13484,52 @@ mod tests {
         ));
         assert!(eng.flash_programming_active());
         assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn l4_flash_layout_unlocks_page_erase_and_sets_eop() {
+        let mut eng = Engine::new();
+        let index = eng.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
+        eng.set_flash_layout(index, 2);
+        eng.set_flash_window(0x0800_0000, 1024 * 1024);
+        assert_ne!(eng.on_mmio_read(0x4002_2014, 4).unwrap() & (1 << 31), 0);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2008, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2008, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_2014, 4).unwrap() & (1 << 31), 0);
+        assert!(eng.flash_unlocked());
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2014, 4, 1),
+            Effect::Done
+        ));
+        assert!(eng.flash_programming_active());
+        // PER | PNB=8 | STRT: 2 KiB page at 0x0800_4000.
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2014, 4, (1 << 1) | (8 << 3) | (1 << 16)),
+            Effect::Done
+        ));
+        assert_eq!(eng.on_mmio_read(0x4002_2014, 4).unwrap() & (1 << 16), 0);
+        assert_ne!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & 1, 0, "EOP");
+        assert_eq!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & (1 << 16), 0, "BSY");
+        assert_eq!(eng.take_flash_erase(), Some((0x0800_4000, 0x800)));
+        // F1 KEYR offset must not unlock an L4 controller.
+        let mut locked = Engine::new();
+        let index = locked.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
+        locked.set_flash_layout(index, 2);
+        assert!(matches!(
+            locked.on_mmio_write(0x4002_2004, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            locked.on_mmio_write(0x4002_2004, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        assert!(!locked.flash_unlocked());
     }
 
     #[test]

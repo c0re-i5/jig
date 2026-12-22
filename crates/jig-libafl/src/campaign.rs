@@ -373,6 +373,7 @@ impl Campaign {
                 image.len(),
             ));
         }
+        fill_erased_flash(uc, config)?;
         write_mem(uc, load_base, image)?;
         mirror_flash_alias(uc, config, load_base, image)?;
         for (addr, blob) in &config.seeds {
@@ -436,6 +437,20 @@ impl Campaign {
             usbs,
             buses,
         } = claim(&mut eng, config)?;
+        if let Some(fuzz) = config.fuzz.as_ref() {
+            if fuzz.mode == "usb_cdc" {
+                if let Ok(dev) = crate::config::usb_cdc_device(fuzz, &config.devices) {
+                    if let Some(ordinal) = usbs.iter().position(|name| name == &dev.peripheral) {
+                        let out_ep = fuzz.usb_out_ep.or(dev.usb_out_ep);
+                        let mux = fuzz.usb_mux || dev.usb_mux;
+                        let ep0 = fuzz.usb_ep0 || dev.usb_ep0 || mux;
+                        if out_ep.is_some() || mux || ep0 {
+                            eng.usb_fs_configure(ordinal, out_ep, mux, ep0);
+                        }
+                    }
+                }
+            }
+        }
         let rams = config
             .memory
             .iter()
@@ -1505,6 +1520,7 @@ impl Campaign {
                 unsafe {
                     unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
                 }
+                self.eng.note_flash_eop();
                 flash_resumed = true;
             }
             if let Some(page) = self.eng.flash_open_page.take() {
@@ -1513,6 +1529,7 @@ impl Campaign {
                     self.writable_flash_pages.push(page);
                     self.eng.flash_pages_open = true;
                 }
+                self.eng.note_flash_eop();
                 status = unicorn_ffi::UC_ERR_OK;
                 flash_resumed = true;
             }
@@ -2067,6 +2084,13 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 let index = eng
                     .add_usb_fs(region.base, region.size, irq, packed, connect)
                     .ok_or_else(|| format!("add_usb_fs rejected {}", region.name))?;
+                let out_ep = num(&region.config, "out_ep").map(|n| n as u8);
+                let mux = flag(&region.config, "mux");
+                let ep0 = flag(&region.config, "ep0");
+                if out_ep.is_some() || mux || ep0 {
+                    let ordinal = usbs.len();
+                    eng.usb_fs_configure(ordinal, out_ep, mux, ep0);
+                }
                 note(index, DevKind::UsbFs);
                 usbs.push(region.name.clone());
             }
@@ -2407,6 +2431,26 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn fill_erased_flash(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
+    let Some(flash) = config.memory.iter().find(|region| region.name == "flash") else {
+        return Ok(());
+    };
+    if flash.base != 0x0800_0000 || flash.size == 0 {
+        return Ok(());
+    }
+    let ff = vec![0xFFu8; flash.size as usize];
+    write_mem(uc, flash.base, &ff)?;
+    if let Some(alias) = config
+        .memory
+        .iter()
+        .find(|region| region.name == "flash_alias")
+    {
+        let n = alias.size.min(flash.size) as usize;
+        write_mem(uc, alias.base, &ff[..n])?;
     }
     Ok(())
 }
@@ -3693,6 +3737,68 @@ run:
             stop.detail.contains("prot write") || stop.detail.contains("unmapped"),
             "{stop:?}"
         );
+    }
+
+    #[test]
+    fn l4_flash_page_erase_reads_ff_and_double_word_program_persists() {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2000_5000);
+        push_u32(&mut img, 0x0800_0009);
+        let insn = ldr_pc(&img, 4, 0x50);
+        push_u16(&mut img, insn); // r4 = FLASH
+        let insn = ldr_pc(&img, 1, 0x54);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // str r1, [r4, #8] KEY1
+        let insn = ldr_pc(&img, 1, 0x58);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // KEY2
+        let insn = ldr_pc(&img, 1, 0x5C);
+        push_u16(&mut img, insn); // erase CR
+        push_u16(&mut img, 0x6161); // str r1, [r4, #0x14]
+        let insn = ldr_pc(&img, 2, 0x60);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
+        push_u16(&mut img, 0x2101); // movs r1, #1 PG
+        push_u16(&mut img, 0x6161); // str r1, [r4, #0x14]
+        let insn = ldr_pc(&img, 0, 0x64);
+        push_u16(&mut img, insn); // r0 = low
+        let insn = ldr_pc(&img, 1, 0x68);
+        push_u16(&mut img, insn); // r1 = high
+        // strd r0, r1, [r2]
+        push_u16(&mut img, 0xE9C2);
+        push_u16(&mut img, 0x0100);
+        push_u16(&mut img, 0xBE00); // bkpt
+        while img.len() < 0x50 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4002_2000);
+        push_u32(&mut img, 0x4567_0123);
+        push_u32(&mut img, 0xCDEF_89AB);
+        push_u32(&mut img, (1 << 1) | (8 << 3) | (1 << 16));
+        push_u32(&mut img, 0x0800_4000);
+        push_u32(&mut img, 0x0123_4567);
+        push_u32(&mut img, 0x89AB_CDEF);
+
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: l4flash\narch: cortex-m\nchip: stm32l4\ncpu: cortex-m4f\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n  halt_on_bkpt: true\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut campaign = Campaign::boot(&cfg, &img).expect("boot");
+        let unused = campaign.read_bytes(0x0800_4000, 8).expect("erased");
+        assert_eq!(unused, vec![0xFF; 8]);
+        let stop = campaign.execute(64, 1000, None, false).expect("program");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        let erased = campaign.read_bytes(0x0800_4000, 8).expect("programmed");
+        let mut want = Vec::new();
+        want.extend_from_slice(&0x0123_4567u32.to_le_bytes());
+        want.extend_from_slice(&0x89AB_CDEFu32.to_le_bytes());
+        assert_eq!(erased, want);
+        let page_tail = campaign.read_bytes(0x0800_4008, 4).expect("tail");
+        assert_eq!(page_tail, vec![0xFF; 4]);
+        let next_page = campaign.read_bytes(0x0800_4800, 4).expect("next");
+        assert_eq!(next_page, vec![0xFF; 4]);
     }
 }
 

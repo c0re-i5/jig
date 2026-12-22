@@ -35,7 +35,7 @@ pub use engine::{
 };
 pub use irqpolicy::IrqState;
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
-pub use usb_fs::{UsbFsSnap, USB_FS_BASE, USB_FS_PMA, USB_FS_WINDOW};
+pub use usb_fs::{UsbFsSnap, USB_FS_BASE, USB_FS_BASE_HI, USB_FS_PMA, USB_FS_PMA_HI, USB_FS_WINDOW};
 pub use usb_otg::{CdcMap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ};
 use std::os::raw::{c_char, c_void};
 

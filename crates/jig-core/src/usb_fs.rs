@@ -1,17 +1,21 @@
 /* SPDX-License-Identifier: MIT */
 //! STM32 full-speed USB device controller and packet memory.
 //!
-//! The register file sits at `0x4000_5C00` and the packet memory area at
-//! `0x4000_6000`. Two PMA views are selected by the chip profile:
-//! 16-bit packed words for some families, and 32-bit AHB slots that carry
-//! one 16-bit PMA halfword each for others. A virtual host enumerates the
-//! device after firmware leaves power-down and reset, then delivers OUT
-//! payloads into the endpoint the configuration descriptor names.
+//! The register file and packet memory area are adjacent 1 KiB windows.
+//! Chip profiles place them at `0x4000_5C00` / `0x4000_6000`, or at
+//! `0x4000_6800` / `0x4000_6C00` when the family maps USB FS higher.
+//! Two PMA views are selected by the chip profile: 16-bit packed words
+//! for some families, and 32-bit AHB slots that carry one 16-bit PMA
+//! halfword each for others. A virtual host enumerates the device after
+//! firmware leaves power-down and reset, then delivers OUT payloads into
+//! the endpoint the configuration descriptor names.
 
 use std::collections::VecDeque;
 
 pub const USB_FS_BASE: u32 = 0x4000_5C00;
 pub const USB_FS_PMA: u32 = 0x4000_6000;
+pub const USB_FS_BASE_HI: u32 = 0x4000_6800;
+pub const USB_FS_PMA_HI: u32 = 0x4000_6C00;
 pub const USB_FS_WINDOW: u32 = 0x400;
 
 const EP_COUNT: usize = 8;
@@ -70,6 +74,12 @@ const CFG_DESC: u16 = 0x0200;
 const CDC_CLASS: u8 = 0x02;
 const BULK: u8 = 0x02;
 const INTERRUPT: u8 = 0x03;
+const REQ_TYPE_MASK: u8 = 0x60;
+const REQ_TYPE_CLASS: u8 = 0x20;
+const REQ_TYPE_VENDOR: u8 = 0x40;
+const OUT_PIPE_MAX: usize = 7;
+const EP0_OUT_MAX: usize = 256;
+const FS_MPS_MAX: usize = 1023;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Link {
@@ -132,6 +142,16 @@ pub struct UsbFs {
     ep0_mps: usize,
     out_ep: Option<u8>,
     out_mps: u16,
+    out_pipes: [(u8, u16); OUT_PIPE_MAX],
+    out_count: u8,
+    want_out_ep: Option<u8>,
+    route_ep: Option<u8>,
+    route_mps: u16,
+    mux: bool,
+    ep0_fuzz: bool,
+    fuzz_ctrl: bool,
+    ep0_out: [u8; EP0_OUT_MAX],
+    ep0_out_len: u16,
     in_ep: Option<u8>,
     bulk_q: VecDeque<u8>,
     in_drain: Vec<u8>,
@@ -175,11 +195,39 @@ impl UsbFs {
             ep0_mps: 64,
             out_ep: None,
             out_mps: 64,
+            out_pipes: [(0, 0); OUT_PIPE_MAX],
+            out_count: 0,
+            want_out_ep: None,
+            route_ep: None,
+            route_mps: 64,
+            mux: false,
+            ep0_fuzz: false,
+            fuzz_ctrl: false,
+            ep0_out: [0; EP0_OUT_MAX],
+            ep0_out_len: 0,
             in_ep: None,
             bulk_q: VecDeque::new(),
             in_drain: Vec::new(),
             pending_out: false,
         }
+    }
+
+    /// Optional OUT endpoint selection, mux demux, and EP0 class/vendor injection.
+    /// Defaults keep the first Bulk/Interrupt OUT endpoint and ignore fuzz SETUP.
+    pub fn configure(&mut self, out_ep: Option<u8>, mux: bool, ep0: bool) {
+        self.want_out_ep = out_ep.filter(|ep| (1..EP_COUNT as u8).contains(ep));
+        self.mux = mux;
+        self.ep0_fuzz = ep0 || mux;
+        self.select_out_pipe();
+        if self.link == Link::Run {
+            self.ready = self.out_ep.is_some() || self.ep0_fuzz;
+        }
+    }
+
+    pub fn out_endpoints(&self) -> impl Iterator<Item = u8> + '_ {
+        self.out_pipes[..self.out_count as usize]
+            .iter()
+            .map(|(ep, _)| *ep)
     }
 
     pub fn base(&self) -> u32 {
@@ -196,7 +244,7 @@ impl UsbFs {
     }
 
     pub fn ready(&self) -> bool {
-        self.ready && self.out_ep.is_some()
+        self.ready && (self.out_ep.is_some() || self.ep0_fuzz)
     }
 
     /// Firmware has written the connect registers. A mapped window alone is not enough.
@@ -213,7 +261,16 @@ impl UsbFs {
     }
 
     pub fn push_out(&mut self, bytes: &[u8]) -> bool {
-        if !self.ready || self.out_ep.is_none() {
+        if !self.ready {
+            return false;
+        }
+        if self.mux {
+            return self.push_mux(bytes);
+        }
+        if self.ep0_fuzz && self.out_ep.is_none() {
+            return self.push_ep0(bytes);
+        }
+        if self.out_ep.is_none() {
             return false;
         }
         self.bulk_q.extend(bytes);
@@ -226,7 +283,7 @@ impl UsbFs {
     }
 
     pub fn idle_view(&self) -> (u32, bool) {
-        let busy = self.pending_out || !self.bulk_q.is_empty();
+        let busy = self.pending_out || !self.bulk_q.is_empty() || self.ctrl != Ctrl::Idle;
         (self.in_drain.len() as u32, !busy)
     }
 
@@ -367,6 +424,11 @@ impl UsbFs {
         self.ctrl = Ctrl::Idle;
         self.current = None;
         self.steps.clear();
+        self.fuzz_ctrl = false;
+        self.ep0_out_len = 0;
+        self.out_count = 0;
+        self.out_ep = None;
+        self.route_ep = None;
     }
 
     fn begin_enum(&mut self) {
@@ -393,6 +455,14 @@ impl UsbFs {
     }
 
     fn run_progress(&mut self) -> bool {
+        if self.ctrl != Ctrl::Idle {
+            return match self.ctrl {
+                Ctrl::Setup => self.deliver_setup(true),
+                Ctrl::DataIn { .. } | Ctrl::StatusIn => self.take_ep0_in(),
+                Ctrl::DataOut { .. } | Ctrl::StatusOut => self.deliver_ep0_out(),
+                Ctrl::Idle => false,
+            };
+        }
         if self.take_data_in() {
             return true;
         }
@@ -482,12 +552,25 @@ impl UsbFs {
         if !self.ep_rx_valid(0) {
             return false;
         }
-        let payload = match self.ctrl {
-            Ctrl::DataOut { .. } => line_coding_or_empty(self.current),
-            Ctrl::StatusOut => Vec::new(),
+        let mut payload = [0u8; EP0_OUT_MAX];
+        let n = match self.ctrl {
+            Ctrl::DataOut { left } => {
+                if self.fuzz_ctrl {
+                    let n = (self.ep0_out_len as usize).min(left as usize).min(EP0_OUT_MAX);
+                    payload[..n].copy_from_slice(&self.ep0_out[..n]);
+                    n
+                } else if matches!(self.current, Some(Step::LineCoding)) {
+                    payload[..4].copy_from_slice(&115_200u32.to_le_bytes());
+                    payload[6] = 8;
+                    7
+                } else {
+                    0
+                }
+            }
+            Ctrl::StatusOut => 0,
             _ => return false,
         };
-        if !self.write_rx(0, &payload) {
+        if !self.write_rx(0, &payload[..n]) {
             return false;
         }
         self.ep[0] = (self.ep[0] | EP_CTR_RX) & !EP_SETUP;
@@ -508,7 +591,13 @@ impl UsbFs {
 
     fn finish_step(&mut self) {
         let data = std::mem::take(&mut self.in_data);
-        if let Some(step) = self.current.take() {
+        if self.fuzz_ctrl {
+            if !data.is_empty() {
+                self.in_drain.extend_from_slice(&data);
+            }
+            self.fuzz_ctrl = false;
+            self.ep0_out_len = 0;
+        } else if let Some(step) = self.current.take() {
             self.on_step_done(step, &data);
         }
         self.ctrl = Ctrl::Idle;
@@ -555,7 +644,7 @@ impl UsbFs {
     }
 
     fn finish_enum(&mut self) {
-        self.ready = self.out_ep.is_some();
+        self.ready = self.out_ep.is_some() || self.ep0_fuzz;
         self.link = Link::Run;
     }
 
@@ -567,6 +656,7 @@ impl UsbFs {
         let mut bulk_out = None;
         let mut irq_out = None;
         let mut bulk_in = None;
+        self.out_count = 0;
         while index + 1 < data.len() {
             let len = data[index] as usize;
             if len < 2 || index + len > data.len() {
@@ -586,10 +676,20 @@ impl UsbFs {
                         if bulk_in.is_none() && attr == BULK {
                             bulk_in = Some(num);
                         }
-                    } else if attr == BULK && bulk_out.is_none() {
-                        bulk_out = Some((num, mps));
-                    } else if attr == INTERRUPT && irq_out.is_none() {
-                        irq_out = Some((num, mps));
+                    } else if attr == BULK || attr == INTERRUPT {
+                        if (self.out_count as usize) < OUT_PIPE_MAX
+                            && !self.out_pipes[..self.out_count as usize]
+                                .iter()
+                                .any(|(ep, _)| *ep == num)
+                        {
+                            self.out_pipes[self.out_count as usize] = (num, mps);
+                            self.out_count += 1;
+                        }
+                        if attr == BULK && bulk_out.is_none() {
+                            bulk_out = Some((num, mps));
+                        } else if attr == INTERRUPT && irq_out.is_none() {
+                            irq_out = Some((num, mps));
+                        }
                     }
                 }
             }
@@ -598,8 +698,91 @@ impl UsbFs {
         if let Some((ep, mps)) = bulk_out.or(irq_out) {
             self.out_ep = Some(ep);
             self.out_mps = mps;
+        } else {
+            self.out_ep = None;
         }
+        self.select_out_pipe();
         self.in_ep = bulk_in;
+    }
+
+    fn select_out_pipe(&mut self) {
+        let Some(want) = self.want_out_ep else {
+            return;
+        };
+        if let Some((_, mps)) = self.out_pipes[..self.out_count as usize]
+            .iter()
+            .copied()
+            .find(|(ep, _)| *ep == want)
+        {
+            self.out_ep = Some(want);
+            self.out_mps = mps;
+        }
+    }
+
+    fn pipe_mps(&self, ep: u8) -> u16 {
+        self.out_pipes[..self.out_count as usize]
+            .iter()
+            .find(|(num, _)| *num == ep)
+            .map(|(_, mps)| *mps)
+            .unwrap_or(self.out_mps)
+            .max(1)
+    }
+
+    fn push_mux(&mut self, bytes: &[u8]) -> bool {
+        let Some((&sel, rest)) = bytes.split_first() else {
+            return true;
+        };
+        if sel == 0 {
+            return self.push_ep0(rest);
+        }
+        let ep = if (1..EP_COUNT as u8).contains(&sel) {
+            sel
+        } else {
+            match self.out_ep {
+                Some(ep) => ep,
+                None => return false,
+            }
+        };
+        if !self.out_pipes[..self.out_count as usize]
+            .iter()
+            .any(|(num, _)| *num == ep)
+        {
+            return false;
+        }
+        self.route_ep = Some(ep);
+        self.route_mps = self.pipe_mps(ep);
+        self.bulk_q.extend(rest);
+        self.poll(true);
+        true
+    }
+
+    fn push_ep0(&mut self, bytes: &[u8]) -> bool {
+        if !self.ep0_fuzz || bytes.len() < 8 || self.ctrl != Ctrl::Idle {
+            return false;
+        }
+        let mut setup = [0u8; 8];
+        setup.copy_from_slice(&bytes[..8]);
+        let kind = setup[0] & REQ_TYPE_MASK;
+        if kind != REQ_TYPE_CLASS && kind != REQ_TYPE_VENDOR {
+            return false;
+        }
+        let len = u16::from_le_bytes([setup[6], setup[7]]);
+        let dir_in = setup[0] & 0x80 != 0;
+        self.setup = setup;
+        self.ep0_out_len = 0;
+        if !dir_in && len > 0 {
+            let n = (len as usize)
+                .min(bytes.len().saturating_sub(8))
+                .min(EP0_OUT_MAX);
+            self.ep0_out[..n].copy_from_slice(&bytes[8..8 + n]);
+            self.ep0_out_len = n as u16;
+        }
+        self.fuzz_ctrl = true;
+        self.current = None;
+        self.in_data.clear();
+        self.ctrl = Ctrl::Setup;
+        self.poll(true);
+        true
     }
 
     fn take_data_in(&mut self) -> bool {
@@ -619,27 +802,33 @@ impl UsbFs {
     }
 
     fn deliver_bulk_out(&mut self) -> bool {
-        let Some(ep) = self.out_ep else {
+        let Some(ep) = self.route_ep.or(self.out_ep) else {
             return false;
         };
         let index = ep as usize;
         if index >= EP_COUNT || self.bulk_q.is_empty() {
             self.pending_out = false;
+            self.route_ep = None;
             return false;
         }
         if !self.ep_rx_valid(index) || self.ep[index] & EP_CTR_RX != 0 {
             self.pending_out = true;
             return false;
         }
-        let mps = self.out_mps.max(1) as usize;
-        let n = self.bulk_q.len().min(mps);
-        let mut payload = Vec::with_capacity(n);
-        for _ in 0..n {
-            payload.push(self.bulk_q.pop_front().unwrap());
+        let mps = if self.route_ep.is_some() {
+            self.route_mps
+        } else {
+            self.out_mps
         }
-        if !self.write_rx(index, &payload) {
-            for byte in payload.into_iter().rev() {
-                self.bulk_q.push_front(byte);
+        .max(1) as usize;
+        let n = self.bulk_q.len().min(mps).min(FS_MPS_MAX);
+        let mut payload = [0u8; FS_MPS_MAX];
+        for slot in payload.iter_mut().take(n) {
+            *slot = self.bulk_q.pop_front().unwrap();
+        }
+        if !self.write_rx(index, &payload[..n]) {
+            for byte in payload[..n].iter().rev() {
+                self.bulk_q.push_front(*byte);
             }
             return false;
         }
@@ -647,6 +836,9 @@ impl UsbFs {
         self.set_stat_rx(index, STAT_NAK);
         self.note_ctr(index, true);
         self.pending_out = !self.bulk_q.is_empty();
+        if !self.pending_out {
+            self.route_ep = None;
+        }
         true
     }
 
@@ -924,17 +1116,6 @@ fn packet_for(step: Step, config_value: u8, comm_if: u8) -> [u8; 8] {
     raw[4..6].copy_from_slice(&index.to_le_bytes());
     raw[6..8].copy_from_slice(&length.to_le_bytes());
     raw
-}
-
-fn line_coding_or_empty(step: Option<Step>) -> Vec<u8> {
-    if matches!(step, Some(Step::LineCoding)) {
-        let mut raw = vec![0u8; 7];
-        raw[..4].copy_from_slice(&115_200u32.to_le_bytes());
-        raw[6] = 8;
-        raw
-    } else {
-        Vec::new()
-    }
 }
 
 fn aligned(offset: u32, size: u32, limit: u32) -> Option<u32> {
@@ -1626,5 +1807,166 @@ mod tests {
                 assert!(usb.irq_asserted());
             }
         }
+    }
+
+    fn composite_config_desc() -> Vec<u8> {
+        let mut d = vec![
+            9, 2, 0, 0, 2, 1, 0, 0x80, 50, // config
+            9, 4, 0, 0, 2, 0xFF, 0, 0, 0, // interface 0
+            7, 5, 0x81, 0x02, 64, 0, 0, // bulk in 1
+            7, 5, 0x01, 0x02, 64, 0, 0, // bulk out 1
+            9, 4, 1, 0, 2, 0xFF, 0, 0, 0, // interface 1
+            7, 5, 0x02, 0x02, 32, 0, 0, // bulk out 2
+            7, 5, 0x03, 0x03, 16, 0, 0, // interrupt out 3
+        ];
+        let total = d.len() as u16;
+        d[2] = total as u8;
+        d[3] = (total >> 8) as u8;
+        d
+    }
+
+    fn enumerate_desc(usb: &mut UsbFs, cfg: &[u8]) {
+        attach(usb);
+        wr(usb, ISTR, 0);
+        arm_ep0(usb);
+        usb.tick(0);
+        for _ in 0..24 {
+            if usb.link == Link::Run {
+                break;
+            }
+            if rd(usb, ISTR) & u32::from(ISTR_CTR) != 0 {
+                let setup = pma_read_bytes(usb, 0x80, 8);
+                match setup[1] {
+                    GET_DESCRIPTOR => {
+                        let data = if setup[3] == 1 {
+                            device_desc()
+                        } else {
+                            cfg.to_vec()
+                        };
+                        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+                        let n = data.len().min(length);
+                        reply_in(usb, &data[..n]);
+                    }
+                    _ => ack_out(usb),
+                }
+            } else {
+                usb.tick(1);
+            }
+        }
+        assert_eq!(usb.link, Link::Run);
+    }
+
+    fn arm_out(usb: &mut UsbFs, ep: u8, addr: u16, mps: u16) {
+        wr(usb, BTABLE, 0);
+        let bdt = u32::from(ep) * 8;
+        pma_wr16(usb, bdt + 4, addr);
+        pma_wr16(usb, bdt + 6, (1 << 10) | mps);
+        set_stat_rx(usb, u32::from(ep), STAT_VALID);
+    }
+
+    fn handle_class_setup(usb: &mut UsbFs) -> Vec<u8> {
+        let setup = pma_read_bytes(usb, 0x80, 8);
+        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+        let dir_in = setup[0] & 0x80 != 0;
+        if length == 0 {
+            ack_out(usb);
+            return setup;
+        }
+        if dir_in {
+            let reply = vec![0xA5; length.min(8)];
+            reply_in(usb, &reply);
+            return setup;
+        }
+        clear_ctr_rx(usb, 0);
+        set_stat_rx(usb, 0, STAT_VALID);
+        usb.tick(0);
+        let data = pma_read_bytes(usb, 0x80, length.min(64));
+        ack_out(usb);
+        let mut out = setup;
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn default_usb_cdc_path_keeps_the_first_bulk_out_endpoint() {
+        let mut usb = packed();
+        enumerate_desc(&mut usb, &composite_config_desc());
+        assert!(usb.ready());
+        assert_eq!(usb.out_ep, Some(1));
+        let found: Vec<u8> = usb.out_endpoints().collect();
+        assert_eq!(found, vec![1, 2, 3]);
+        arm_out(&mut usb, 1, 0xC0, 64);
+        assert!(usb.push_out(b"cdc"));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0xC0, 3), b"cdc");
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_EP_ID, 1);
+    }
+
+    #[test]
+    fn configured_out_ep_and_mux_reach_every_bulk_and_interrupt_out() {
+        let mut usb = packed();
+        usb.configure(Some(2), false, false);
+        enumerate_desc(&mut usb, &composite_config_desc());
+        assert_eq!(usb.out_ep, Some(2));
+        arm_out(&mut usb, 2, 0xE0, 32);
+        assert!(usb.push_out(b"ep2"));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0xE0, 3), b"ep2");
+        clear_ctr_rx(&mut usb, 2);
+
+        usb.configure(None, true, true);
+        arm_out(&mut usb, 1, 0xC0, 64);
+        arm_out(&mut usb, 3, 0x100, 16);
+        let mut mux_ep1 = vec![1u8];
+        mux_ep1.extend_from_slice(b"one");
+        assert!(usb.push_out(&mux_ep1));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0xC0, 3), b"one");
+        clear_ctr_rx(&mut usb, 1);
+
+        let mut mux_ep3 = vec![3u8];
+        mux_ep3.extend_from_slice(b"irq");
+        assert!(usb.push_out(&mux_ep3));
+        usb.tick(0);
+        assert_eq!(pma_read_bytes(&mut usb, 0x100, 3), b"irq");
+        assert_eq!(rd(&mut usb, ISTR) as u16 & ISTR_EP_ID, 3);
+    }
+
+    #[test]
+    fn mux_ep0_injects_class_and_vendor_setup_with_optional_data_out() {
+        let mut usb = packed();
+        usb.configure(None, true, true);
+        enumerate_desc(&mut usb, &composite_config_desc());
+        assert!(usb.ready());
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+
+        // Class host-to-device SET with a 4-byte DATA OUT stage.
+        let mut class_out = vec![0u8];
+        class_out.extend_from_slice(&[0x21, 0x09, 0x00, 0x02, 0x00, 0x00, 0x04, 0x00]);
+        class_out.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        assert!(usb.push_out(&class_out));
+        usb.tick(0);
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_CTR_RX, 0);
+        assert_ne!(rd(&mut usb, 0) as u16 & EP_SETUP, 0);
+        let seen = handle_class_setup(&mut usb);
+        assert_eq!(&seen[..8], &[0x21, 0x09, 0x00, 0x02, 0x00, 0x00, 0x04, 0x00]);
+        assert_eq!(&seen[8..], &[0x11, 0x22, 0x33, 0x44]);
+
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        // Vendor device-to-host GET with a DATA IN stage.
+        let mut vendor_in = vec![0u8];
+        vendor_in.extend_from_slice(&[0xC0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        assert!(usb.push_out(&vendor_in));
+        usb.tick(0);
+        let setup = pma_read_bytes(&mut usb, 0x80, 8);
+        assert_eq!(setup, vec![0xC0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        handle_class_setup(&mut usb);
+        assert_eq!(usb.drain_in(), vec![0xA5, 0xA5]);
+
+        // Standard requests stay on the enumeration path.
+        set_stat_rx(&mut usb, 0, STAT_VALID);
+        let mut standard = vec![0u8];
+        standard.extend_from_slice(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+        assert!(!usb.push_out(&standard));
     }
 }
