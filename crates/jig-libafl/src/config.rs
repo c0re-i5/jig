@@ -116,7 +116,7 @@ const FUZZ_KEYS: &[&str] = &[
 ];
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
-const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline"];
+const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline", "out_ep", "mux", "ep0"];
 const BUS_FUZZ_KEYS: &[&str] = &["name", "max_size", "fallback"];
 const CHECKPOINT_KEYS: &[&str] = &[
     "mode",
@@ -252,6 +252,12 @@ pub struct FuzzConfig {
     /// When set, a `usb_cdc` testcase gains a trailing newline unless it
     /// already ends in `\n` or `\r`. Raw bytes are the default.
     pub usb_newline: bool,
+    /// Optional Bulk/Interrupt OUT endpoint. `None` keeps the first discovered.
+    pub usb_out_ep: Option<u8>,
+    /// First input byte selects EP0 (`0`) or an OUT endpoint (`1..=7`).
+    pub usb_mux: bool,
+    /// Allow EP0 class/vendor SETUP injection from fuzz input.
+    pub usb_ep0: bool,
     /// `i2c` or `spi` target. Matches a device `name` or the peripheral it
     /// attaches to. `None` is the first `devices` entry of that kind.
     pub bus_name: Option<String>,
@@ -280,6 +286,12 @@ pub struct Device {
     pub channel: Option<u32>,
     pub value: Option<u32>,
     pub connect_after_us: Option<u64>,
+    /// Optional USB FS OUT endpoint number (`1..=7`).
+    pub usb_out_ep: Option<u8>,
+    /// Demux fuzz input across EP0 and discovered OUT endpoints.
+    pub usb_mux: bool,
+    /// Inject EP0 class/vendor SETUP transfers from fuzz input.
+    pub usb_ep0: bool,
     /// Optional generic SPI register/state responder. Unused when omitted.
     pub responder: Option<SpiResponderSpec>,
 }
@@ -1213,14 +1225,14 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
     regions.push(slot("spi2", 0x4000_3800, "stm32_spi"));
     regions.push(usart_l4("usart2", 0x4000_4400, usart2_irq));
     if !wl {
-        let (irq, packed) = if wb {
-            (20, true)
+        let (irq, packed, base) = if wb {
+            (20, true, 0x4000_6800)
         } else if m4 {
-            (20, false)
+            (20, false, 0x4000_5C00)
         } else {
-            (31, true)
+            (31, true, 0x4000_5C00)
         };
-        regions.extend(usb_fs_windows(irq, packed));
+        regions.extend(usb_fs_windows(irq, packed, base));
     }
     regions.push(slot("spi1", 0x4001_3000, "stm32_spi"));
     regions.push(usart_l4("usart1", 0x4001_3800, usart1_irq));
@@ -1763,7 +1775,7 @@ fn f1_peripherals(hse: u32, hsi: u32, idcode: u32, dma2: bool) -> Vec<Region> {
     regions.push(usart("uart5", 0x4000_5000, 53));
     regions.push(i2c("i2c1", 0x4000_5400, 31, 32));
     regions.push(i2c("i2c2", 0x4000_5800, 33, 34));
-    regions.extend(usb_fs_windows(20, false));
+    regions.extend(usb_fs_windows(20, false, 0x4000_5C00));
     regions.push(slot("can1", 0x4000_6400, "stm32_mmio"));
     regions.push(slot("bkp", 0x4000_6C00, "stm32_mmio"));
     regions.push(slot("pwr", 0x4000_7000, "stm32_mmio"));
@@ -1904,7 +1916,7 @@ fn l4_peripherals(hse: u32, hsi: u32, idcode: u32) -> Vec<Region> {
         slot("spi1", 0x4001_3000, "stm32_spi"),
         usart_l4("usart1", 0x4001_3800, 37),
     ];
-    regions.extend(usb_fs_windows(67, true));
+    regions.extend(usb_fs_windows(67, true, 0x4000_6800));
     for (index, port) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
         regions.push(periph(
             &format!("gpio{port}"),
@@ -2073,15 +2085,15 @@ fn slot(name: &str, base: u32, peripheral: &str) -> Region {
     periph(name, base, 0x400, "rw", peripheral, BTreeMap::new())
 }
 
-fn usb_fs_windows(irq: i64, packed: bool) -> [Region; 2] {
+fn usb_fs_windows(irq: i64, packed: bool, base: u32) -> [Region; 2] {
     let mut usb = BTreeMap::new();
     usb.insert("irq".into(), Value::from(irq));
     usb.insert("pma_stride".into(), Value::from(if packed { 16 } else { 32 }));
     let mut pma = BTreeMap::new();
     pma.insert("pma".into(), Value::from(true));
     [
-        periph("usb", 0x4000_5C00, 0x400, "rw", "stm32_usb_fs", usb),
-        periph("usb_pma", 0x4000_6000, 0x400, "rw", "stm32_usb_fs", pma),
+        periph("usb", base, 0x400, "rw", "stm32_usb_fs", usb),
+        periph("usb_pma", base + 0x400, 0x400, "rw", "stm32_usb_fs", pma),
     ]
 }
 
@@ -2741,11 +2753,13 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
     } else {
         None
     };
-    let (usb_max, usb_newline) = if mode == "usb_cdc" {
+    let usb_fuzz = if mode == "usb_cdc" {
         parse_usb_cdc_fuzz(raw.get("usb_cdc"))?
     } else {
-        (None, false)
+        UsbCdcFuzz::default()
     };
+    let usb_max = usb_fuzz.max_size;
+    let usb_newline = usb_fuzz.newline;
     let bus = if mode == "i2c" {
         parse_bus_fuzz(raw.get("i2c"), "fuzz.i2c")?
     } else if mode == "spi" {
@@ -2835,6 +2849,9 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         peripheral,
         usb_max,
         usb_newline,
+        usb_out_ep: usb_fuzz.out_ep,
+        usb_mux: usb_fuzz.mux,
+        usb_ep0: usb_fuzz.ep0,
         bus_name: bus.name,
         bus_max: bus.max_size,
         bus_fallback: bus.fallback,
@@ -2895,12 +2912,40 @@ fn parse_bus_fuzz(value: Option<&Value>, what: &str) -> Result<BusFuzzParts, Str
     })
 }
 
-fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<(Option<usize>, bool), String> {
+#[derive(Clone, Copy, Debug, Default)]
+struct UsbCdcFuzz {
+    max_size: Option<usize>,
+    newline: bool,
+    out_ep: Option<u8>,
+    mux: bool,
+    ep0: bool,
+}
+
+fn parse_usb_out_ep(value: Option<&Value>, what: &str) -> Result<Option<u8>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(item) => {
+            let ep = parse_i64(item, what)?;
+            if !(1..=7).contains(&ep) {
+                return Err(format!("{what} must be an endpoint number from 1 to 7"));
+            }
+            Ok(Some(ep as u8))
+        }
+    }
+}
+
+fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<UsbCdcFuzz, String> {
     let Some(value) = value else {
-        return Ok((Some(4096), false));
+        return Ok(UsbCdcFuzz {
+            max_size: Some(4096),
+            ..UsbCdcFuzz::default()
+        });
     };
     if value.is_null() {
-        return Ok((Some(4096), false));
+        return Ok(UsbCdcFuzz {
+            max_size: Some(4096),
+            ..UsbCdcFuzz::default()
+        });
     }
     let spec = mapping(value, "fuzz.usb_cdc")?;
     check_keys(&spec, USB_CDC_FUZZ_KEYS, "fuzz.usb_cdc")?;
@@ -2918,7 +2963,21 @@ fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<(Option<usize>, bool), St
         None | Some(Value::Null) => false,
         Some(item) => bool_val(item, "fuzz.usb_cdc.newline")?,
     };
-    Ok((Some(max_size as usize), newline))
+    let mux = match spec.get("mux") {
+        None | Some(Value::Null) => false,
+        Some(item) => bool_val(item, "fuzz.usb_cdc.mux")?,
+    };
+    let ep0 = match spec.get("ep0") {
+        None | Some(Value::Null) => false,
+        Some(item) => bool_val(item, "fuzz.usb_cdc.ep0")?,
+    };
+    Ok(UsbCdcFuzz {
+        max_size: Some(max_size as usize),
+        newline,
+        out_ep: parse_usb_out_ep(spec.get("out_ep"), "fuzz.usb_cdc.out_ep")?,
+        mux,
+        ep0,
+    })
 }
 
 /// `fuzz.mode: usb_cdc` names a configured CDC host. The device list order is
@@ -3354,7 +3413,15 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 "cpu_hz",
                 "min_silence_us",
             ],
-            "usb_cdc" => &["name", "kind", "peripheral", "connect_after_us"],
+            "usb_cdc" => &[
+                "name",
+                "kind",
+                "peripheral",
+                "connect_after_us",
+                "out_ep",
+                "mux",
+                "ep0",
+            ],
             "spi" => &[
                 "name",
                 "kind",
@@ -3497,6 +3564,9 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             channel: None,
             value: None,
             connect_after_us: None,
+            usb_out_ep: None,
+            usb_mux: false,
+            usb_ep0: false,
             responder: None,
         };
         if kind == "usb_cdc" {
@@ -3511,6 +3581,16 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 }
             };
             device.connect_after_us = Some(delay);
+            device.usb_out_ep =
+                parse_usb_out_ep(raw.get("out_ep"), &format!("devices[{index}].out_ep"))?;
+            device.usb_mux = match raw.get("mux") {
+                None | Some(Value::Null) => false,
+                Some(item) => bool_val(item, &format!("devices[{index}].mux"))?,
+            };
+            device.usb_ep0 = match raw.get("ep0") {
+                None | Some(Value::Null) => false,
+                Some(item) => bool_val(item, &format!("devices[{index}].ep0"))?,
+            };
         }
         if kind == "spi" {
             if let Some(item) = raw.get("miso") {
@@ -3654,6 +3734,15 @@ fn apply_devices(regions: &mut [Region], devices: &[Device]) -> Result<(), Strin
                 region
                     .config
                     .insert("connect_after_us".into(), Value::from(delay));
+                if let Some(ep) = device.usb_out_ep {
+                    region.config.insert("out_ep".into(), Value::from(ep));
+                }
+                if device.usb_mux {
+                    region.config.insert("mux".into(), Value::from(true));
+                }
+                if device.usb_ep0 {
+                    region.config.insert("ep0".into(), Value::from(true));
+                }
             }
             _ => {}
         }
@@ -4274,7 +4363,8 @@ firmware: firmware.img
         assert_eq!(region(&l4, "spi1").base, 0x4001_3000);
         assert_eq!(region(&l4, "spi2").base, 0x4000_3800);
         assert_eq!(region(&l4, "usb").peripheral.as_deref(), Some("stm32_usb_fs"));
-        assert_eq!(region(&l4, "usb_pma").base, 0x4000_6000);
+        assert_eq!(region(&l4, "usb").base, 0x4000_6800);
+        assert_eq!(region(&l4, "usb_pma").base, 0x4000_6C00);
         assert_eq!(num_config(&region(&l4, "usb").config, "irq"), Some(67));
         assert_eq!(num_config(&region(&l4, "usb").config, "pma_stride"), Some(16));
 
@@ -4602,6 +4692,34 @@ devices:
         let picked = super::usb_cdc_device(fuzz, &cfg.devices).unwrap();
         assert_eq!(picked.name, "late");
         assert_eq!(picked.peripheral, "otg_hs");
+        assert_eq!(fuzz.usb_out_ep, None);
+        assert!(!fuzz.usb_mux);
+        assert!(!fuzz.usb_ep0);
+
+        let routed = parse_config(
+            serde_yaml::from_str(
+                r#"
+name: fs
+arch: cortex-m
+chip: stm32f103
+devices:
+  - {name: usb_cdc, kind: usb_cdc, peripheral: usb, out_ep: 2, mux: true, ep0: true}
+fuzz:
+  mode: usb_cdc
+  usb_cdc: {max_size: 64, out_ep: 3, mux: true, ep0: true}
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let usb = region(&routed, "usb");
+        assert_eq!(usb.config.get("out_ep").and_then(Value::as_u64), Some(2));
+        assert_eq!(usb.config.get("mux").and_then(Value::as_bool), Some(true));
+        assert_eq!(usb.config.get("ep0").and_then(Value::as_bool), Some(true));
+        let fuzz = routed.fuzz.as_ref().unwrap();
+        assert_eq!(fuzz.usb_out_ep, Some(3));
+        assert!(fuzz.usb_mux);
+        assert!(fuzz.usb_ep0);
 
         let first = r#"
 name: cdc
@@ -4887,6 +5005,8 @@ devices:
         assert_eq!(region(&wb, "spi2").base, 0x4000_3800);
         assert_eq!(num_config(&region(&wb, "usb").config, "irq"), Some(20));
         assert_eq!(num_config(&region(&wb, "usb").config, "pma_stride"), Some(16));
+        assert_eq!(region(&wb, "usb").base, 0x4000_6800);
+        assert_eq!(region(&wb, "usb_pma").base, 0x4000_6C00);
         assert!(region(&wb, "exti").base <= 0x5800_0880);
         assert!(0x5800_0880 < region(&wb, "exti").base + region(&wb, "exti").size);
 
@@ -4938,7 +5058,44 @@ devices:
         assert_eq!(region(&f0, "spi2").base, 0x4000_3800);
         assert_eq!(num_config(&region(&f0, "usb").config, "irq"), Some(31));
         assert_eq!(num_config(&region(&f0, "usb").config, "pma_stride"), Some(16));
+        assert_eq!(region(&f0, "usb").base, 0x4000_5C00);
         assert_eq!(region(&f0, "usb_pma").base, 0x4000_6000);
+        assert_eq!(region(&f3, "usb").base, 0x4000_5C00);
+        assert_eq!(region(&f3, "usb_pma").base, 0x4000_6000);
+    }
+
+    #[test]
+    fn usb_fs_mmio_and_pma_bases_follow_the_chip_family() {
+        let cases = [
+            ("stm32f0", 0x4000_5C00u32, 0x4000_6000u32, 31u64, 16u64),
+            ("stm32f103", 0x4000_5C00, 0x4000_6000, 20, 32),
+            ("stm32f3", 0x4000_5C00, 0x4000_6000, 20, 32),
+            ("stm32l4", 0x4000_6800, 0x4000_6C00, 67, 16),
+            ("stm32wb", 0x4000_6800, 0x4000_6C00, 20, 16),
+        ];
+        for (chip, usb, pma, irq, stride) in cases {
+            let cfg = parse_config(
+                serde_yaml::from_str(&format!("name: usb\narch: cortex-m\nchip: {chip}\n")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(region(&cfg, "usb").base, usb, "{chip} USB FS");
+            assert_eq!(region(&cfg, "usb_pma").base, pma, "{chip} PMA");
+            assert_eq!(
+                region(&cfg, "usb").peripheral.as_deref(),
+                Some("stm32_usb_fs"),
+                "{chip}"
+            );
+            assert_eq!(
+                num_config(&region(&cfg, "usb").config, "irq"),
+                Some(irq as u32),
+                "{chip} IRQ"
+            );
+            assert_eq!(
+                num_config(&region(&cfg, "usb").config, "pma_stride"),
+                Some(stride as u32),
+                "{chip} PMA stride"
+            );
+        }
     }
 
     #[test]
