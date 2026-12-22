@@ -400,6 +400,8 @@ struct F4Block {
     pending_erase: Option<(u32, u32)>,
     /// 0: F4 KEYR+0x04/CR+0x10/LOCK31, 1: F1/F0/F3 LOCK7, 2: L4/WB/WL KEYR+0x08/CR+0x14.
     flash_layout: u32,
+    flash_bank_base: u32,
+    flash_bank_size: u32,
 }
 
 /// Sticky register file for an unmodeled window (`stm32_mmio`).
@@ -1316,6 +1318,8 @@ impl Engine {
             idcode,
             pending_erase: None,
             flash_layout: 0,
+            flash_bank_base: self.flash_base,
+            flash_bank_size: self.flash_size,
         };
         block.reset();
         let index = self.devs.len();
@@ -1333,6 +1337,14 @@ impl Engine {
         self.flash_close_pending = false;
         self.flash_pending_erase = None;
         self.flash_skip_erase = None;
+        for dev in &mut self.devs {
+            if let Dev::F4(block) = dev {
+                if block.kind == F4_FLASH {
+                    block.flash_bank_base = base;
+                    block.flash_bank_size = size;
+                }
+            }
+        }
     }
 
     /// Boot-alias address for a main-flash location, when the bank sits at `0x08000000`.
@@ -1373,9 +1385,13 @@ impl Engine {
     }
 
     pub fn set_flash_layout(&mut self, index: usize, layout: u32) {
+        let bank_base = self.flash_base;
+        let bank_size = self.flash_size;
         if let Some(Dev::F4(block)) = self.devs.get_mut(index) {
             if block.kind == F4_FLASH {
                 block.flash_layout = layout;
+                block.flash_bank_base = bank_base;
+                block.flash_bank_size = bank_size;
                 block.reset();
             }
         }
@@ -9482,8 +9498,11 @@ impl F4Block {
                             let snb = (new >> 3) & 0xF;
                             self.pending_erase = Some(f4_flash_sector(snb));
                         } else if self.flash_layout == 2 {
-                            let page = (new >> 3) & 0xFF;
-                            self.pending_erase = Some((0x0800_0000 + page * 0x800, 0x800));
+                            self.pending_erase = l4_page_erase(
+                                self.flash_bank_base,
+                                self.flash_bank_size,
+                                new,
+                            );
                         } else {
                             let page = (new >> 3) & 0x7F;
                             self.pending_erase = Some((0x0800_0000 + page * 0x400, 0x400));
@@ -9535,6 +9554,26 @@ impl F4Block {
             _ => new,
         }
     }
+}
+
+/// STM32L4-style 2 KiB page erase. Dual-bank parts (`flash_size > 256 KiB`)
+/// honor `FLASH_CR.BKER`; single-bank parts ignore it. Out-of-range pages
+/// are dropped so an invalid `PNB` cannot touch memory outside the bank.
+fn l4_page_erase(flash_base: u32, flash_size: u32, cr: u32) -> Option<(u32, u32)> {
+    if flash_size == 0 {
+        return None;
+    }
+    let pnb = (cr >> 3) & 0xFF;
+    let mut addr = flash_base.wrapping_add(pnb.wrapping_mul(0x800));
+    if flash_size > 256 * 1024 && (cr >> 11) & 1 != 0 {
+        addr = addr.wrapping_add(flash_size / 2);
+    }
+    let page_end = u64::from(addr).saturating_add(0x800);
+    let bank_end = u64::from(flash_base).saturating_add(u64::from(flash_size));
+    if u64::from(addr) < u64::from(flash_base) || page_end > bank_end {
+        return None;
+    }
+    Some((addr, 0x800))
 }
 
 fn f4_flash_sector(snb: u32) -> (u32, u32) {
@@ -13525,6 +13564,46 @@ mod tests {
         assert_ne!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & 1, 0, "EOP");
         assert_eq!(eng.on_mmio_read(0x4002_2010, 4).unwrap() & (1 << 16), 0, "BSY");
         assert_eq!(eng.take_flash_erase(), Some((0x0800_4000, 0x800)));
+        // Dual-bank BKER selects Bank 2: base + size/2 + PNB*2KiB.
+        assert!(matches!(
+            eng.on_mmio_write(
+                0x4002_2014,
+                4,
+                (1 << 1) | (8 << 3) | (1 << 11) | (1 << 16)
+            ),
+            Effect::Done
+        ));
+        assert_eq!(eng.take_flash_erase(), Some((0x0808_4000, 0x800)));
+        // PNB 200 starts past a 256 KiB bank and must not schedule an erase.
+        eng.set_flash_window(0x0800_0000, 256 * 1024);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2014, 4, (1 << 1) | (200 << 3) | (1 << 16)),
+            Effect::Done
+        ));
+        assert_eq!(eng.take_flash_erase(), None);
+
+        let mut single = Engine::new();
+        let index = single.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
+        single.set_flash_layout(index, 2);
+        single.set_flash_window(0x0800_0000, 256 * 1024);
+        assert!(matches!(
+            single.on_mmio_write(0x4002_2008, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            single.on_mmio_write(0x4002_2008, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        // Single-bank parts ignore BKER and erase PNB 127 at the end of 256 KiB.
+        assert!(matches!(
+            single.on_mmio_write(
+                0x4002_2014,
+                4,
+                (1 << 1) | (127 << 3) | (1 << 11) | (1 << 16)
+            ),
+            Effect::Done
+        ));
+        assert_eq!(single.take_flash_erase(), Some((0x0803_F800, 0x800)));
         // F1 KEYR offset must not unlock an L4 controller.
         let mut locked = Engine::new();
         let index = locked.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();

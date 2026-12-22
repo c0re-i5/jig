@@ -1554,7 +1554,7 @@ impl Campaign {
                 let ff = vec![0xFFu8; esize as usize];
                 write_mem(self.uc, ebase, &ff)?;
                 if self.host.flash_alias_size > 0 {
-                    mirror_flash_bytes(self.uc, ebase, &ff)?;
+                    mirror_flash_bytes(self.uc, ebase, &ff, self.host.flash_alias_size)?;
                 }
                 unsafe {
                     unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
@@ -2490,14 +2490,21 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
     Ok(())
 }
 
-fn mirror_flash_bytes(uc: *mut c_void, addr: u32, bytes: &[u8]) -> Result<(), String> {
-    if addr < 0x0800_0000 || bytes.is_empty() {
+fn mirror_flash_bytes(
+    uc: *mut c_void,
+    addr: u32,
+    bytes: &[u8],
+    alias_size: u32,
+) -> Result<(), String> {
+    if addr < 0x0800_0000 || bytes.is_empty() || alias_size == 0 {
         return Ok(());
     }
     let alias = addr - 0x0800_0000;
-    // The boot alias is optional. A missing window is not an erase failure.
-    let _ = write_mem(uc, alias, bytes);
-    Ok(())
+    let end = u64::from(alias).saturating_add(bytes.len() as u64);
+    if end > u64::from(alias_size) {
+        return Ok(());
+    }
+    write_mem(uc, alias, bytes)
 }
 
 fn fill_erased_flash(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
@@ -3971,6 +3978,116 @@ run:
         );
         let sr = campaign.read_bytes(0x4002_2010, 4).expect("sr");
         assert_eq!(u32::from_le_bytes(sr.try_into().unwrap()) & (1 << 16), 0);
+    }
+
+    fn l4_program_then_erase_image(bank1: u32, bank2: Option<u32>, erase_cr: u32) -> Vec<u8> {
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2000_5000);
+        push_u32(&mut img, 0x0800_0009);
+        let insn = ldr_pc(&img, 4, 0x70);
+        push_u16(&mut img, insn); // FLASH
+        let insn = ldr_pc(&img, 1, 0x74);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // KEY1
+        let insn = ldr_pc(&img, 1, 0x78);
+        push_u16(&mut img, insn);
+        push_u16(&mut img, 0x60A1); // KEY2
+        push_u16(&mut img, 0x2101); // PG
+        push_u16(&mut img, 0x6161);
+        let insn = ldr_pc(&img, 2, 0x7C);
+        push_u16(&mut img, insn); // bank1 addr
+        let insn = ldr_pc(&img, 0, 0x80);
+        push_u16(&mut img, insn); // marker
+        push_u16(&mut img, 0x6010); // str r0, [r2]
+        if bank2.is_some() {
+            let insn = ldr_pc(&img, 2, 0x84);
+            push_u16(&mut img, insn);
+            push_u16(&mut img, 0x6010);
+        }
+        let insn = ldr_pc(&img, 1, 0x88);
+        push_u16(&mut img, insn); // erase CR
+        push_u16(&mut img, 0x6161);
+        push_u16(&mut img, 0xBE00);
+        while img.len() < 0x70 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4002_2000);
+        push_u32(&mut img, 0x4567_0123);
+        push_u32(&mut img, 0xCDEF_89AB);
+        push_u32(&mut img, bank1);
+        push_u32(&mut img, 0xA5A5_5A5A);
+        push_u32(&mut img, bank2.unwrap_or(bank1));
+        push_u32(&mut img, erase_cr);
+        img
+    }
+
+    fn boot_l4_flash(flash_kb: u32, img: &[u8]) -> Campaign {
+        let cfg = parse_config(
+            serde_yaml::from_str(&format!(
+                "name: l4bank\narch: cortex-m\nchip: stm32l4\ncpu: cortex-m4f\nchip_config:\n  flash_kb: {flash_kb}\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n  halt_on_bkpt: true\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        Campaign::boot(&cfg, img).expect("boot")
+    }
+
+    #[test]
+    fn l4_dual_bank_erase_honors_bker_without_clobbering_the_other_bank() {
+        let marker = 0xA5A5_5A5Au32.to_le_bytes();
+        let bank1 = 0x0800_4000;
+        let bank2 = 0x0808_4000;
+
+        let img = l4_program_then_erase_image(
+            bank1,
+            Some(bank2),
+            (1 << 1) | (8 << 3) | (1 << 16),
+        );
+        let mut campaign = boot_l4_flash(1024, &img);
+        let stop = campaign.execute(80, 1000, None, false).expect("bank1 erase");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        assert_eq!(campaign.read_bytes(bank1, 4).expect("bank1"), vec![0xFF; 4]);
+        assert_eq!(campaign.read_bytes(bank2, 4).expect("bank2"), marker);
+        assert_eq!(campaign.read_bytes(0x0000_4000, 4).expect("alias bank1"), vec![0xFF; 4]);
+        assert_eq!(campaign.read_bytes(0x0008_4000, 4).expect("alias bank2"), marker);
+
+        let img = l4_program_then_erase_image(
+            bank1,
+            Some(bank2),
+            (1 << 1) | (8 << 3) | (1 << 11) | (1 << 16),
+        );
+        let mut campaign = boot_l4_flash(1024, &img);
+        let stop = campaign.execute(80, 1000, None, false).expect("bank2 erase");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        assert_eq!(campaign.read_bytes(bank1, 4).expect("bank1"), marker);
+        assert_eq!(campaign.read_bytes(bank2, 4).expect("bank2"), vec![0xFF; 4]);
+        assert_eq!(campaign.read_bytes(0x0000_4000, 4).expect("alias bank1"), marker);
+        assert_eq!(
+            campaign.read_bytes(0x0008_4000, 4).expect("alias bank2"),
+            vec![0xFF; 4]
+        );
+    }
+
+    #[test]
+    fn l4_single_bank_erase_ignores_bker_and_stays_inside_256k() {
+        let marker = 0xA5A5_5A5Au32.to_le_bytes();
+        let bank1 = 0x0800_4000;
+        let last = 0x0803_F800;
+        let img = l4_program_then_erase_image(
+            bank1,
+            Some(last),
+            (1 << 1) | (127 << 3) | (1 << 11) | (1 << 16),
+        );
+        let mut campaign = boot_l4_flash(256, &img);
+        let stop = campaign.execute(80, 1000, None, false).expect("single bank");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        assert_eq!(campaign.read_bytes(bank1, 4).expect("kept"), marker);
+        assert_eq!(campaign.read_bytes(last, 4).expect("erased"), vec![0xFF; 4]);
+        assert_eq!(campaign.read_bytes(0x0000_4000, 4).expect("alias kept"), marker);
+        assert_eq!(
+            campaign.read_bytes(0x0003_F800, 4).expect("alias erased"),
+            vec![0xFF; 4]
+        );
     }
 }
 
