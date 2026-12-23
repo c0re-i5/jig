@@ -73,6 +73,9 @@ pub struct InspectReport {
     pub segments: Vec<(u32, u32)>,
     pub entry: Option<u32>,
     pub vector: Option<VectorInfo>,
+    /// Every plausible Cortex-M table, including a bootloader table at the
+    /// load base and an application table at a later offset.
+    pub vector_candidates: Vec<VectorInfo>,
     pub peripherals: Vec<PeripheralHit>,
     pub suggested_chip: Option<String>,
     pub has_usb_otg_fs: bool,
@@ -444,11 +447,17 @@ pub fn firmware_initial_sp(loaded: &LoadedFirmware, vector_base: u32) -> Option<
     } else {
         return None;
     };
-    if sp > CORTEX_M_SRAM_LO && sp <= CORTEX_M_SRAM_HI && sp & 3 == 0 {
+    let sp = align_initial_sp(sp);
+    if sp > CORTEX_M_SRAM_LO && sp <= CORTEX_M_SRAM_HI {
         Some(sp)
     } else {
         None
     }
+}
+
+/// Cortex-M hardware ignores the low two bits of an exception stack pointer.
+pub fn align_initial_sp(sp: u32) -> u32 {
+    sp & !3
 }
 
 /// Bytes reserved below an uncovered initial SP when no tighter bound exists.
@@ -607,6 +616,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         DEFAULT_FLASH_BASE
     };
     let loaded = load_firmware(raw, default_base)?;
+    let vector_candidates = detect_vector_tables(&loaded);
     let vector = detect_vector_table(&loaded);
 
     let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
@@ -685,6 +695,7 @@ pub fn inspect_firmware(raw: &[u8], base_override: Option<u32>) -> Result<Inspec
         segments: loaded.segments,
         entry: loaded.entry,
         vector,
+        vector_candidates,
         peripherals,
         suggested_chip,
         has_usb_otg_fs,
@@ -744,8 +755,29 @@ pub fn label_for_chip(chip: &str, base: u32) -> Option<&'static str> {
 
 /// Cortex-M vector table: initial SP in SRAM and a Thumb reset handler in flash.
 pub fn detect_vector_table(loaded: &LoadedFirmware) -> Option<VectorInfo> {
-    if let Some(found) = vector_at(loaded, loaded.base) {
+    if let Some(found) = detect_vector_tables(loaded).into_iter().next() {
         return Some(found);
+    }
+    if loaded.image.len() >= 8 {
+        let sp = u32::from_le_bytes(loaded.image[0..4].try_into().unwrap());
+        let reset = u32::from_le_bytes(loaded.image[4..8].try_into().unwrap());
+        return Some(VectorInfo {
+            address: loaded.base,
+            initial_sp: align_initial_sp(sp),
+            reset_vector: reset,
+            reset_pc: reset & !1,
+            thumb: (reset & 1) != 0,
+        });
+    }
+    None
+}
+
+/// Plausible vector tables in scan order: the load base first, then later
+/// 128-byte-aligned candidates inside each load segment.
+pub fn detect_vector_tables(loaded: &LoadedFirmware) -> Vec<VectorInfo> {
+    let mut found = Vec::new();
+    if let Some(info) = vector_at(loaded, loaded.base) {
+        found.push(info);
     }
     for &(start, end) in &loaded.segments {
         let mut addr = start;
@@ -755,8 +787,8 @@ pub fn detect_vector_table(loaded: &LoadedFirmware) -> Option<VectorInfo> {
         let limit = start.saturating_add(0x1_0000).min(end);
         while addr.saturating_add(8) <= limit {
             if addr != loaded.base {
-                if let Some(found) = vector_at(loaded, addr) {
-                    return Some(found);
+                if let Some(info) = vector_at(loaded, addr) {
+                    found.push(info);
                 }
             }
             addr = match addr.checked_add(0x80) {
@@ -765,22 +797,27 @@ pub fn detect_vector_table(loaded: &LoadedFirmware) -> Option<VectorInfo> {
             };
         }
     }
-    if loaded.image.len() >= 8 {
-        let sp = u32::from_le_bytes(loaded.image[0..4].try_into().unwrap());
-        let reset = u32::from_le_bytes(loaded.image[4..8].try_into().unwrap());
-        return Some(VectorInfo {
-            address: loaded.base,
-            initial_sp: sp,
-            reset_vector: reset,
-            reset_pc: reset & !1,
-            thumb: (reset & 1) != 0,
-        });
-    }
-    None
+    found
 }
 
 pub fn vector_table_valid(loaded: &LoadedFirmware, address: u32) -> bool {
     vector_at(loaded, address).is_some()
+}
+
+/// True when the reset handler's first halfword is `0x0000`.
+pub fn reset_target_zeroed(loaded: &LoadedFirmware, vector_base: u32) -> bool {
+    let Some(reset) = read_image_u32(loaded, vector_base.saturating_add(4)) else {
+        return false;
+    };
+    let pc = reset & !1;
+    if pc < loaded.base {
+        return pc == 0;
+    }
+    let off = (pc - loaded.base) as usize;
+    match loaded.image.get(off..off + 2) {
+        Some(bytes) => bytes == [0, 0],
+        None => true,
+    }
 }
 
 fn vector_at(loaded: &LoadedFirmware, address: u32) -> Option<VectorInfo> {
@@ -795,7 +832,7 @@ fn vector_at(loaded: &LoadedFirmware, address: u32) -> Option<VectorInfo> {
     }
     Some(VectorInfo {
         address,
-        initial_sp: sp,
+        initial_sp: align_initial_sp(sp),
         reset_vector: reset,
         reset_pc,
         thumb: true,
@@ -812,8 +849,8 @@ fn read_image_u32(loaded: &LoadedFirmware, address: u32) -> Option<u32> {
 }
 
 fn plausible_sp(sp: u32) -> bool {
+    let sp = align_initial_sp(sp);
     sp != 0
-        && sp & 3 == 0
         && ((0x1FFF_0000..0x4000_0000).contains(&sp) || (0x1000_0000..0x1002_0000).contains(&sp))
 }
 
@@ -1594,6 +1631,8 @@ pub fn label_peripheral(base: u32, is_f1: bool) -> Option<&'static str> {
         0x4000_6800 => Some("CAN2"),
         0x4000_7000 => Some("PWR"),
         0x4000_7400 => Some("DAC"),
+        0x4000_7800 => Some("UART7"),
+        0x4000_7C00 => Some("UART8"),
         0x4001_0000 => Some("TIM1"),
         0x4001_0400 => Some("TIM8"),
         0x4001_1000 => Some("USART1"),
@@ -1654,6 +1693,16 @@ pub fn format_inspect_text(report: &InspectReport) -> String {
             "  reset_vector: {:#010x} ({thumb}, target {:#010x})",
             vec.reset_vector, vec.reset_pc
         );
+    }
+    if report.vector_candidates.len() > 1 {
+        let _ = writeln!(out, "vector_candidates: {}", report.vector_candidates.len());
+        for candidate in &report.vector_candidates {
+            let _ = writeln!(
+                out,
+                "  {:#010x} sp {:#010x} reset {:#010x}",
+                candidate.address, candidate.initial_sp, candidate.reset_pc
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -1718,6 +1767,22 @@ pub fn format_inspect_json(report: &InspectReport) -> String {
             let _ = writeln!(out, "  \"vector\": null,");
         }
     }
+    let _ = write!(out, "  \"vector_candidates\": [");
+    for (i, candidate) in report.vector_candidates.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{{\"address\": \"{:#010x}\", \"initial_sp\": \"{:#010x}\", \"reset_vector\": \"{:#010x}\", \"reset_pc\": \"{:#010x}\", \"thumb\": {}}}",
+            candidate.address,
+            candidate.initial_sp,
+            candidate.reset_vector,
+            candidate.reset_pc,
+            candidate.thumb
+        );
+    }
+    out.push_str("],\n");
     match &report.suggested_chip {
         Some(chip) => {
             let _ = writeln!(out, "  \"suggested_chip\": \"{chip}\",");
@@ -2836,5 +2901,60 @@ mod tests {
             spans.iter().all(|&(start, _)| start != 0x4000_0000),
             "{spans:?}"
         );
+    }
+
+    #[test]
+    fn unaligned_initial_sp_is_accepted_after_rounding_down() {
+        let mut blob = vec![0u8; 0x40];
+        blob[0..4].copy_from_slice(&0x2001_FFFFu32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0x0800_0011u32.to_le_bytes());
+        blob[0x10] = 0xFE;
+        blob[0x11] = 0xE7;
+        let loaded = load_firmware(&blob, 0x0800_0000).expect("load");
+        assert!(vector_table_valid(&loaded, 0x0800_0000));
+        let found = detect_vector_table(&loaded).expect("vector");
+        assert_eq!(found.address, 0x0800_0000);
+        assert_eq!(found.initial_sp, 0x2001_FFFC);
+        assert_eq!(
+            firmware_initial_sp(&loaded, 0x0800_0000),
+            Some(0x2001_FFFC)
+        );
+    }
+
+    #[test]
+    fn reset_target_zeroed_detects_empty_handler_halfwords() {
+        let mut blob = vec![0u8; 0x40];
+        blob[0..4].copy_from_slice(&0x2001_0000u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0x0800_0021u32.to_le_bytes());
+        let loaded = load_firmware(&blob, 0x0800_0000).expect("load");
+        assert!(reset_target_zeroed(&loaded, 0x0800_0000));
+        blob[0x20] = 0xFE;
+        blob[0x21] = 0xE7;
+        let loaded = load_firmware(&blob, 0x0800_0000).expect("load");
+        assert!(!reset_target_zeroed(&loaded, 0x0800_0000));
+    }
+
+    #[test]
+    fn inspect_reports_bootloader_and_application_vector_tables() {
+        let mut blob = vec![0u8; 0x200];
+        blob[0..4].copy_from_slice(&0x2001_0000u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0x0800_0101u32.to_le_bytes());
+        blob[0x100..0x104].copy_from_slice(&0x2001_8000u32.to_le_bytes());
+        blob[0x104..0x108].copy_from_slice(&0x0800_0181u32.to_le_bytes());
+        blob[0x100 + 0x80] = 0xFE;
+        blob[0x100 + 0x81] = 0xE7;
+        let report = inspect_firmware(&blob, Some(0x0800_0000)).expect("inspect");
+        assert_eq!(report.vector.as_ref().map(|v| v.address), Some(0x0800_0000));
+        let addresses: Vec<u32> = report
+            .vector_candidates
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect();
+        assert!(addresses.contains(&0x0800_0000), "{addresses:?}");
+        assert!(addresses.contains(&0x0800_0100), "{addresses:?}");
+        let text = format_inspect_text(&report);
+        assert!(text.contains("vector_candidates:"), "{text}");
+        let json = format_inspect_json(&report);
+        assert!(json.contains("\"vector_candidates\""), "{json}");
     }
 }

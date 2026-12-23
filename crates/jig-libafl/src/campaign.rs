@@ -44,6 +44,7 @@ pub struct BootReport {
     pub boot_slow: u64,
     pub boot_ms: f64,
     pub status: String,
+    pub boot_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +163,7 @@ pub struct Campaign {
     all_usbs: Vec<String>,
     writable_flash_pages: Vec<u32>,
     vector_base: u32,
+    boot_warnings: Vec<String>,
     cpuid: u32,
     boot_mode_vector: bool,
     boot_sp: Option<u32>,
@@ -273,15 +275,34 @@ impl Campaign {
         }
         if let Some(index) = campaign.usb {
             if !campaign.eng.usb_cdc_ready(index as usize) {
-                return Err(format!(
-                    "usb cdc on {} was not ready at the checkpoint after {} instructions ({status}: {detail})",
+                let diagnostic = format!(
+                    "usb cdc on {} did not enumerate by the checkpoint after {} instructions ({status}: {detail})",
                     campaign.usb_name,
                     stop.instructions,
                     status = stop.status,
                     detail = stop.detail
-                ));
+                );
+                let allow_uart = config
+                    .fuzz
+                    .as_ref()
+                    .map(|fuzz| fuzz.usb_fallback_uart)
+                    .unwrap_or(true);
+                if allow_uart {
+                    if let Some(uart_name) = campaign.active_uart_after_boot() {
+                        let warning =
+                            format!("{diagnostic}; falling back to active uart {uart_name}");
+                        eprintln!("jig-libafl: {warning}");
+                        campaign.boot_warnings.push(warning);
+                        campaign.fallback_to_uart(&uart_name, config)?;
+                    } else {
+                        return Err(diagnostic);
+                    }
+                } else {
+                    return Err(diagnostic);
+                }
+            } else {
+                let _ = campaign.eng.usb_cdc_drain_in(index as usize);
             }
-            let _ = campaign.eng.usb_cdc_drain_in(index as usize);
         }
         campaign.capture()?;
         campaign.eng.irq_finish(stop.status == "fault");
@@ -292,6 +313,7 @@ impl Campaign {
             boot_slow: campaign.host.slow,
             boot_ms: started.elapsed().as_secs_f64() * 1000.0,
             status: stop.status,
+            boot_warnings: campaign.boot_warnings.clone(),
         };
         Ok(campaign)
     }
@@ -329,14 +351,29 @@ impl Campaign {
         } else {
             config.boot.vector_base
         };
+        let mut boot_warnings = Vec::new();
         if config.boot.mode == "vector"
             && !crate::firmware::vector_table_valid(&loaded, vector_base)
         {
-            if let Some(found) = crate::firmware::detect_vector_table(&loaded) {
+            if config.boot.vector_base_set {
+                boot_warnings.push(format!(
+                    "boot.vector_base {vector_base:#010x} is not a plausible Cortex-M vector table"
+                ));
+            } else if let Some(found) = crate::firmware::detect_vector_table(&loaded) {
                 if crate::firmware::vector_table_valid(&loaded, found.address) {
                     vector_base = found.address;
                 }
             }
+        }
+        if config.boot.mode == "vector"
+            && crate::firmware::reset_target_zeroed(&loaded, vector_base)
+        {
+            boot_warnings.push(format!(
+                "reset target from vector table {vector_base:#010x} points into zeroed memory"
+            ));
+        }
+        for warning in &boot_warnings {
+            eprintln!("jig-libafl: {warning}");
         }
         let mut prepared = config.clone();
         crate::config::register_firmware_sram(&mut prepared, firmware, &loaded, vector_base)?;
@@ -659,6 +696,7 @@ impl Campaign {
             all_usbs: usbs,
             writable_flash_pages: Vec::new(),
             vector_base,
+            boot_warnings,
             cpuid: cpu.cpuid,
             boot_mode_vector: config.boot.mode == "vector",
             boot_sp: config.boot.sp,
@@ -708,6 +746,7 @@ impl Campaign {
                 boot_slow: 0,
                 boot_ms: 0.0,
                 status: "boot".into(),
+                boot_warnings: Vec::new(),
             },
         };
         Ok(campaign)
@@ -1343,6 +1382,69 @@ impl Campaign {
             .is_some_and(|index| self.eng.usb_cdc_ready(index as usize))
     }
 
+    /// Resolved Cortex-M vector table base used for this boot.
+    pub fn vector_base(&self) -> u32 {
+        self.vector_base
+    }
+
+    /// UART selected for fuzz input, including a USB CDC fallback.
+    pub fn fuzz_uart(&self) -> Option<u32> {
+        self.uart
+    }
+
+    fn active_uart_after_boot(&mut self) -> Option<String> {
+        let mut best: Option<(String, usize)> = None;
+        for (name, bytes) in self.drain_all_uarts() {
+            let printable = bytes
+                .iter()
+                .copied()
+                .filter(|byte| (0x20..=0x7e).contains(byte))
+                .count();
+            if printable == 0 {
+                continue;
+            }
+            let total = bytes.len();
+            match &best {
+                Some((_, best_total)) if *best_total >= total => {}
+                _ => best = Some((name, total)),
+            }
+        }
+        if let Some((name, _)) = best {
+            return Some(name);
+        }
+        let mut rx: Vec<(String, bool, u32, u32)> = self
+            .uart_rx_snapshot()
+            .into_iter()
+            .filter(|(_, receiver, rxneie, polls, reads)| {
+                *receiver && (*rxneie || *polls > 0 || *reads > 0) && (*reads > 0 || *polls > 0)
+            })
+            .map(|(name, _, rxneie, polls, reads)| (name, rxneie, polls, reads))
+            .collect();
+        rx.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        rx.into_iter().next().map(|(name, _, _, _)| name)
+    }
+
+    fn fallback_to_uart(&mut self, name: &str, config: &MachineConfig) -> Result<(), String> {
+        let Some((_, index)) = self.all_uarts.iter().find(|(uart, _)| uart == name) else {
+            return Err(format!("active uart {name} is not mapped"));
+        };
+        self.uart = Some(*index);
+        self.usb = None;
+        if self.uart_max == 0 {
+            self.uart_max = config
+                .fuzz
+                .as_ref()
+                .and_then(|fuzz| fuzz.usb_max)
+                .unwrap_or(4096);
+        }
+        Ok(())
+    }
+
     pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
         let mut buf = [0u8; 4];
         read_mem(self.uc, self.sram_base + offset, &mut buf)?;
@@ -1702,11 +1804,15 @@ impl Campaign {
                 });
             }
             if cap != 0 && total >= cap {
-                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0);
-                return Err(format!(
-                    "usb cdc on {} was not ready before the boot limit of {cap} instructions (pc {pc:#x})",
-                    self.usb_name
-                ));
+                self.host.fallbacks = fallbacks;
+                self.host.slow = slow;
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
+                return Ok(RunStop {
+                    status: "boot".into(),
+                    detail: String::new(),
+                    instructions: total,
+                    pc,
+                });
             }
             if timeout_ms != 0 && started.elapsed() >= timeout {
                 return Err(format!(
