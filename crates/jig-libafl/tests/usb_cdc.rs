@@ -229,7 +229,7 @@ devices:
         Err(err) => err,
         Ok(_) => panic!("boot should fail when the CDC host never enumerates"),
     };
-    assert!(err.contains("was not ready before the boot limit"), "{err}");
+    assert!(err.contains("did not enumerate by the checkpoint"), "{err}");
     assert!(err.contains("otg_fs"), "{err}");
 }
 

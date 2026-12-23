@@ -116,7 +116,7 @@ const FUZZ_KEYS: &[&str] = &[
 ];
 const BUFFER_KEYS: &[&str] = &["address", "max_size", "length_address"];
 const UART_FUZZ_KEYS: &[&str] = &["name", "max_size"];
-const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline", "out_ep", "mux", "ep0"];
+const USB_CDC_FUZZ_KEYS: &[&str] = &["max_size", "newline", "out_ep", "mux", "ep0", "fallback"];
 const BUS_FUZZ_KEYS: &[&str] = &["name", "max_size", "fallback"];
 const CHECKPOINT_KEYS: &[&str] = &[
     "mode",
@@ -177,6 +177,9 @@ pub struct Region {
 pub struct BootConfig {
     pub mode: String,
     pub vector_base: u32,
+    /// True when YAML named `boot.vector_base`. Chip defaults leave this false
+    /// so boot can still scan for a table after a boot gap.
+    pub vector_base_set: bool,
     pub sp: Option<u32>,
     pub entry: Option<u32>,
 }
@@ -258,6 +261,9 @@ pub struct FuzzConfig {
     pub usb_mux: bool,
     /// Allow EP0 class/vendor SETUP injection from fuzz input.
     pub usb_ep0: bool,
+    /// When USB CDC is not ready at the checkpoint, fall back to an active UART.
+    /// `fuzz.usb_cdc.fallback: none` keeps the USB requirement strict.
+    pub usb_fallback_uart: bool,
     /// `i2c` or `spi` target. Matches a device `name` or the peripheral it
     /// attaches to. `None` is the first `devices` entry of that kind.
     pub bus_name: Option<String>,
@@ -361,6 +367,7 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
         BootConfig {
             mode: "vector".to_string(),
             vector_base: load_base,
+            vector_base_set: false,
             sp: None,
             entry: None,
         }
@@ -1575,6 +1582,8 @@ fn f4_peripherals(hse: u32, hsi: u32, idcode: u32, has_eth: bool, has_otg_hs: bo
     regions.push(slot("can2", 0x4000_6800, "stm32_mmio"));
     regions.push(slot("pwr", 0x4000_7000, "stm32_pwr"));
     regions.push(slot("dac", 0x4000_7400, "stm32_mmio"));
+    regions.push(usart("uart7", 0x4000_7800, 82));
+    regions.push(usart("uart8", 0x4000_7C00, 83));
     regions.push(usart("usart1", 0x4001_1000, 37));
     regions.push(usart("usart6", 0x4001_1400, 71));
     regions.push(slot("adc", 0x4001_2000, "stm32_adc"));
@@ -2458,6 +2467,7 @@ fn parse_boot(value: Option<&Value>) -> Result<BootConfig, String> {
         return Ok(BootConfig {
             mode: "vector".into(),
             vector_base: 0,
+            vector_base_set: false,
             sp: None,
             entry: None,
         });
@@ -2466,6 +2476,7 @@ fn parse_boot(value: Option<&Value>) -> Result<BootConfig, String> {
         return Ok(BootConfig {
             mode: "vector".into(),
             vector_base: 0,
+            vector_base_set: false,
             sp: None,
             entry: None,
         });
@@ -2476,6 +2487,7 @@ fn parse_boot(value: Option<&Value>) -> Result<BootConfig, String> {
     if mode != "vector" && mode != "entry" {
         return Err("boot.mode must be 'vector' or 'entry'".into());
     }
+    let vector_base_set = matches!(raw.get("vector_base"), Some(item) if !item.is_null());
     let vector_base = match raw.get("vector_base") {
         Some(item) if !item.is_null() => parse_u32(item, "boot.vector_base")?,
         _ => 0,
@@ -2488,6 +2500,7 @@ fn parse_boot(value: Option<&Value>) -> Result<BootConfig, String> {
     Ok(BootConfig {
         mode,
         vector_base,
+        vector_base_set,
         sp,
         entry,
     })
@@ -2852,6 +2865,7 @@ fn parse_fuzz(value: &Value, run: &RunConfig) -> Result<FuzzConfig, String> {
         usb_out_ep: usb_fuzz.out_ep,
         usb_mux: usb_fuzz.mux,
         usb_ep0: usb_fuzz.ep0,
+        usb_fallback_uart: usb_fuzz.fallback_uart,
         bus_name: bus.name,
         bus_max: bus.max_size,
         bus_fallback: bus.fallback,
@@ -2912,13 +2926,27 @@ fn parse_bus_fuzz(value: Option<&Value>, what: &str) -> Result<BusFuzzParts, Str
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct UsbCdcFuzz {
     max_size: Option<usize>,
     newline: bool,
     out_ep: Option<u8>,
     mux: bool,
     ep0: bool,
+    fallback_uart: bool,
+}
+
+impl Default for UsbCdcFuzz {
+    fn default() -> Self {
+        Self {
+            max_size: None,
+            newline: false,
+            out_ep: None,
+            mux: false,
+            ep0: false,
+            fallback_uart: true,
+        }
+    }
 }
 
 fn parse_usb_out_ep(value: Option<&Value>, what: &str) -> Result<Option<u8>, String> {
@@ -2938,12 +2966,14 @@ fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<UsbCdcFuzz, String> {
     let Some(value) = value else {
         return Ok(UsbCdcFuzz {
             max_size: Some(4096),
+            fallback_uart: true,
             ..UsbCdcFuzz::default()
         });
     };
     if value.is_null() {
         return Ok(UsbCdcFuzz {
             max_size: Some(4096),
+            fallback_uart: true,
             ..UsbCdcFuzz::default()
         });
     }
@@ -2971,12 +3001,21 @@ fn parse_usb_cdc_fuzz(value: Option<&Value>) -> Result<UsbCdcFuzz, String> {
         None | Some(Value::Null) => false,
         Some(item) => bool_val(item, "fuzz.usb_cdc.ep0")?,
     };
+    let fallback_uart = match spec.get("fallback") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) if text == "uart" => true,
+        Some(Value::String(text)) if text == "none" => false,
+        Some(_) => {
+            return Err("fuzz.usb_cdc.fallback must be 'uart' or 'none'".into());
+        }
+    };
     Ok(UsbCdcFuzz {
         max_size: Some(max_size as usize),
         newline,
         out_ep: parse_usb_out_ep(spec.get("out_ep"), "fuzz.usb_cdc.out_ep")?,
         mux,
         ep0,
+        fallback_uart,
     })
 }
 
@@ -4192,6 +4231,7 @@ firmware: firmware.img
         .unwrap();
         assert_eq!(f407.cpu.as_deref(), Some("cortex-m4f"));
         assert_eq!(f407.boot.vector_base, 0x0800_0000);
+        assert!(!f407.boot.vector_base_set);
         assert_eq!(f407.unmapped.action, "log");
         let flash = region(&f407, "flash");
         assert_eq!(
@@ -4270,7 +4310,11 @@ firmware: firmware.img
             .unwrap()
             .1;
         assert_eq!(flash_size, &0x0400u16.to_le_bytes());
-        assert_eq!(f407.memory.len(), 68);
+        assert_eq!(region(&f407, "uart7").base, 0x4000_7800);
+        assert_eq!(num_config(&region(&f407, "uart7").config, "rx_irq"), Some(82));
+        assert_eq!(region(&f407, "uart8").base, 0x4000_7C00);
+        assert_eq!(num_config(&region(&f407, "uart8").config, "rx_irq"), Some(83));
+        assert_eq!(f407.memory.len(), 70);
 
         let f405 = parse_config(
             serde_yaml::from_str("name: a\narch: cortex-m\nchip: stm32f405\n").unwrap(),
@@ -4281,7 +4325,7 @@ firmware: firmware.img
             .iter()
             .all(|r| r.name != "eth" && r.name != "otg_hs"));
         assert!(f405.memory.iter().any(|r| r.name == "otg_fs"));
-        assert_eq!(f405.memory.len(), 66);
+        assert_eq!(f405.memory.len(), 68);
 
         let f429 = parse_config(
             serde_yaml::from_str(
@@ -4695,6 +4739,35 @@ devices:
         assert_eq!(fuzz.usb_out_ep, None);
         assert!(!fuzz.usb_mux);
         assert!(!fuzz.usb_ep0);
+        assert!(fuzz.usb_fallback_uart);
+
+        let strict = parse_config(
+            serde_yaml::from_str(
+                r#"
+name: fs
+arch: cortex-m
+chip: stm32f407
+devices:
+  - {name: console, kind: usb_cdc, peripheral: otg_fs}
+fuzz:
+  mode: usb_cdc
+  usb_cdc: {fallback: none}
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!strict.fuzz.as_ref().unwrap().usb_fallback_uart);
+
+        let explicit = parse_config(
+            serde_yaml::from_str(
+                "name: b\narch: cortex-m\nchip: stm32f407\nboot:\n  mode: vector\n  vector_base: 0x08000000\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(explicit.boot.vector_base_set);
+        assert_eq!(explicit.boot.vector_base, 0x0800_0000);
 
         let routed = parse_config(
             serde_yaml::from_str(

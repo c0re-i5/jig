@@ -502,6 +502,28 @@ fn flash_sr_off(layout: u32) -> u32 {
     }
 }
 
+/// F1 `FLASH_SR.EOP` is bit 5. F4 and L4 keep `EOP` at bit 0.
+fn flash_eop_mask(layout: u32) -> u32 {
+    if layout == 1 {
+        1 << 5
+    } else {
+        1
+    }
+}
+
+/// F1 `FLASH_SR.BSY` is bit 0. F4 and L4 keep `BSY` at bit 16.
+fn flash_bsy_mask(layout: u32) -> u32 {
+    if layout == 1 {
+        1
+    } else {
+        1 << 16
+    }
+}
+
+fn flash_complete_status(layout: u32, status: u32) -> u32 {
+    (status | flash_eop_mask(layout)) & !flash_bsy_mask(layout)
+}
+
 fn flash_cr_off(layout: u32) -> u32 {
     if layout == 2 {
         0x14
@@ -1422,7 +1444,7 @@ impl Engine {
                 continue;
             }
             let sr = flash_sr_off(block.flash_layout);
-            let value = block.word_value(sr) | 1;
+            let value = flash_complete_status(block.flash_layout, block.word_value(sr));
             block.cells.insert(sr, value);
         }
     }
@@ -9442,7 +9464,9 @@ impl F4Block {
                 value
             }
             F4_FLASH if word == flash_key_off(self.flash_layout) || (self.flash_layout != 2 && word == 0x08) || (self.flash_layout == 2 && (word == 0x04 || word == 0x0C)) => 0,
-            F4_FLASH if word == flash_sr_off(self.flash_layout) => stored & !(1 << 16),
+            F4_FLASH if word == flash_sr_off(self.flash_layout) => {
+                stored & !flash_bsy_mask(self.flash_layout)
+            }
             F4_SYSCFG if word == 0x20 => follow(stored, &[(0, 8)]),
             F4_IWDG if word == 0x00 || word == 0x0C => 0,
             F4_RTC if word == 0x0C => {
@@ -9479,7 +9503,9 @@ impl F4Block {
                 }
                 0
             }
-            F4_FLASH if word == flash_sr_off(self.flash_layout) => old & !new & !(1 << 16),
+            F4_FLASH if word == flash_sr_off(self.flash_layout) => {
+                old & !new & !flash_bsy_mask(self.flash_layout)
+            }
             F4_FLASH if word == flash_cr_off(self.flash_layout) => {
                 let (_, lock_bit) = flash_lock_bits(self.flash_layout);
                 let lock = 1 << lock_bit;
@@ -9512,7 +9538,7 @@ impl F4Block {
                     }
                     if self.pending_erase.is_some() {
                         let sr = flash_sr_off(self.flash_layout);
-                        let status = self.word_value(sr) | 1;
+                        let status = flash_complete_status(self.flash_layout, self.word_value(sr));
                         self.cells.insert(sr, status);
                     }
                     return new & !strt;
@@ -13530,7 +13556,60 @@ mod tests {
             Effect::Done
         ));
         assert!(eng.flash_programming_active());
-        assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & (1 << 16), 0);
+        assert_eq!(eng.on_mmio_read(0x4002_200C, 4).unwrap() & 1, 0, "BSY");
+    }
+
+    #[test]
+    fn f1_flash_erase_sets_eop_bit_5_and_clears_bsy() {
+        let mut eng = Engine::new();
+        let index = eng.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
+        eng.set_flash_layout(index, 1);
+        eng.set_flash_window(0x0800_0000, 256 * 1024);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2004, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2004, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        // PER | STRT: F1 STRT is bit 6.
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_2010, 4, (1 << 1) | (1 << 6)),
+            Effect::Done
+        ));
+        let sr = eng.on_mmio_read(0x4002_200C, 4).unwrap();
+        assert_eq!(sr & 1, 0, "F1 BSY must clear when the erase completes");
+        assert_ne!(sr & (1 << 5), 0, "F1 EOP is bit 5");
+        eng.note_flash_eop();
+        let sr = eng.on_mmio_read(0x4002_200C, 4).unwrap();
+        assert_eq!(sr & 1, 0, "note_flash_eop must not leave F1 BSY set");
+        assert_ne!(sr & (1 << 5), 0);
+    }
+
+    #[test]
+    fn f4_flash_erase_keeps_eop_bit_0() {
+        let mut eng = Engine::new();
+        let index = eng.add_f4(F4_FLASH, 0x4002_3C00, 0x400, 0).unwrap();
+        eng.set_flash_layout(index, 0);
+        eng.set_flash_window(0x0800_0000, 1024 * 1024);
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C04, 4, 0x4567_0123),
+            Effect::Done
+        ));
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C04, 4, 0xCDEF_89AB),
+            Effect::Done
+        ));
+        // PER | STRT: F4 STRT is bit 16.
+        assert!(matches!(
+            eng.on_mmio_write(0x4002_3C10, 4, (1 << 1) | (1 << 16)),
+            Effect::Done
+        ));
+        let sr = eng.on_mmio_read(0x4002_3C0C, 4).unwrap();
+        assert_ne!(sr & 1, 0, "F4 EOP is bit 0");
+        assert_eq!(sr & (1 << 16), 0, "F4 BSY");
+        assert_eq!(sr & (1 << 5), 0, "F4 bit 5 is PGAERR, not EOP");
     }
 
     #[test]
