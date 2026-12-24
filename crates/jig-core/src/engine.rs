@@ -768,8 +768,22 @@ pub struct Engine {
     cov_unique: u64,
     idle_edges: u64,
     idle_check_edges: bool,
+    /// Fuzz executions: once the input is drained, newly hit edges no longer
+    /// reset the quiet counter, so an idle loop ends after `idle_limit`.
+    idle_drain_strict: bool,
+    drained_idle_limit: u64,
     pub idle_halted: bool,
     stepping: bool,
+    /// Address at which the current `uc_emu_start` must stop so the
+    /// instruction cap lands exactly. 0 when no partial block is pending.
+    pub limit_until: u32,
+    /// The partial block stopped before running; the next entry runs it up to
+    /// `limit_until`.
+    limit_armed: bool,
+    /// The partial block is running; its entry already happened.
+    limit_running: bool,
+    limit_pcs: [u32; MAX_INSNS],
+    limit_n: u32,
     /// This stepped block contains a Thumb-2 PC pop, so it used to run the
     /// Python instruction hook. `irq_policy` samples those instructions.
     step_policy: bool,
@@ -948,8 +962,15 @@ impl Engine {
             cov_unique: 0,
             idle_edges: 0,
             idle_check_edges: false,
+            idle_drain_strict: false,
+            drained_idle_limit: 0,
             idle_halted: false,
             stepping: false,
+            limit_until: 0,
+            limit_armed: false,
+            limit_running: false,
+            limit_pcs: [0; MAX_INSNS],
+            limit_n: 0,
             step_policy: false,
             step_sample: false,
             hostless: false,
@@ -2419,12 +2440,28 @@ impl Engine {
         if it_expired && !inside_it && !self.consider_block(addr, size) {
             return;
         }
+        if self.native_blocks_only() {
+            self.finish_yielded_native(addr, size);
+            return;
+        }
         self.step_sample = true;
         self.arm_step();
     }
 
     /// Unicorn's interrupt hook. `SVC` is 2 and `BKPT` is 7, matching the Python backend.
     pub fn on_unicorn_intr(&mut self, vector: u32) {
+        // Fetching a magic exception-return address raises interrupt 8. With
+        // no instruction hook the return branch has already run, so unstack
+        // here and let emulation continue at the restored PC.
+        if vector == 8 && self.native_blocks_only() {
+            let pc = self.r32(self.reg_pc).unwrap_or(0);
+            if (pc & !1) >= 0xFFFF_FFE0 && (pc & !1) <= 0xFFFF_FFFE {
+                if self.native_exception_return(pc).is_none() {
+                    self.emu_stop();
+                }
+                return;
+            }
+        }
         if !self.stop_detail.is_empty() {
             self.emu_stop();
             return;
@@ -3082,6 +3119,11 @@ impl Engine {
         if !self.armed {
             return false;
         }
+        if self.limit_armed && self.native_blocks_only() {
+            // Second entry: this block now runs up to `limit_until`.
+            self.limit_armed = false;
+            self.limit_running = true;
+        }
         self.restore_pending_lr();
         self.in_fast_block = false;
         if self.stepping {
@@ -3119,6 +3161,14 @@ impl Engine {
             }
         }
         if self.idle_halted {
+            self.emu_stop();
+            return false;
+        }
+        if self.native_blocks_only()
+            && !self.limit_running
+            && self.max_instructions != 0
+            && self.instructions >= self.max_instructions
+        {
             self.emu_stop();
             return false;
         }
@@ -3179,6 +3229,10 @@ impl Engine {
         // exception before the rest of a straight-line block retires.
         // Guest SP writes skip the register hook, so realign only after a
         // block or transition that can leave SP[1:0] set.
+        if self.limit_running && self.native_blocks_only() {
+            // Partial block: accounted by `finish_limit_slice` after the stop.
+            return false;
+        }
         if self.stacks_need_align {
             self.align_stacks();
             self.stacks_need_align = false;
@@ -3266,6 +3320,14 @@ impl Engine {
 
     /// When enabled alongside `set_idle`, any newly hit edge in the active
     /// coverage map resets the quiet-instruction counter.
+    /// Enable the drained-input idle rule for fuzz executions.
+    /// `drained_limit` caps the quiet count once the input is consumed (0
+    /// keeps the configured idle limit).
+    pub fn set_idle_drain_strict(&mut self, enabled: bool, drained_limit: u64) {
+        self.idle_drain_strict = enabled;
+        self.drained_idle_limit = drained_limit;
+    }
+
     pub fn set_idle_check_edges(&mut self, enabled: bool) {
         self.idle_check_edges = enabled;
         self.idle_edges = self.cov_unique;
@@ -3301,12 +3363,17 @@ impl Engine {
             self.idle_edges = self.cov_unique;
             return count;
         }
-        if self.idle_check_edges && self.cov_unique != self.idle_edges {
+        if self.idle_check_edges && self.cov_unique != self.idle_edges && !self.idle_drain_strict {
             self.idle_edges = self.cov_unique;
             self.idle_quiet = 0;
             return count;
         }
-        let mut need = self.idle_limit.saturating_sub(self.idle_quiet);
+        let limit = if self.idle_drain_strict && self.drained_idle_limit != 0 {
+            self.idle_limit.min(self.drained_idle_limit)
+        } else {
+            self.idle_limit
+        };
+        let mut need = limit.saturating_sub(self.idle_quiet);
         if need == 0 {
             need = 1;
         }
@@ -4021,6 +4088,57 @@ impl Engine {
         true
     }
 
+    /// Complete an exception return after the branch to the magic return
+    /// address has already executed.
+    ///
+    /// With no instruction hook, `bx lr`, `pop {.., pc}`, `ldr pc`, and the
+    /// Thumb-2 PC loads run natively. When the loaded PC is an EXC_RETURN
+    /// value, the core raises an exception instead of fetching it. At that
+    /// point any software pop has already written its registers and updated
+    /// SP, so the hardware unstack starts at the current banked SP.
+    /// Returns the stacked PC to resume at, or `None` when `pc` is not a
+    /// magic return address.
+    pub fn native_exception_return(&mut self, pc: u32) -> Option<u32> {
+        if !self.native_blocks_only() {
+            return None;
+        }
+        let magic = pc | 1;
+        if !looks_like_exc_return(magic) || pc < 0xFFFF_FFE0 {
+            return None;
+        }
+        let magic = if pc & 1 == 0 { pc | 1 } else { pc };
+        // Drop the fault recorded for the magic fetch.
+        self.fault = false;
+        if self.fault_text.starts_with("exception ") || self.fault_text.contains("fetch") {
+            self.fault_text.clear();
+        }
+        if self.stop_detail.starts_with("exception ") || self.stop_detail.contains("fetch") {
+            self.stop_detail.clear();
+        }
+        let ipsr = self.r32(self.reg_xpsr).map(|v| v & 0x1FF).unwrap_or(0);
+        if ipsr == 0 {
+            self.fail_return("EXC_RETURN used outside handler mode");
+            return None;
+        }
+        if let Some(reason) = exc_return_error(magic, self.fpu) {
+            self.fail_return(&reason);
+            return None;
+        }
+        self.clear_itstate();
+        if !self.exception_return(magic, None) {
+            self.fail_return("exception return could not be completed");
+            return None;
+        }
+        // The branch has retired, so LR is the stacked thread LR directly.
+        if let Some(lr) = self.pending_lr.take() {
+            let _ = self.w_gpr(14, lr);
+        }
+        let target = self.redirect_pc & !1;
+        self.redirect_valid = false;
+        self.redirect_restart = None;
+        Some(target)
+    }
+
     /// First coprocessor instruction after a lazy exception writes the
     /// caller's S0-S15, then marks this context as using the FPU.
     fn stack_lazy_fp(&mut self, addr: u32) {
@@ -4295,6 +4413,255 @@ impl Engine {
         }
         self.mark_dirty(addr, bytes.len() as u32);
         true
+    }
+
+    /// Finish a yielded block when no instruction hook is installed.
+    ///
+    /// The block runs natively. Its instructions are accounted here, the way
+    /// the fast path accounts a straight block, and pending exceptions are
+    /// taken at the block boundary. Exception returns are recovered after the
+    /// branch reaches the magic return address, and `WFI` / `WFE` are handled
+    /// when they stop emulation.
+    /// Stop before `addr` runs when the instruction cap is already reached,
+    /// or arrange a stop inside the block when the cap falls inside it.
+    /// Returns true when the block must not run now.
+    fn native_limit_gate(&mut self, addr: u32, size: u32) -> bool {
+        if self.max_instructions == 0 {
+            return false;
+        }
+        if self.instructions >= self.max_instructions {
+            self.emu_stop();
+            return true;
+        }
+        let Some((n, offs)) = self.lookup_block(addr, size).map(|ent| {
+            let mut offs = [0u32; MAX_INSNS];
+            for i in 0..ent.n as usize {
+                offs[i] = addr + ent.off[i] as u32;
+            }
+            (ent.n as u32, offs)
+        }) else {
+            return false;
+        };
+        let remain = self.max_instructions - self.instructions;
+        if remain >= n as u64 {
+            return false;
+        }
+        self.limit_until = offs[remain as usize];
+        self.limit_pcs = offs;
+        self.limit_n = remain as u32;
+        self.limit_armed = true;
+        self.emu_stop();
+        true
+    }
+
+    /// True once when a partial block stopped before running.
+    pub fn take_limit_armed(&mut self) -> bool {
+        let armed = self.limit_armed;
+        armed && self.limit_until != 0
+    }
+
+    /// Account the instructions of a partial block that ran up to
+    /// `limit_until`. Returns true when execution stopped at that address.
+    pub fn finish_limit_slice(&mut self, pc: u32) -> bool {
+        if !self.limit_running {
+            return false;
+        }
+        self.limit_running = false;
+        let until = self.limit_until;
+        self.limit_until = 0;
+        if pc & !1 != until {
+            return false;
+        }
+        let n = self.limit_n;
+        let offs = self.limit_pcs;
+        if self.hostless {
+            for i in 0..n as usize {
+                let pc = offs[i];
+                if self.it_end != 0 && pc >= self.it_end {
+                    self.clear_it_block();
+                }
+                if let Some(first) = self.read_u16(pc) {
+                    if let Some(end) = it_span(pc, first, |p| self.read_u16(p)) {
+                        self.arm_it_block(pc, first, end);
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            let budget = self.peek_cycles(n);
+            self.save_clocks_for_rollback(n, budget);
+            let cycles = self.take_cycles(n);
+            self.clock_chunk(n, cycles);
+            self.retire(n, &offs);
+        }
+        true
+    }
+
+    fn finish_yielded_native(&mut self, addr: u32, size: u32) {
+        if !self.limit_running && self.native_limit_gate(addr, size) {
+            return;
+        }
+        if self.limit_running {
+            // Partial block: accounted by `finish_limit_slice` after the stop.
+            return;
+        }
+        if self.stacks_need_align {
+            self.align_stacks();
+            self.stacks_need_align = false;
+        }
+        let Some((n, flags, offs)) = self.lookup_block(addr, size).map(|ent| {
+            let mut offs = [0u32; MAX_INSNS];
+            for i in 0..ent.n as usize {
+                offs[i] = addr + ent.off[i] as u32;
+            }
+            (ent.n as u32, ent.flags, offs)
+        }) else {
+            return;
+        };
+        if self.irq.enabled {
+            self.step_sample = false;
+            for i in 0..n as usize {
+                self.irq_before(offs[i]);
+            }
+        }
+        if self.fpu && flags & FLAG_FP != 0 {
+            for i in 0..n as usize {
+                self.stack_lazy_fp(offs[i]);
+            }
+            if self.fault {
+                self.emu_stop();
+                return;
+            }
+        }
+        let budget = self.peek_cycles(n);
+        self.save_clocks_for_rollback(n, budget);
+        let cycles1 = self.take_cycles(1);
+        self.clock_chunk(1, cycles1);
+        match self.pending_exception() {
+            Err(()) => {
+                self.restore_clocks();
+                self.fault = true;
+                self.fault_text = "could not read exception state".to_string();
+                self.stop_detail = self.fault_text.clone();
+                self.emu_stop();
+                return;
+            }
+            Ok(Some(exc)) => {
+                if !self.defer_open_it(addr) {
+                    if self.try_enter(exc, addr) {
+                        self.sync_due_links();
+                        return;
+                    }
+                    self.restore_clocks();
+                    self.fault = true;
+                    self.fault_text = format!("exception {exc} escalated to lockup");
+                    self.stop_detail = self.fault_text.clone();
+                    self.emu_stop();
+                    return;
+                }
+            }
+            Ok(None) => {}
+        }
+        if n > 1 {
+            let rest = self.take_cycles(n - 1);
+            self.clock_chunk(n - 1, rest);
+        }
+        self.sync_due_links();
+        let taken = self.idle_take(n);
+        if taken > 0 {
+            self.retire(taken, &offs);
+        }
+        if self.idle_halted || taken < n {
+            self.emu_stop();
+        }
+        if flags & FLAG_SP != 0 {
+            self.stacks_need_align = true;
+        }
+        self.maybe_wake_spin();
+    }
+
+    /// Run without the instruction-hook step gate. Yielded blocks are then
+    /// finished natively by `finish_yielded_native`.
+    pub fn disable_step_gate(&mut self) {
+        self.step_gate = 0;
+    }
+
+    /// Handle a `WFI` / `WFE` that stopped emulation with no instruction hook.
+    ///
+    /// `pc` is the register PC after the hint, so the hint sits at `pc - 2`
+    /// and has already retired. Returns the PC to resume at, or `None` when
+    /// `pc` does not follow a hint or the run must stop.
+    pub fn native_wait_hint(&mut self, pc: u32, invalid_insn: bool) -> Option<u32> {
+        if !self.native_blocks_only() || self.fault || self.idle_halted {
+            return None;
+        }
+        let pc = pc & !1;
+        if pc < 2 {
+            return None;
+        }
+        let hint = pc - 2;
+        let half = self.read_u16(hint)?;
+        if half != 0xBF20 && half != 0xBF30 {
+            return None;
+        }
+        if invalid_insn && half != 0xBF20 {
+            return None;
+        }
+        if self.boundary.is_some() {
+            let kind = if half == 0xBF20 { BOUNDARY_WFE } else { BOUNDARY_WFI };
+            if self.note_boundary(kind, hint) {
+                return None;
+            }
+        }
+        if self.irq.enabled {
+            self.irq_before(hint);
+        }
+        let enter = |this: &mut Self, exc: i32| -> Option<u32> {
+            if this.try_enter(exc, pc) {
+                this.sync_due_links();
+                let target = this.r32(this.reg_pc).unwrap_or(0) & !1;
+                this.redirect_valid = false;
+                return Some(target);
+            }
+            this.fault = true;
+            this.fault_text = format!("exception {exc} escalated to lockup");
+            this.stop_detail = this.fault_text.clone();
+            None
+        };
+        match self.pending_exception() {
+            Ok(Some(exc)) => return enter(self, exc),
+            Ok(None) => {}
+            Err(()) => {
+                self.fault = true;
+                self.fault_text = "could not read exception state".to_string();
+                self.stop_detail = self.fault_text.clone();
+                return None;
+            }
+        }
+        if self.wake_armed {
+            self.advance_to_wakeup();
+        }
+        match self.pending_exception() {
+            Ok(Some(exc)) => enter(self, exc),
+            Ok(None) => Some(pc),
+            Err(()) => {
+                self.fault = true;
+                self.fault_text = "could not read exception state".to_string();
+                self.stop_detail = self.fault_text.clone();
+                None
+            }
+        }
+    }
+
+    /// True when the halfword just before `pc` is `WFI` or `WFE`.
+    pub fn follows_wait_hint(&mut self, pc: u32) -> bool {
+        let pc = pc & !1;
+        pc >= 2 && matches!(self.read_u16(pc - 2), Some(0xBF20) | Some(0xBF30))
+    }
+
+    /// True when this engine runs without any instruction hook.
+    pub fn native_blocks_only(&self) -> bool {
+        self.hostless && self.step_gate == 0
     }
 
     fn arm_step(&mut self) {

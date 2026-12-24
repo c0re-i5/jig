@@ -22,6 +22,7 @@ pub const UC_HOOK_MEM_READ: i32 = 1 << 10;
 pub const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
 
 pub const UC_ERR_OK: u32 = 0;
+pub const UC_ERR_INSN_INVALID: u32 = 10;
 pub const UC_QUERY_TIMEOUT: u32 = 4;
 pub const UC_HOOK_INTR: i32 = 1;
 pub const UC_HOOK_MEM_UNMAPPED: i32 = 112;

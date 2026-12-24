@@ -279,6 +279,7 @@ pub fn run(
         }
         if pid == 0 {
             arm_signals();
+            crate::affinity::pin_worker(id);
             campaign.set_campaign_deadline(shared.deadline);
             let code = match worker(id as u64, &mut campaign, &inputs, &shared) {
                 Ok(()) => 0,
@@ -293,6 +294,9 @@ pub fn run(
             unsafe { libc::_exit(code) };
         }
         pids.push(pid);
+    }
+    if opts.cores > 1 {
+        crate::affinity::pin_worker(0);
     }
     let meta = target_meta(&campaign, opts, inputs.len() as u64, protocol);
     let use_tui = match tui_session(opts.tui) {
