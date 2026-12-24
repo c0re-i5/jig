@@ -1011,6 +1011,12 @@ impl Campaign {
         self.uc as usize
     }
 
+    /// Number of flash program attempts and erase requests seen so far.
+    /// Monotonic across snapshot restores.
+    pub fn flash_mutations(&self) -> u64 {
+        self.eng.flash_mutations
+    }
+
     /// Mutable engine for library callers that drive hooks or snapshots directly.
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.eng
@@ -3562,6 +3568,7 @@ extern "C" fn on_mem_fault(
         let eng = unsafe { &mut *host.eng };
         if eng.flash_programming_active() && eng.in_flash_window(address) {
             eng.flash_open_page = Some((address as u32) & !0xFFF);
+            eng.flash_mutations = eng.flash_mutations.wrapping_add(1);
             return false;
         }
     }

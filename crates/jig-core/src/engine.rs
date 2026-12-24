@@ -819,6 +819,10 @@ pub struct Engine {
     soft_reset_pending: bool,
     flash_pending_erase: Option<(u32, u32)>,
     flash_skip_erase: Option<(u32, u32, u32)>,
+    /// Counts every flash program attempt that opened a page and every erase
+    /// request. Never restored, so a caller can tell whether flash may have
+    /// changed since it last looked.
+    pub flash_mutations: u64,
     counter_poll_addr: u32,
     counter_polls: u32,
     /// When false, `install_dirty` succeeds without adding the write hook.
@@ -995,6 +999,7 @@ impl Engine {
             soft_reset_pending: false,
             flash_pending_erase: None,
             flash_skip_erase: None,
+            flash_mutations: 0,
             counter_poll_addr: 0,
             counter_polls: 0,
             dirty_hook: true,
@@ -6579,6 +6584,7 @@ impl Engine {
                         } else {
                             self.flash_skip_erase = Some((pc, ebase, esize));
                             self.flash_pending_erase = Some((ebase, esize));
+                            self.flash_mutations = self.flash_mutations.wrapping_add(1);
                             if self.uc != 0 && self.emu_stop != 0 {
                                 self.emu_stop();
                             }
