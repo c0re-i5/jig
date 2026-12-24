@@ -1785,7 +1785,7 @@ impl Campaign {
             }
             if self.eng.native_blocks_only() {
                 let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
-                if (pc & !1) >= 0xFFFF_FFE0 && (pc & !1) <= 0xFFFF_FFFE {
+                if (pc & !1) >= 0xFFFF_FFE0 {
                     if let Some(target) = self.eng.native_exception_return(pc) {
                         status = unicorn_ffi::UC_ERR_OK;
                         start_pc = u64::from(target & !1) | 1;
