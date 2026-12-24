@@ -7,6 +7,7 @@
 //! forkserver. `docs/libafl-spike.md` is the answer, including what on that
 //! path is still Python.
 
+pub mod affinity;
 mod bounces;
 pub mod campaign;
 pub mod cmplog;

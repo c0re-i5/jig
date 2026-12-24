@@ -472,7 +472,12 @@ impl Campaign {
             reg_control: unicorn_ffi::UC_ARM_REG_CONTROL,
             reg_r0: unicorn_ffi::UC_ARM_REG_R0,
         });
-        gate.arm(&eng)?;
+        // No instruction hook is installed. The step gate would register a
+        // whole-space code hook, and the translator then calls it before every
+        // guest instruction even while the gate is disarmed. Exception returns
+        // are recovered from the magic return address instead, and `WFI` /
+        // `WFE` stop emulation on their own.
+        eng.disable_step_gate();
         eng.set_flash_window(flash.base, flash.size);
         let sram = config
             .memory
@@ -1004,6 +1009,12 @@ impl Campaign {
     /// Unicorn handle used by the campaign watchdog to interrupt a hung slice.
     pub fn unicorn_handle(&self) -> usize {
         self.uc as usize
+    }
+
+    /// Number of flash program attempts and erase requests seen so far.
+    /// Monotonic across snapshot restores.
+    pub fn flash_mutations(&self) -> u64 {
+        self.eng.flash_mutations
     }
 
     /// Mutable engine for library callers that drive hooks or snapshots directly.
@@ -1623,6 +1634,9 @@ impl Campaign {
             }
             if check_edges {
                 self.eng.set_idle_check_edges(true);
+                self.eng.set_idle_drain_strict(true, 0);
+            } else {
+                self.eng.set_idle_drain_strict(false, 0);
             }
         } else {
             self.eng.set_idle(-1, 0, 0, 0);
@@ -1646,7 +1660,33 @@ impl Campaign {
                 }
             };
             let retired_before = self.eng.instructions;
-            status = unsafe { uc_emu_start(self.uc, start_pc, 0, timeout_us, 0) };
+            let until = if self.eng.native_blocks_only() {
+                u64::from(self.eng.limit_until)
+            } else {
+                0
+            };
+            if until != 0 {
+                // A stop requested from the block hook leaves the cached
+                // translation without the exit check, so `until` would be
+                // ignored when restarting at the same PC. Drop the cache.
+                self.flush_translations();
+            }
+            status = unsafe { uc_emu_start(self.uc, start_pc, until, timeout_us, 0) };
+            if self.eng.native_blocks_only() && self.eng.take_limit_armed() {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                start_pc = u64::from(pc & !1) | 1;
+                continue;
+            }
+            if self.eng.limit_until != 0 && self.eng.native_blocks_only() {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+                let hit = self.eng.finish_limit_slice(pc);
+                // The partial run is over either way. Leaving `until` set
+                // would cut every later run at that address.
+                self.eng.limit_until = 0;
+                if hit {
+                    break;
+                }
+            }
             unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
             // A redirect miss stops with UC_ERR_OK and an empty detail. Python
             // starts again at redirect_pc from the callback. Resume here, at
@@ -1726,6 +1766,34 @@ impl Campaign {
                     continue;
                 }
             }
+            if self.eng.native_blocks_only() && timed_out == 0 {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
+                let wfe_stop = status == unicorn_ffi::UC_ERR_INSN_INVALID;
+                if (status == unicorn_ffi::UC_ERR_OK || wfe_stop)
+                    && !self.eng.faulted()
+                    && self.eng.follows_wait_hint(pc)
+                {
+                    if let Some(target) = self.eng.native_wait_hint(pc, wfe_stop) {
+                        let instructions = self.eng.instructions;
+                        if max_instructions == 0 || instructions < max_instructions {
+                            start_pc = u64::from(target & !1) | 1;
+                            continue;
+                        }
+                    }
+                    status = unicorn_ffi::UC_ERR_OK;
+                }
+            }
+            if self.eng.native_blocks_only() {
+                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
+                if (pc & !1) >= 0xFFFF_FFE0 {
+                    if let Some(target) = self.eng.native_exception_return(pc) {
+                        status = unicorn_ffi::UC_ERR_OK;
+                        start_pc = u64::from(target & !1) | 1;
+                        restarts = restarts.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
             if status != unicorn_ffi::UC_ERR_OK || self.eng.faulted() {
                 let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32;
                 if let Some(target) = self.eng.recover_exc_return_fetch(pc) {
@@ -1774,6 +1842,14 @@ impl Campaign {
             } else {
                 "halted"
             };
+        let mut pc_now = pc_now;
+        if run_status == "fault" {
+            if let Some((addr, write)) = memory_fault_address(&detail) {
+                if let Some(fixed) = self.eng.fault_instruction_pc(pc_now, addr, write) {
+                    pc_now = fixed;
+                }
+            }
+        }
         Ok(RunStop {
             status: run_status.into(),
             detail,
@@ -3492,6 +3568,7 @@ extern "C" fn on_mem_fault(
         let eng = unsafe { &mut *host.eng };
         if eng.flash_programming_active() && eng.in_flash_window(address) {
             eng.flash_open_page = Some((address as u32) & !0xFFF);
+            eng.flash_mutations = eng.flash_mutations.wrapping_add(1);
             return false;
         }
     }
@@ -4339,4 +4416,22 @@ run:
         assert!(hits.kinds.is_empty());
         assert_eq!(plain.instructions, continued.instructions, "{plain:?}");
     }
+}
+
+/// Parse "<kind> at <addr>" memory-fault details. Returns the fault address
+/// and whether the access was a write. Fetch faults are not relocated.
+fn memory_fault_address(detail: &str) -> Option<(u32, bool)> {
+    let (kind, rest) = detail.split_once(" at ")?;
+    let write = match kind {
+        "prot write" | "unmapped write" => true,
+        "prot read" | "unmapped read" => false,
+        _ => return None,
+    };
+    let token = rest.split_whitespace().next()?;
+    let addr = if let Some(hex) = token.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        token.parse().ok()?
+    };
+    Some((addr, write))
 }
