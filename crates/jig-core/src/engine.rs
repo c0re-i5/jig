@@ -4659,6 +4659,152 @@ impl Engine {
         pc >= 2 && matches!(self.read_u16(pc - 2), Some(0xBF20) | Some(0xBF30))
     }
 
+    /// Locate the instruction that raised a memory fault.
+    ///
+    /// Without an instruction hook the PC register can still hold the start
+    /// of the translated block when a load or store faults later in that
+    /// block. Starting at the reported PC, return the first load/store
+    /// (matching the access direction) whose base-register address, where it
+    /// can be computed, equals the fault address. Returns None when the
+    /// reported PC already qualifies or no better candidate is found.
+    pub fn fault_instruction_pc(&mut self, pc: u32, fault_addr: u32, write: bool) -> Option<u32> {
+        if !self.native_blocks_only() {
+            return None;
+        }
+        let pc = pc & !1;
+        let mut addr = pc;
+        for _ in 0..MAX_INSNS {
+            let first = self.read_u16(addr)?;
+            let wide = (first >> 11) >= 0x1D;
+            let second = if wide {
+                self.read_u16(addr.wrapping_add(2)).unwrap_or(0)
+            } else {
+                0
+            };
+            if let Some((is_write, ea)) = self.mem_access_info(addr, first, wide, second) {
+                if is_write == write && ea.map_or(true, |a| a == fault_addr) {
+                    return if addr == pc { None } else { Some(addr) };
+                }
+            }
+            // Stop at control flow: the block cannot continue past it.
+            if is_return_candidate(first, wide, second)
+                || first & 0xF000 == 0xD000
+                || first & 0xF800 == 0xE000
+                || (wide && first & 0xF800 == 0xF000 && second & 0x8000 != 0)
+            {
+                return None;
+            }
+            addr = addr.wrapping_add(if wide { 4 } else { 2 });
+        }
+        None
+    }
+
+    /// For a load/store instruction, return (is_write, effective address).
+    /// The address is None when it depends on state this does not model.
+    fn mem_access_info(
+        &mut self,
+        addr: u32,
+        first: u16,
+        wide: bool,
+        second: u16,
+    ) -> Option<(bool, Option<u32>)> {
+        if !wide {
+            let top = first >> 12;
+            match top {
+                0b0101 => {
+                    let op = (first >> 9) & 7;
+                    let rm = ((first >> 6) & 7) as u32;
+                    let rn = ((first >> 3) & 7) as u32;
+                    let is_write = matches!(op, 0 | 1 | 2);
+                    let ea = match (self.gpr_or_pc(rn, addr), self.gpr_or_pc(rm, addr)) {
+                        (Some(a), Some(b)) => Some(a.wrapping_add(b)),
+                        _ => None,
+                    };
+                    Some((is_write, ea))
+                }
+                0b0110 | 0b0111 => {
+                    let byte = first & 0x1000 != 0;
+                    let load = first & 0x0800 != 0;
+                    let imm = ((first >> 6) & 0x1F) as u32;
+                    let rn = ((first >> 3) & 7) as u32;
+                    let off = if byte { imm } else { imm << 2 };
+                    Some((!load, self.gpr_or_pc(rn, addr).map(|b| b.wrapping_add(off))))
+                }
+                0b1000 => {
+                    let load = first & 0x0800 != 0;
+                    let imm = ((first >> 6) & 0x1F) as u32;
+                    let rn = ((first >> 3) & 7) as u32;
+                    Some((!load, self.gpr_or_pc(rn, addr).map(|b| b.wrapping_add(imm << 1))))
+                }
+                0b1001 => {
+                    let load = first & 0x0800 != 0;
+                    let imm = (first & 0xFF) as u32;
+                    let sp = self.r32(self.reg_sp);
+                    Some((!load, sp.map(|b| b.wrapping_add(imm << 2))))
+                }
+                0b1100 => {
+                    let load = first & 0x0800 != 0;
+                    Some((!load, None))
+                }
+                0b1011 if first & 0x0600 == 0x0400 => {
+                    let load = first & 0x0800 != 0;
+                    Some((!load, None))
+                }
+                _ => None,
+            }
+        } else {
+            if first & 0xFE00 == 0xE800 || first & 0xFE00 == 0xE900 {
+                let load = first & 0x0010 != 0;
+                return Some((!load, None));
+            }
+            if first & 0xFE00 == 0xF800 {
+                let rn = (first & 0xF) as u32;
+                let op1 = (first >> 5) & 7;
+                let load = first & 0x0010 != 0;
+                let ea = if op1 == 0 && (second & 0x0800 == 0) {
+                    let rm = (second & 0xF) as u32;
+                    let shift = ((second >> 4) & 3) as u32;
+                    match (self.gpr_or_pc(rn, addr), self.gpr_or_pc(rm, addr)) {
+                        (Some(a), Some(b)) if rm != 15 => Some(a.wrapping_add(b << shift)),
+                        _ => None,
+                    }
+                } else if first & 0x0080 != 0 {
+                    let imm = (second & 0x0FFF) as u32;
+                    self.gpr_or_pc(rn, addr).map(|b| b.wrapping_add(imm))
+                } else if second & 0x0800 != 0 {
+                    let imm = (second & 0xFF) as u32;
+                    self.gpr_or_pc(rn, addr).map(|b| {
+                        if second & 0x0200 != 0 {
+                            if second & 0x0400 != 0 {
+                                b.wrapping_add(imm)
+                            } else {
+                                b.wrapping_sub(imm)
+                            }
+                        } else {
+                            b
+                        }
+                    })
+                } else {
+                    None
+                };
+                return Some((!load, ea));
+            }
+            if first & 0xFE50 == 0xE850 || first & 0xFFF0 == 0xE840 || first & 0xFFF0 == 0xE8C0 {
+                let load = first & 0x0010 != 0;
+                return Some((!load, None));
+            }
+            None
+        }
+    }
+
+    fn gpr_or_pc(&mut self, r: u32, addr: u32) -> Option<u32> {
+        if r == 15 {
+            Some(addr.wrapping_add(4) & !3)
+        } else {
+            self.r32(self.reg_r0.wrapping_add(r))
+        }
+    }
+
     /// True when this engine runs without any instruction hook.
     pub fn native_blocks_only(&self) -> bool {
         self.hostless && self.step_gate == 0

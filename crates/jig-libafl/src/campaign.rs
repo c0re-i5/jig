@@ -1836,6 +1836,14 @@ impl Campaign {
             } else {
                 "halted"
             };
+        let mut pc_now = pc_now;
+        if run_status == "fault" {
+            if let Some((addr, write)) = memory_fault_address(&detail) {
+                if let Some(fixed) = self.eng.fault_instruction_pc(pc_now, addr, write) {
+                    pc_now = fixed;
+                }
+            }
+        }
         Ok(RunStop {
             status: run_status.into(),
             detail,
@@ -4401,4 +4409,22 @@ run:
         assert!(hits.kinds.is_empty());
         assert_eq!(plain.instructions, continued.instructions, "{plain:?}");
     }
+}
+
+/// Parse "<kind> at <addr>" memory-fault details. Returns the fault address
+/// and whether the access was a write. Fetch faults are not relocated.
+fn memory_fault_address(detail: &str) -> Option<(u32, bool)> {
+    let (kind, rest) = detail.split_once(" at ")?;
+    let write = match kind {
+        "prot write" | "unmapped write" => true,
+        "prot read" | "unmapped read" => false,
+        _ => return None,
+    };
+    let token = rest.split_whitespace().next()?;
+    let addr = if let Some(hex) = token.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        token.parse().ok()?
+    };
+    Some((addr, write))
 }
