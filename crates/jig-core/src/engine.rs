@@ -5382,17 +5382,27 @@ impl Engine {
         false
     }
 
+    fn raw_priority(&self, exc: i32) -> i32 {
+        if exc >= 16 {
+            self.ext_prio.get((exc - 16) as usize).copied().unwrap_or(0) as i32
+        } else if exc >= 0 {
+            self.shpr[(exc & 15) as usize] as i32
+        } else {
+            0
+        }
+    }
+
     fn group_priority(&self, exc: i32) -> i32 {
         if exc == 2 { return -2; }
         if exc == 3 { return -1; }
-        let raw = if exc >= 16 { self.ext_prio[(exc - 16) as usize] as i32 } else { self.shpr[(exc & 15) as usize] as i32 };
+        let raw = self.raw_priority(exc);
         let shift = self.prigroup as i32 + 1;
         if shift >= 8 { 0 } else { raw >> shift }
     }
 
     fn subpriority(&self, exc: i32) -> i32 {
         if exc == 2 || exc == 3 { return 0; }
-        let raw = if exc >= 16 { self.ext_prio[(exc - 16) as usize] as i32 } else { self.shpr[(exc & 15) as usize] as i32 };
+        let raw = self.raw_priority(exc);
         let shift = self.prigroup as i32 + 1;
         if shift >= 8 { raw } else { raw & ((1 << shift) - 1) }
     }
@@ -7481,7 +7491,7 @@ impl Engine {
         let mut best: Option<(i32, i32, i32)> = None;
         let mut consider = |exc: i32, pending: bool| {
             if !pending { return; }
-            if exc >= 16 && self.ext_enabled[(exc - 16) as usize] == 0 { return; }
+            if exc >= 16 && self.ext_enabled.get((exc - 16) as usize).copied().unwrap_or(0) == 0 { return; }
             let key = (self.group_priority(exc), self.subpriority(exc), exc);
             if best.map(|cur| key < cur).unwrap_or(true) { best = Some(key); }
         };
@@ -7574,7 +7584,7 @@ impl Engine {
 
     fn scs_byte(&self, addr: u32, owner: &str) -> u8 {
         match owner {
-            "ipr" => self.ext_prio[(addr - 0xE000_E400) as usize],
+            "ipr" => self.ext_prio.get((addr - 0xE000_E400) as usize).copied().unwrap_or(0),
             "iser" => self.flag_byte(addr - 0xE000_E100, true, false),
             "icer" => self.flag_byte(addr - 0xE000_E180, true, false),
             "ispr" => self.flag_byte(addr - 0xE000_E200, false, false),
@@ -14538,5 +14548,29 @@ mod tests {
         assert!(eng.idle_halted);
         assert!(hits.kinds.is_empty());
         assert!(eng.stop_detail.is_empty());
+    }
+    #[test]
+    fn high_9bit_ipsr_does_not_panic_in_priority_or_pending_exception() {
+        let mut fake = FakeCore { mem: std::collections::BTreeMap::new(), regs: [0; 32] };
+        let mut eng = Engine::new();
+        bind_fake(&mut eng, &mut fake);
+        eng.ext_prio[0] = 0x40;
+        eng.ext_enabled[0] = 1;
+        eng.pend_irq(0);
+
+        // 9-bit IPSR values >= 272 (beyond 256 external IRQs) must never panic.
+        assert_eq!(eng.group_priority(421), 0);
+        assert_eq!(eng.subpriority(421), 0);
+        assert_eq!(eng.group_priority(511), 0);
+        assert_eq!(eng.subpriority(511), 0);
+        assert_eq!(eng.group_priority(-1), 0);
+        assert_eq!(eng.subpriority(-1), 0);
+
+        // xPSR with IPSR = 421 (0x1A5) has group priority 0: external IRQ 0 (prio 0x40)
+        // does not preempt, while NMI (prio -2) still preempts cleanly.
+        fake.regs[eng.reg_xpsr as usize] = 0x0100_0000 | 421;
+        assert_eq!(eng.pending_exception(), Ok(None));
+        eng.nmi = true;
+        assert_eq!(eng.pending_exception(), Ok(Some(2)));
     }
 }
