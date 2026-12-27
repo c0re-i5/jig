@@ -7575,10 +7575,20 @@ impl Engine {
         }
     }
 
+    fn prio_mask(&self) -> u8 {
+        let partno = (self.cpuid >> 4) & 0xFFF;
+        if partno == 0xC20 || partno == 0xC60 {
+            0xC0
+        } else {
+            0xF0
+        }
+    }
+
     fn write_shpr(&mut self, exc: &[i32; 4], bits: u32, field: u32) {
+        let mask = self.prio_mask();
         for (index, exc) in exc.iter().enumerate() {
             if *exc == 0 || field & (0xFF << (8 * index)) == 0 { continue; }
-            self.shpr[*exc as usize] = ((bits >> (8 * index)) & 0xFF) as u8;
+            self.shpr[*exc as usize] = (((bits >> (8 * index)) & 0xFF) as u8) & mask;
         }
     }
 
@@ -7616,7 +7626,7 @@ impl Engine {
         match owner {
             "ipr" => {
                 let index = (addr - 0xE000_E400) as usize;
-                if index < 256 { self.ext_prio[index] = byte; }
+                if index < 256 { self.ext_prio[index] = byte & self.prio_mask(); }
             }
             "iabr" => {}
             "iser" | "icer" | "ispr" | "icpr" => {
@@ -9228,7 +9238,7 @@ impl Rcc {
             2 => matches!(word, 0x00 | 0x08 | 0x34),
             3 => matches!(word, 0x00 | 0x08 | 0x94),
             4 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x98 | 0x108),
-            _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24),
+            _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24 | 0x34),
         }
     }
 
@@ -9321,6 +9331,7 @@ impl Rcc {
                 if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
                 if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
                 if word == 0x20 || word == 0x24 { return follow(stored, &[(0, 1)]); }
+                if word == 0x34 { return follow(stored, &[(0, 1), (16, 17)]); }
                 stored
             }
         }
@@ -14549,6 +14560,37 @@ mod tests {
         assert!(hits.kinds.is_empty());
         assert!(eng.stop_detail.is_empty());
     }
+    #[test]
+    fn f0_rcc_cr2_follows_hsi14_and_hsi48_ready_bits() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo {
+            base: 0x4002_1000,
+            size: 0x400,
+            kind: 0,
+            hse: 8_000_000,
+            hsi: 8_000_000,
+        });
+        assert!(matches!(eng.on_mmio_write(0x4002_1034, 4, 1 | (1 << 16)), Effect::Done));
+        let cr2 = eng.on_mmio_read(0x4002_1034, 4).expect("expected read");
+        assert_ne!(cr2 & (1 << 1), 0, "HSI14RDY follows HSI14ON");
+        assert_ne!(cr2 & (1 << 17), 0, "HSI48RDY follows HSI48ON");
+        assert!(matches!(eng.on_mmio_write(0x4002_1034, 4, 0), Effect::Done));
+        let cr2_off = eng.on_mmio_read(0x4002_1034, 4).expect("expected read");
+        assert_eq!(cr2_off & ((1 << 1) | (1 << 17)), 0);
+    }
+
+    #[test]
+    fn nvic_ipr_and_shpr_mask_unimplemented_low_priority_bits() {
+        let mut eng = Engine::new();
+        assert!(matches!(eng.on_mmio_write(0xE000_E400, 1, 0xFF), Effect::Done));
+        let ipr0 = eng.on_mmio_read(0xE000_E400, 1).expect("expected read");
+        assert_eq!(ipr0, 0xF0, "4 implemented priority bits on M3/M4");
+
+        assert!(matches!(eng.on_mmio_write(0xE000_ED20, 4, 0xFFFF_0000), Effect::Done));
+        let shpr3 = eng.on_mmio_read(0xE000_ED20, 4).expect("expected read");
+        assert_eq!(shpr3, 0xF0F0_0000);
+    }
+
     #[test]
     fn high_9bit_ipsr_does_not_panic_in_priority_or_pending_exception() {
         let mut fake = FakeCore { mem: std::collections::BTreeMap::new(), regs: [0; 32] };

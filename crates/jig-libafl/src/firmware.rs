@@ -119,6 +119,7 @@ pub fn infer_raw_bin_base(raw: &[u8]) -> u32 {
         .any(|bytes| u32::from_le_bytes(*bytes) == hi);
     if min_handler >= 0x0800_1000
         && hi > DEFAULT_FLASH_BASE
+        && min_handler >= hi.saturating_add(0x40)
         && handlers
             .iter()
             .all(|&pc| pc >= hi && pc < hi.saturating_add(file_len))
@@ -2067,6 +2068,18 @@ mod tests {
             .expect("generated yaml must parse");
         assert_eq!(parsed.chip.as_deref(), Some("stm32f405"));
         assert!(parsed.clock.virtual_us);
+    }
+
+    #[test]
+    fn infer_raw_bin_base_keeps_default_base_when_reset_aligns_to_page() {
+        let mut raw = vec![0u8; 0x1_0000];
+        // Vector table at offset 0 whose Reset_Handler starts at 0x0800_C001:
+        // mapping at 0x0800_C000 would place Reset_Handler on top of the vector table.
+        raw[0..4].copy_from_slice(&0x2000_0800u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x0800_C001u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0x0800_D001u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&0x0800_D011u32.to_le_bytes());
+        assert_eq!(infer_raw_bin_base(&raw), DEFAULT_FLASH_BASE);
     }
 
     #[test]
