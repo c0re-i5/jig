@@ -4438,3 +4438,98 @@ fn memory_fault_address(detail: &str) -> Option<(u32, bool)> {
     };
     Some((addr, write))
 }
+
+#[cfg(test)]
+mod lpc_boot_rom_tests {
+    use super::*;
+
+    #[test]
+    fn lpc1768_boot_rom_iap_returns_cmd_success() {
+        let yaml = r#"
+name: lpc1768-iap
+arch: cortex-m
+chip: lpc1768
+load:
+  base: 0x00000000
+boot:
+  mode: vector
+  vector_base: 0x00000000
+run:
+  execution: block
+  max_instructions: 1000
+  halt_on_bkpt: true
+"#;
+        let cfg = crate::config::parse_config(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        let mut fw = Vec::new();
+        fw.extend_from_slice(&0x1000_4000u32.to_le_bytes()); // SP
+        fw.extend_from_slice(&0x0000_0009u32.to_le_bytes()); // Reset (Thumb)
+        let code: &[u16] = &[
+            0x4C0F, // 08: ldr  r4, [pc, #60] -> 0x48 (0x1FFF_1FF1)
+            0x4D10, // 0A: ldr  r5, [pc, #64] -> 0x4C (0x1000_0000)
+            0x4E10, // 0C: ldr  r6, [pc, #64] -> 0x50 (0x1000_0100)
+            0x2036, // 0E: movs r0, #54
+            0x6028, // 10: str  r0, [r5, #0]
+            0x0028, // 12: movs r0, r5
+            0x0031, // 14: movs r1, r6
+            0x47A0, // 16: blx  r4
+            0x2037, // 18: movs r0, #55
+            0x6028, // 1A: str  r0, [r5, #0]
+            0x0028, // 1C: movs r0, r5
+            0x1C31, // 1E: adds r1, r6, #0
+            0x3120, // 20: adds r1, #0x20
+            0x47A0, // 22: blx  r4
+            0x203A, // 24: movs r0, #58
+            0x6028, // 26: str  r0, [r5, #0]
+            0x0028, // 28: movs r0, r5
+            0x0031, // 2A: movs r1, r6
+            0x3140, // 2C: adds r1, #0x40
+            0x47A0, // 2E: blx  r4
+            0x2032, // 30: movs r0, #50
+            0x6028, // 32: str  r0, [r5, #0]
+            0x0028, // 34: movs r0, r5
+            0x0031, // 36: movs r1, r6
+            0x3160, // 38: adds r1, #0x60
+            0x47A0, // 3A: blx  r4
+            0xBE00, // 3C: bkpt #0
+            0xE7FE, // 3E: b .
+            0xBF00, // 40: nop
+            0xBF00, // 42: nop
+            0xBF00, // 44: nop
+            0xBF00, // 46: nop
+        ];
+        for &hw in code {
+            fw.extend_from_slice(&hw.to_le_bytes());
+        }
+        fw.extend_from_slice(&0x1FFF_1FF1u32.to_le_bytes()); // 0x48
+        fw.extend_from_slice(&0x1000_0000u32.to_le_bytes()); // 0x4C
+        fw.extend_from_slice(&0x1000_0100u32.to_le_bytes()); // 0x50
+
+        let mut camp = Campaign::boot(&cfg, &fw).expect("boot lpc1768");
+        let rep = camp.exec_from_current_state(&[]).expect("exec iap");
+        assert_eq!(rep.status, "halted", "IAP calls should halt cleanly, got {rep:?}");
+
+        let read_u32 = |addr: u32| -> u32 {
+            let mut b = [0u8; 4];
+            let rc = unsafe {
+                uc_mem_read(
+                    camp.unicorn_handle() as *mut c_void,
+                    u64::from(addr),
+                    b.as_mut_ptr().cast(),
+                    4,
+                )
+            };
+            assert_eq!(rc, 0);
+            u32::from_le_bytes(b)
+        };
+        assert_eq!(read_u32(0x1000_0100), 0);
+        assert_eq!(read_u32(0x1000_0104), 0x2601_3F37);
+        assert_eq!(read_u32(0x1000_0120), 0);
+        assert_eq!(read_u32(0x1000_0124), 0x0000_0402);
+        assert_eq!(read_u32(0x1000_0140), 0);
+        assert_eq!(read_u32(0x1000_0144), 0x1122_3344);
+        assert_eq!(read_u32(0x1000_0148), 0x1122_3345);
+        assert_eq!(read_u32(0x1000_014C), 0x1122_3346);
+        assert_eq!(read_u32(0x1000_0150), 0x1122_3347);
+        assert_eq!(read_u32(0x1000_0160), 0);
+    }
+}

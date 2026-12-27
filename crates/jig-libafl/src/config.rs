@@ -890,6 +890,7 @@ fn expand_lpc17(
     let mut regions = vec![
         flash_region(0x0000_0000, flash_kb * 1024),
         plain("sram", 0x1000_0000, 32 * 1024, "rw"),
+        plain("boot_rom", 0x1FFF_0000, 0x2000, "rx"),
         plain("ahb_sram", 0x2007_C000, 32 * 1024, "rw"),
         slot_sized("syscon", 0x400F_C000, 0x1000, "stm32_mmio"),
         slot_sized("gpio", 0x2009_C000, 0x4000, "stm32_mmio"),
@@ -904,12 +905,58 @@ fn expand_lpc17(
         ),
     ];
     apply_pins(&mut regions, root, chip_name)?;
+    // On-chip boot ROM IAP routine (Thumb entry at 0x1FFF_1FF1 -> 0x1FFF_1FF0).
+    // Calling convention: r0 = command[5], r1 = result[5]; result[0] = 0 (CMD_SUCCESS).
+    let iap_words: &[u16] = &[
+        0xB1D9, // 1FB0: cbz  r1, 0x1FFF_1FEA
+        0x2200, // 1FB2: movs r2, #0
+        0x600A, // 1FB4: str  r2, [r1, #0]       ; result[0] = CMD_SUCCESS
+        0xB1C0, // 1FB6: cbz  r0, 0x1FFF_1FEA
+        0x6803, // 1FB8: ldr  r3, [r0, #0]       ; cmd[0]
+        0x2B36, // 1FBA: cmp  r3, #54            ; Read Part ID
+        0xD102, // 1FBC: bne  0x1FFF_1FC4
+        0x4A0D, // 1FBE: ldr  r2, [pc, #52]      ; 0x1FFF_1FF4 (PART_ID)
+        0x604A, // 1FC0: str  r2, [r1, #4]
+        0x4770, // 1FC2: bx   lr
+        0x2B37, // 1FC4: cmp  r3, #55            ; Read Boot Code Version
+        0xD102, // 1FC6: bne  0x1FFF_1FCE
+        0x4A0B, // 1FC8: ldr  r2, [pc, #44]      ; 0x1FFF_1FF8 (BOOT_VER)
+        0x604A, // 1FCA: str  r2, [r1, #4]
+        0x4770, // 1FCC: bx   lr
+        0x2B3A, // 1FCE: cmp  r3, #58            ; Read Device Serial Number
+        0xD10B, // 1FD0: bne  0x1FFF_1FEA
+        0x4A0A, // 1FD2: ldr  r2, [pc, #40]      ; 0x1FFF_1FFC (SERIAL_SEED)
+        0x604A, // 1FD4: str  r2, [r1, #4]
+        0x3201, // 1FD6: adds r2, #1
+        0x608A, // 1FD8: str  r2, [r1, #8]
+        0x3201, // 1FDA: adds r2, #1
+        0x60CA, // 1FDC: str  r2, [r1, #12]
+        0x3201, // 1FDE: adds r2, #1
+        0x610A, // 1FE0: str  r2, [r1, #16]
+        0x4770, // 1FE2: bx   lr
+        0xBF00, // 1FE4: nop
+        0xBF00, // 1FE6: nop
+        0xBF00, // 1FE8: nop
+        0x4770, // 1FEA: bx   lr
+        0xBF00, // 1FEC: nop
+        0xBF00, // 1FEE: nop
+        0xE7DE, // 1FF0: b.n  0x1FFF_1FB0        ; IAP entry point (0x1FFF_1FF1)
+        0xBF00, // 1FF2: nop
+    ];
+    let mut iap_rom = Vec::with_capacity(iap_words.len() * 2 + 12);
+    for &hw in iap_words {
+        iap_rom.extend_from_slice(&hw.to_le_bytes());
+    }
+    iap_rom.extend_from_slice(&0x2601_3F37u32.to_le_bytes()); // 1FF4: LPC1768 Part ID
+    iap_rom.extend_from_slice(&0x0000_0402u32.to_le_bytes()); // 1FF8: Boot code version
+    iap_rom.extend_from_slice(&0x1122_3344u32.to_le_bytes()); // 1FFC: Serial seed
+    let seeds = vec![(0x1FFF_1FB0, iap_rom)];
     Ok(Some(ChipBuilt {
         name: chip_name.to_string(),
         cpu: "cortex-m3".to_string(),
         flash_base: 0x0000_0000,
         regions,
-        seeds: Vec::new(),
+        seeds,
     }))
 }
 
