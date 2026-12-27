@@ -334,7 +334,7 @@ impl Campaign {
         }
         if config.chip.is_some() && !supported_chip(config.chip.as_deref()) {
             return Err(
-                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, or mk64f12"
+                "standalone runner needs chip stm32f103, stm32f103c8, gd32f103, stm32f405, stm32f407, stm32f429, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, mk64f12, lpc1768, lpc1769, or lpc17xx"
                     .to_string(),
             );
         }
@@ -3061,7 +3061,10 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "samd"
                 | "samr21"
                 | "kinetis_k64f"
-                | "mk64f12",
+                | "mk64f12"
+                | "lpc1768"
+                | "lpc1769"
+                | "lpc17xx",
         )
     )
 }

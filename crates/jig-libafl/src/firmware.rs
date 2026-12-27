@@ -84,7 +84,106 @@ pub struct InspectReport {
 
 /// Infer a page-aligned STM32 flash load base for a raw `.bin` whose vector
 /// table points at handlers outside `[0x08000000, 0x08000000 + file_len)`.
+fn read_raw_u16(raw: &[u8], off: usize) -> Option<u16> {
+    let bytes = raw.get(off..off + 2)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// True when the bytes at `off` look like a Cortex-M reset entry rather than
+/// the middle of an unrelated function.
+fn reset_entry_kind(raw: &[u8], off: usize) -> Option<u8> {
+    let h0 = read_raw_u16(raw, off)?;
+    let h1 = read_raw_u16(raw, off + 2)?;
+    let h2 = read_raw_u16(raw, off + 4)?;
+    let h3 = read_raw_u16(raw, off + 6)?;
+    // Reset prologue that loads the data-copy bounds and compares them.
+    if (h0 & 0xF800) == 0x4800
+        && (h1 & 0xF800) == 0x4800
+        && (h2 & 0xF800) == 0x4800
+        && h3 == 0x429A
+    {
+        return Some(3);
+    }
+    // `ldr.w sp, [pc, #imm]` used by reset handlers that reload MSP.
+    if h0 == 0xF8DF && (h1 & 0xF000) == 0xD000 {
+        return Some(2);
+    }
+    // `cpsid i`
+    if h0 == 0xB672 {
+        return Some(2);
+    }
+    None
+}
+
+fn reset_looks_like_startup(raw: &[u8], base: u32, reset_pc: u32) -> bool {
+    if reset_pc < base {
+        return false;
+    }
+    reset_entry_kind(raw, (reset_pc - base) as usize).is_some()
+}
+
+/// Search aligned load bases whose reset vector lands on a startup prologue.
+fn find_startup_load_base(raw: &[u8], origin: u32, reset_pc: u32) -> Option<u32> {
+    let mut best: Option<(u8, bool, u32)> = None;
+    let mut base = origin;
+    while base <= reset_pc {
+        let off = (reset_pc - base) as usize;
+        if off + 8 <= raw.len() {
+            if let Some(kind) = reset_entry_kind(raw, off) {
+                let literal = raw
+                    .windows(4)
+                    .any(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) == base);
+                let better = match best {
+                    None => true,
+                    Some((best_kind, best_lit, best_base)) => {
+                        kind > best_kind
+                            || (kind == best_kind && literal && !best_lit)
+                            || (kind == best_kind && literal == best_lit && base < best_base)
+                    }
+                };
+                if better {
+                    best = Some((kind, literal, base));
+                }
+            }
+        }
+        base = base.saturating_add(0x100);
+    }
+    best.map(|(_, _, base)| base)
+}
+
+fn low_flash_stack(sp: u32) -> bool {
+    (0x1000_0000..0x1001_0000).contains(&sp)
+}
+
 pub fn infer_raw_bin_base(raw: &[u8]) -> u32 {
+    if raw.len() < 8 {
+        return DEFAULT_FLASH_BASE;
+    }
+    let initial_sp = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let reset_word = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let reset_pc = reset_word & !1;
+    if (reset_word & 1) != 0 && low_flash_stack(initial_sp) && reset_pc < 0x0008_0000 {
+        if reset_looks_like_startup(raw, 0, reset_pc) {
+            return 0;
+        }
+        if let Some(base) = find_startup_load_base(raw, 0, reset_pc) {
+            return base;
+        }
+        return 0;
+    }
+    let inferred = infer_stm32_raw_bin_base(raw);
+    if (reset_word & 1) != 0 && reset_pc >= inferred {
+        if reset_looks_like_startup(raw, inferred, reset_pc) {
+            return inferred;
+        }
+        if let Some(alt) = find_startup_load_base(raw, 0x0800_0000, reset_pc) {
+            return alt;
+        }
+    }
+    inferred
+}
+
+fn infer_stm32_raw_bin_base(raw: &[u8]) -> u32 {
     if raw.len() < 8 {
         return DEFAULT_FLASH_BASE;
     }
@@ -866,7 +965,8 @@ fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
 pub fn profile_flash_base(chip: &str) -> u32 {
     match chip {
         "sam3x" | "sam3x8e" => 0x0008_0000,
-        "samd21" | "samd" | "samr21" | "kinetis_k64f" | "mk64f12" => 0,
+        "samd21" | "samd" | "samr21" | "kinetis_k64f" | "mk64f12" | "lpc1768" | "lpc1769"
+        | "lpc17xx" => 0,
         _ => 0x0800_0000,
     }
 }
@@ -1256,6 +1356,10 @@ fn guess_chip(
     }
 
     let sp = vector.map(|v| v.initial_sp).unwrap_or(0);
+    let reset_pc = vector.map(|v| v.reset_pc).unwrap_or(u32::MAX);
+    if low_flash_stack(sp) && reset_pc < 0x0008_0000 {
+        return Some("lpc1768".to_string());
+    }
     if (0x1FFF_0000..0x2003_0000).contains(&sp) {
         k64_score += 2;
     }
@@ -1823,7 +1927,7 @@ pub fn generate_init_yaml(
     let chip = chip_override
         .or(report.suggested_chip.as_deref())
         .ok_or_else(|| {
-            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, stm32l152, stm32l4, stm32f0, stm32f3, stm32wb, stm32wl, sam3x, samd21, kinetis_k64f)"
+            "could not detect a built-in chip profile; pass --chip <profile> (e.g. stm32f405, stm32f407, stm32f429, stm32f103, stm32l152, stm32l4, stm32f0, stm32f3, stm32wb, stm32wl, sam3x, samd21, kinetis_k64f, lpc1768)"
                 .to_string()
         })?;
     let cpu = match chip {
@@ -1832,11 +1936,11 @@ pub fn generate_init_yaml(
             "cortex-m4f"
         }
         "stm32f103" | "stm32f103c8" | "gd32f103" | "stm32l152" | "stm32l1" | "sam3x"
-        | "sam3x8e" => "cortex-m3",
+        | "sam3x8e" | "lpc1768" | "lpc1769" | "lpc17xx" => "cortex-m3",
         "stm32f0" | "stm32f030" | "samd21" | "samd" | "samr21" => "cortex-m0",
         other => {
             return Err(format!(
-                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, mk64f12)"
+                "unsupported chip profile {other} (expected stm32f405, stm32f407, stm32f429, stm32f103, stm32f103c8, gd32f103, stm32l152, stm32l1, stm32l4, stm32l476, stm32l432, stm32f0, stm32f030, stm32f3, stm32f303, stm32wb, stm32wl, sam3x, sam3x8e, samd21, samd, samr21, kinetis_k64f, mk64f12, lpc1768, lpc1769, lpc17xx)"
             ));
         }
     };
@@ -2818,6 +2922,34 @@ mod tests {
         let report = inspect_firmware(&f103, None).expect("f103 no rcc");
         assert_eq!(report.suggested_chip.as_deref(), Some("stm32f103"));
         assert!(!image_has_u32_at_halfword(&f103, 0x5800_0000));
+    }
+
+    #[test]
+    fn raw_bin_low_flash_bootloader_offset_uses_startup_prologue() {
+        let mut image = vec![0u8; 0x8000];
+        image[0..4].copy_from_slice(&0x1000_8000u32.to_le_bytes());
+        image[4..8].copy_from_slice(&0x0000_42FDu32.to_le_bytes());
+        image[8..12].copy_from_slice(&0x0000_4101u32.to_le_bytes());
+        let start = (0x42FC - 0x4000) as usize;
+        // ldr r1,[pc]; ldr r2,[pc]; ldr r3,[pc]; cmp r2,r3
+        image[start..start + 8].copy_from_slice(&[0x07, 0x49, 0x08, 0x4a, 0x08, 0x4b, 0x9a, 0x42]);
+        assert_eq!(infer_raw_bin_base(&image), 0x0000_4000);
+        let report = inspect_firmware(&image, None).expect("low flash");
+        assert_eq!(report.base, 0x0000_4000);
+        assert_eq!(report.suggested_chip.as_deref(), Some("lpc1768"));
+    }
+
+    #[test]
+    fn raw_bin_bootloader_offset_uses_startup_when_reset_is_not_startup() {
+        let mut image = vec![0u8; 0x20000];
+        image[0..4].copy_from_slice(&0x2001_FFFCu32.to_le_bytes());
+        image[4..8].copy_from_slice(&0x0800_AA8Du32.to_le_bytes());
+        image[8..12].copy_from_slice(&0x0800_A101u32.to_le_bytes());
+        let start = 0xAA8Cusize - 0x8000usize;
+        // ldr.w sp, [pc, #52]
+        image[start..start + 4].copy_from_slice(&[0xDF, 0xF8, 0x34, 0xD0]);
+        image[0x2B60..0x2B64].copy_from_slice(&0x0800_8000u32.to_le_bytes());
+        assert_eq!(infer_raw_bin_base(&image), 0x0800_8000);
     }
 
     #[test]

@@ -538,6 +538,9 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     if samd_name(&chip_name) {
         return expand_samd(&chip_name, &options, root);
     }
+    if lpc17_name(&chip_name) {
+        return expand_lpc17(&chip_name, &options, root);
+    }
     let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
         "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
         "stm32f103c8" => (64, 20, 0x2003_6410, false),
@@ -867,6 +870,47 @@ fn sam3x_name(name: &str) -> bool {
 
 fn samd_name(name: &str) -> bool {
     matches!(name, "samd21" | "samd" | "samr21")
+}
+
+fn lpc17_name(name: &str) -> bool {
+    matches!(name, "lpc1768" | "lpc1769" | "lpc17xx")
+}
+
+/// Cortex-M3 profile whose flash is mapped at 0x0000_0000, with local SRAM at
+/// 0x1000_0000 and AHB SRAM at 0x2007_C000.
+fn expand_lpc17(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(512);
+    if flash_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let mut regions = vec![
+        flash_region(0x0000_0000, flash_kb * 1024),
+        plain("sram", 0x1000_0000, 32 * 1024, "rw"),
+        plain("ahb_sram", 0x2007_C000, 32 * 1024, "rw"),
+        slot_sized("syscon", 0x400F_C000, 0x1000, "stm32_mmio"),
+        slot_sized("gpio", 0x2009_C000, 0x4000, "stm32_mmio"),
+        periph("dwt", 0xE000_1000, 0x1000, "rw", "dwt", BTreeMap::new()),
+        periph(
+            "systick",
+            0xE000_E010,
+            0x10,
+            "rw",
+            "systick",
+            BTreeMap::new(),
+        ),
+    ];
+    apply_pins(&mut regions, root, chip_name)?;
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m3".to_string(),
+        flash_base: 0x0000_0000,
+        regions,
+        seeds: Vec::new(),
+    }))
 }
 
 fn expand_l1(
@@ -5028,6 +5072,7 @@ devices:
             "samr21",
             "kinetis_k64f",
             "mk64f12",
+            "lpc1768",
         ];
         for chip in chips {
             let cfg = parse_config(
