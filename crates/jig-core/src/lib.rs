@@ -18,6 +18,7 @@ mod irqpolicy;
 mod mmio_trace;
 mod poll;
 mod spi_resp;
+pub mod usb_host;
 mod usb_fs;
 mod usb_otg;
 
@@ -30,11 +31,13 @@ pub use kinetis::{
     K64_SIM, K64_WDOG,
 };
 pub use engine::{
-    BusSnap, Cbs, Engine, EngineRuntimeSnap, FpuState, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA,
+    terminal_interrupt_handler,
+    BusSnap, Cbs, Engine, EngineRuntimeSnap, RoWriteFinding, FpuState, MmioExtension, MmioRegRole, TraceItem, F4_CRC, F4_DBGMCU, F4_DMA,
     F4_FLASH, F4_IWDG, F4_OTG, F4_PWR, F4_RTC, F4_SYSCFG, F4_WWDG,
 };
 pub use irqpolicy::IrqState;
 pub use flashalias::{boot_flash_alias, STM32_FLASH, STM32_PERIPH, STM32_SRAM};
+pub use usb_fs::DEFAULT_USB_FS_CONNECT_US;
 pub use usb_fs::{UsbFsSnap, USB_FS_BASE, USB_FS_BASE_HI, USB_FS_PMA, USB_FS_PMA_HI, USB_FS_WINDOW};
 pub use usb_otg::{CdcMap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ};
 use std::os::raw::{c_char, c_void};
@@ -1262,4 +1265,49 @@ fn _abi_types(
     _: MemRead, _: MemWrite, _: RegRead, _: RegWrite, _: HookAdd, _: SlowFn, _: StepFn, _: MimoFn, _: UartFn, _: StopFn,
     _: RedirectFn, _: IrqGateFn, _: IrqNoteFn, _: PolicyFn,
 ) {
+}
+
+pub mod diag {
+ use std::sync::{Mutex, OnceLock};
+ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+ pub fn enabled() -> bool {
+   static E: OnceLock<bool> = OnceLock::new();
+   *E.get_or_init(|| std::env::var_os("JIG_DIAG_EVENTS").is_some())
+ }
+ pub fn push(s: String) { if enabled() { LOG.lock().unwrap().push(s); } }
+ pub fn len() -> usize { if enabled() { LOG.lock().unwrap().len() } else { 0 } }
+ pub fn truncate(n: usize) { if enabled() { LOG.lock().unwrap().truncate(n); IRQ_AT.lock().unwrap().retain(|&i| i<n); } }
+ static IRQ_AT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+ pub fn irq_count() -> usize {
+   let log=LOG.lock().unwrap();
+   let mut v=IRQ_AT.lock().unwrap();
+   while v.last().is_some_and(|&i| i>=log.len() || !log[i].starts_with("IRQ ")) { v.pop(); }
+   v.len()
+ }
+ pub fn mark_irq() {
+   if enabled() {
+     let log=LOG.lock().unwrap();
+     IRQ_AT.lock().unwrap().push(log.len()-1);
+   }
+ }
+ pub fn window() -> bool {
+   static W: OnceLock<Option<(usize,usize)>> = OnceLock::new();
+   let w=W.get_or_init(|| {
+      let s=std::env::var("JIG_DIAG_WINDOW").ok()?;
+      let (a,b)=s.split_once(',')?;
+      Some((a.parse().ok()?,b.parse().ok()?))
+   });
+   if let Some((a,b))=w {
+      let n=irq_count();
+      n>=*a && n<=*b
+   } else { false }
+ }
+ pub fn dump(name: &str) {
+   if enabled() {
+     use std::sync::atomic::{AtomicUsize, Ordering};
+     static N: AtomicUsize = AtomicUsize::new(0);
+     let i=N.fetch_add(1,Ordering::SeqCst);
+     let _=std::fs::write(format!("/tmp/diag-{i}-{name}.txt"),LOG.lock().unwrap().join("\n"));
+   }
+ }
 }

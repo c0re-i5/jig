@@ -90,7 +90,7 @@ pub struct IrqState {
     pub enabled: bool,
     idle_hits: u32,
     post_config: u64,
-    lines: [Line; N],
+    lines: Box<[Line; N]>,
     pc_hits: BTreeMap<u32, u32>,
     events: Vec<JigIrqEvent>,
 }
@@ -101,7 +101,7 @@ impl IrqState {
             enabled: false,
             idle_hits: 8,
             post_config: 32,
-            lines: [Line::empty(); N],
+            lines: Box::new([Line::empty(); N]),
             pc_hits: BTreeMap::new(),
             events: Vec::new(),
         }
@@ -119,7 +119,7 @@ impl IrqState {
         self.enabled = enabled != 0;
         self.idle_hits = idle_hits.max(2);
         self.post_config = u64::from(post_config);
-        self.lines = [Line::empty(); N];
+        self.lines.fill(Line::empty());
         for (irq, line) in lines.iter().take(N).enumerate() {
             self.lines[irq] = Line {
                 enabled_at: line.enabled_at,

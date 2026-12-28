@@ -10,8 +10,123 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
+/// Structured guest fault classification shared across emulation backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultKind {
+    UnmappedRead,
+    UnmappedWrite,
+    UnmappedFetch,
+    UnmappedAccess,
+    ProtRead,
+    ProtWrite,
+    ProtFetch,
+    Bkpt,
+    HaltCrash,
+    HardFault,
+    MemManage,
+    BusFault,
+    UsageFault,
+    Exception,
+    InvalidExcReturn,
+    InvalidInstruction,
+    Unknown,
+}
+
+impl FaultKind {
+    /// Stable lowercase token used in signatures and crash filenames.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnmappedRead => "unmapped_read",
+            Self::UnmappedWrite => "unmapped_write",
+            Self::UnmappedFetch => "unmapped_fetch",
+            Self::UnmappedAccess => "unmapped",
+            Self::ProtRead => "prot_read",
+            Self::ProtWrite => "prot_write",
+            Self::ProtFetch => "prot_fetch",
+            Self::Bkpt => "bkpt",
+            Self::HaltCrash => "halt_crash",
+            Self::HardFault => "hardfault",
+            Self::MemManage => "memmanage",
+            Self::BusFault => "bus_fault",
+            Self::UsageFault => "usage_fault",
+            Self::Exception => "exception",
+            Self::InvalidExcReturn => "invalid_exc_return",
+            Self::InvalidInstruction => "invalid_instruction",
+            Self::Unknown => "fault",
+        }
+    }
+
+    pub fn is_fetch(self) -> bool {
+        matches!(self, Self::UnmappedFetch | Self::ProtFetch)
+    }
+
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::UnmappedWrite | Self::ProtWrite)
+    }
+
+    pub fn is_read(self) -> bool {
+        matches!(self, Self::UnmappedRead | Self::ProtRead)
+    }
+
+    /// Parse a backend stop-detail string into a structured `FaultKind` and
+    /// optional faulting address.
+    pub fn from_detail(detail: &str) -> (Self, Option<u32>) {
+        if let Some(rest) = detail.strip_prefix("unmapped fetch") {
+            return (Self::UnmappedFetch, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("unmapped read") {
+            return (Self::UnmappedRead, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("unmapped write") {
+            return (Self::UnmappedWrite, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("unmapped access")
+            .or_else(|| detail.strip_prefix("unmapped memory access"))
+        {
+            return (Self::UnmappedAccess, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("prot fetch") {
+            return (Self::ProtFetch, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("prot read") {
+            return (Self::ProtRead, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("prot write") {
+            return (Self::ProtWrite, addr_after_at(rest));
+        }
+        if detail == "bkpt" || detail.starts_with("bkpt ") {
+            return (Self::Bkpt, None);
+        }
+        if let Some(rest) = detail.strip_prefix("halt address ") {
+            return (Self::HaltCrash, parse_addr(rest));
+        }
+        if detail.starts_with("invalid EXC_RETURN") || detail.starts_with("EXC_RETURN") {
+            return (Self::InvalidExcReturn, None);
+        }
+        if let Some(rest) = detail.strip_prefix("invalid instruction") {
+            return (Self::InvalidInstruction, addr_after_at(rest));
+        }
+        if let Some(rest) = detail.strip_prefix("exception ") {
+            let num = rest
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            let kind = match num {
+                "3" => Self::HardFault,
+                "4" => Self::MemManage,
+                "5" => Self::BusFault,
+                "6" => Self::UsageFault,
+                _ => Self::Exception,
+            };
+            return (kind, None);
+        }
+        (Self::Unknown, None)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultRecord {
+    pub fault_kind: FaultKind,
     pub kind: String,
     pub pc: u32,
     pub lr: u32,
@@ -32,9 +147,23 @@ impl FaultRecord {
         detail: &str,
         fallbacks: u64,
     ) -> Self {
-        let (kind, fault_addr) = classify_detail(detail);
+        let (fault_kind, fault_addr) = FaultKind::from_detail(detail);
+        Self::with_kind(fault_kind, fault_addr, pc, lr, sp, xpsr, regs, fallbacks)
+    }
+
+    pub fn with_kind(
+        fault_kind: FaultKind,
+        fault_addr: Option<u32>,
+        pc: u32,
+        lr: u32,
+        sp: u32,
+        xpsr: u32,
+        regs: [u32; 13],
+        fallbacks: u64,
+    ) -> Self {
         Self {
-            kind,
+            fault_kind,
+            kind: fault_kind.as_str().to_string(),
             pc: pc & !1,
             lr,
             sp,
@@ -133,49 +262,8 @@ pub fn count_prefixed(dir: &Path, prefix: &str) -> u64 {
 }
 
 pub fn classify_detail(detail: &str) -> (String, Option<u32>) {
-    let detail = detail.trim();
-    if let Some(rest) = detail.strip_prefix("unmapped fetch") {
-        return ("unmapped_fetch".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("unmapped read") {
-        return ("unmapped_read".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("unmapped write") {
-        return ("unmapped_write".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("unmapped access") {
-        return ("unmapped".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("prot fetch") {
-        return ("prot_fetch".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("prot read") {
-        return ("prot_read".into(), addr_after_at(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("prot write") {
-        return ("prot_write".into(), addr_after_at(rest));
-    }
-    if detail == "bkpt" || detail.starts_with("bkpt ") {
-        return ("bkpt".into(), None);
-    }
-    if let Some(rest) = detail.strip_prefix("halt address ") {
-        return ("halt_crash".into(), parse_addr(rest));
-    }
-    if let Some(rest) = detail.strip_prefix("exception ") {
-        let num = rest
-            .split(|ch: char| !ch.is_ascii_digit())
-            .next()
-            .unwrap_or("");
-        let kind = match num {
-            "3" => "hardfault",
-            "4" => "memmanage",
-            "5" => "bus_fault",
-            "6" => "usage_fault",
-            _ => "exception",
-        };
-        return (kind.into(), None);
-    }
-    ("fault".into(), None)
+    let (kind, addr) = FaultKind::from_detail(detail);
+    (kind.as_str().to_string(), addr)
 }
 
 fn file_kind(kind: &str) -> String {

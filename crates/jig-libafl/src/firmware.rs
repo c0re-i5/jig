@@ -13,7 +13,7 @@ const PT_LOAD: u32 = 1;
 const PF_W: u32 = 2;
 const MAX_IMAGE_SPAN: u64 = 16 * 1024 * 1024;
 const DEFAULT_FLASH_BASE: u32 = 0x0800_0000;
-const CORTEX_M_SRAM_LO: u32 = 0x2000_0000;
+const CORTEX_M_SRAM_LO: u32 = 0x1000_0000;
 const CORTEX_M_SRAM_HI: u32 = 0x4000_0000;
 /// Stack window reserved below an uncovered initial SP when the image has no
 /// writable SRAM `PT_LOAD` to bound the live RAM.
@@ -950,8 +950,7 @@ fn read_image_u32(loaded: &LoadedFirmware, address: u32) -> Option<u32> {
 
 fn plausible_sp(sp: u32) -> bool {
     let sp = align_initial_sp(sp);
-    sp != 0
-        && ((0x1FFF_0000..0x4000_0000).contains(&sp) || (0x1000_0000..0x1002_0000).contains(&sp))
+    sp != 0 && (0x1000_0000..0x4000_0000).contains(&sp)
 }
 
 fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
@@ -963,23 +962,11 @@ fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
 }
 
 pub fn profile_flash_base(chip: &str) -> u32 {
-    match chip {
-        "sam3x" | "sam3x8e" => 0x0008_0000,
-        "samd21" | "samd" | "samr21" | "kinetis_k64f" | "mk64f12" | "lpc1768" | "lpc1769"
-        | "lpc17xx" => 0,
-        _ => 0x0800_0000,
-    }
+    crate::config::chip_memory_hints(chip).flash_base
 }
 
 pub fn profile_flash_kb(chip: &str) -> u32 {
-    match chip {
-        "stm32f103c8" => 64,
-        "stm32f103" | "gd32f103" | "samd21" | "samd" | "samr21" | "stm32f0" | "stm32f030"
-        | "stm32f3" | "stm32f303" | "stm32wl" => 256,
-        "stm32l152" | "stm32l1" | "sam3x" | "sam3x8e" => 512,
-        "stm32f429" => 2048,
-        _ => 1024,
-    }
+    crate::config::chip_memory_hints(chip).flash_kb
 }
 
 fn image_extent_end(report: &InspectReport) -> u32 {

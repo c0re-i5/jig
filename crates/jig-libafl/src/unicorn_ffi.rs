@@ -20,9 +20,19 @@ pub const UC_HOOK_CODE: i32 = 1 << 2;
 pub const UC_HOOK_BLOCK: i32 = 1 << 3;
 pub const UC_HOOK_MEM_READ: i32 = 1 << 10;
 pub const UC_HOOK_MEM_WRITE: i32 = 1 << 11;
+pub const UC_HOOK_TLB_FILL: i32 = 1 << 17;
+pub const UC_MEM_WRITE: i32 = 17;
+pub const UC_MEM_FETCH: i32 = 18;
 
 pub const UC_ERR_OK: u32 = 0;
+pub const UC_ERR_READ_UNMAPPED: u32 = 6;
+pub const UC_ERR_WRITE_UNMAPPED: u32 = 7;
+pub const UC_ERR_FETCH_UNMAPPED: u32 = 8;
 pub const UC_ERR_INSN_INVALID: u32 = 10;
+pub const UC_ERR_WRITE_PROT: u32 = 12;
+pub const UC_ERR_READ_PROT: u32 = 13;
+pub const UC_ERR_FETCH_PROT: u32 = 14;
+pub const UC_ERR_EXCEPTION: u32 = 21;
 pub const UC_QUERY_TIMEOUT: u32 = 4;
 pub const UC_HOOK_INTR: i32 = 1;
 pub const UC_HOOK_MEM_UNMAPPED: i32 = 112;
@@ -67,6 +77,8 @@ pub const UC_CTL_CPU_MODEL: u32 = 7;
 /// `UC_CTL_TB_FLUSH`. Three controls after `UC_CTL_CPU_MODEL`.
 pub const UC_CTL_TB_FLUSH: u32 = 10;
 pub const UC_CTL_TLB_FLUSH: u32 = 11;
+pub const UC_CTL_TLB_TYPE: u32 = 12;
+pub const UC_TLB_VIRTUAL: i32 = 1;
 pub const UC_CTL_IO_WRITE: u32 = 1;
 
 pub const UC_ARM_REG_R0: u32 = 66;
@@ -101,10 +113,39 @@ pub const fn ctl_flush_tlb() -> u32 {
     UC_CTL_TLB_FLUSH | (UC_CTL_IO_WRITE << 30)
 }
 
+/// Switch between CPU TLB and virtual TLB hook mode.
+pub const fn ctl_set_tlb_type() -> u32 {
+    UC_CTL_TLB_TYPE | (1 << 26) | (UC_CTL_IO_WRITE << 30)
+}
+
+/// Entry filled by a UC_HOOK_TLB_FILL callback.
+#[repr(C)]
+pub struct UcTlbEntry {
+    pub paddr: u64,
+    pub perms: u32,
+}
+
 extern "C" {
     pub fn uc_open(arch: i32, mode: i32, uc: *mut *mut c_void) -> u32;
     pub fn uc_close(uc: *mut c_void) -> u32;
     pub fn uc_mem_map(uc: *mut c_void, address: u64, size: usize, perms: u32) -> u32;
+    pub fn uc_mem_map_ptr(
+        uc: *mut c_void,
+        address: u64,
+        size: usize,
+        perms: u32,
+        ptr: *mut c_void,
+    ) -> u32;
+    pub fn uc_mem_unmap(uc: *mut c_void, address: u64, size: usize) -> u32;
+    pub fn uc_mmio_map(
+        uc: *mut c_void,
+        address: u64,
+        size: u64,
+        read_cb: *mut c_void,
+        user_data_read: *mut c_void,
+        write_cb: *mut c_void,
+        user_data_write: *mut c_void,
+    ) -> u32;
     pub fn uc_mem_write(uc: *mut c_void, address: u64, bytes: *const c_void, size: usize) -> u32;
     pub fn uc_mem_read(uc: *mut c_void, address: u64, bytes: *mut c_void, size: usize) -> u32;
     pub fn uc_reg_write(uc: *mut c_void, regid: i32, value: *const u64) -> u32;

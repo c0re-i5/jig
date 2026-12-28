@@ -457,6 +457,39 @@ impl UsbOtg {
         }
     }
 
+    /// Microseconds until the virtual host connects to this controller.
+    pub fn debug_state(&self) -> String {
+        format!("OTG irq={} base={:#x} link={:?} running={} asserted={} gintsts={:#x} gintmsk={:#x} now={} ready={} steps={:?}",
+        self.irq(),self.base,self.link,self.running(),self.irq_asserted(),self.gintsts,self.gintmsk,self.now_us,self.ready,self.steps)
+    }
+
+    /// Time until the virtual host can generate its next interrupt.
+    pub fn next_host_event_us(&self, _in_handler: bool) -> Option<u64> {
+        if let Some(us) = self.connect_remaining_us() {
+            return Some(us);
+        }
+        if matches!(self.link, Link::Wait) || self.irq_asserted() {
+            return None;
+        }
+        let mut next = self.clone();
+        next.tick(1);
+        next.irq_asserted().then_some(0)
+    }
+
+    pub fn connect_remaining_us(&self) -> Option<u64> {
+        if !self.running() {
+            return None;
+        }
+        match self.link {
+            Link::Wait => Some(self.connect_after_us),
+            Link::Debounce(since) => Some(
+                self.connect_after_us
+                    .saturating_sub(self.now_us.saturating_sub(since)),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn irq_asserted(&self) -> bool {
         self.gahbcfg & GINT != 0 && self.gintsts_view() & self.gintmsk != 0
     }
@@ -888,6 +921,13 @@ impl UsbOtg {
             let finished = match &mut self.ctrl {
                 Ctrl::DataIn { length, got } => {
                     got.extend_from_slice(&data);
+                    if matches!(self.current, Some(Step::DevDesc(_)))
+                        && got.len() >= 8
+                        && got[1] == 1
+                        && matches!(got[7], 8 | 16 | 32 | 64)
+                    {
+                        self.ep0_mps = u16::from(got[7]);
+                    }
                     let mps = (self.ep0_mps as usize).max(1);
                     if data.len() < mps || got.len() >= *length as usize {
                         Some(std::mem::take(got))
@@ -1071,7 +1111,11 @@ impl UsbOtg {
                 false
             }
             Link::Reset => {
-                if self.gintsts & USBRST != 0 {
+                // The host does not depend on firmware acknowledging status
+                // interrupts that firmware has chosen to mask. If endpoint 0
+                // is already armed, enumeration can begin.
+                let masked = self.gintmsk & USBRST == 0 && self.stupcnt0() != 0;
+                if self.gintsts & USBRST != 0 && !masked {
                     return false;
                 }
                 self.gintsts |= ENUMDNE;
@@ -1079,7 +1123,8 @@ impl UsbOtg {
                 true
             }
             Link::Enum => {
-                if self.gintsts & ENUMDNE != 0 {
+                let masked = self.gintmsk & ENUMDNE == 0 && self.stupcnt0() != 0;
+                if self.gintsts & ENUMDNE != 0 && !masked {
                     return false;
                 }
                 self.link = Link::Run;
@@ -1548,10 +1593,7 @@ fn setup(bm: u8, req: u8, value: u16, index: u16, length: u16) -> SetupPkt {
 }
 
 fn line_coding() -> Vec<u8> {
-    let mut raw = vec![0u8; 7];
-    raw[..4].copy_from_slice(&115_200u32.to_le_bytes());
-    raw[6] = 8;
-    raw
+    crate::usb_host::default_line_coding().to_vec()
 }
 
 fn status_word(pkt: &RxPkt) -> u32 {

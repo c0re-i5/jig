@@ -17,6 +17,8 @@ pub mod fault;
 pub mod firmware;
 pub mod frontier;
 pub mod fuzz;
+pub mod memory;
+pub mod mmio_memory;
 mod guest;
 mod image;
 pub mod pathmap;

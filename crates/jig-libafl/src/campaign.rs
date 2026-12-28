@@ -8,6 +8,9 @@
 //! trampoline, so a return block does not leave the process. WFI, WFE, SVC,
 //! IT, the instruction cap, and halt addresses are handled here.
 
+use std::any::Any;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::collections::BTreeMap;
 use std::os::raw::c_void;
 use std::time::Instant;
@@ -16,15 +19,16 @@ use jig_core::{
     Engine, EngineRuntimeSnap, FpuState, JigAdcF4State, JigAdcInfo, JigAdcState, JigBind, JigCell,
     JigConfig, JigCpu, JigDmaInfo, JigDwtState, JigGpioInfo, JigI2cState, JigNvic, JigRccInfo,
     JigSpiState, JigSystickState, JigTickInfo, JigTimInfo, JigUsartInfo, JigUsartState, StepGate,
-    UsbFsSnap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ,
+    UsbFsSnap, UsbSnap, DEFAULT_CONNECT_US, DEFAULT_IRQ, DEFAULT_USB_FS_CONNECT_US,
 };
 use serde_yaml::Value;
 
 use crate::cmplog::{self, CmpTrace, LoggedCmp};
-use crate::config::{perm_uc, MachineConfig, Region};
+use crate::config::{MachineConfig, Region};
+use crate::memory::{MachineMemory, MappedBacking};
 use crate::fault::FaultRecord;
 use crate::unicorn_ffi::{
-    self, check, uc_close, uc_emu_start, uc_hook_add, uc_hook_del, uc_mem_map, uc_mem_protect,
+    self, check, uc_close, uc_emu_start, uc_hook_add, uc_hook_del, uc_mem_protect,
     uc_mem_read, uc_mem_write, uc_open, uc_query, uc_reg_read, uc_reg_write,
 };
 use crate::MAP_SIZE;
@@ -62,15 +66,34 @@ pub struct SeedReport {
     pub fault: Option<FaultRecord>,
 }
 
+#[derive(Clone, Copy)]
+struct RoSink {
+    guest_base: u32,
+    size: u32,
+    sink_base: u32,
+}
+
+struct RoSinkCtx {
+    host: *mut Host,
+    guest_base: u32,
+}
+
+// SAFETY: RoSinkCtx is owned exclusively by Campaign alongside Host and only
+// accessed synchronously from Unicorn callbacks on the owning thread.
+unsafe impl Send for RoSinkCtx {}
+
 struct Host {
     eng: *mut Engine,
+    memory: *mut MachineMemory,
     fallbacks: Vec<u32>,
     slow: u64,
     read_default: u32,
     action_log: bool,
-    flash_alias_size: u32,
-    flash_alias_pending: Vec<(u32, u8, [u8; 8])>,
-    flash_alias_replay: bool,
+    ro_sinks: Vec<RoSink>,
+    unmapped_sentinel: u32,
+    sink_lo: u32,
+    sink_hi: u32,
+    ro_discard_hi: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +126,7 @@ pub enum DevSnap {
         state: JigAdcState,
         seq: Vec<u32>,
         cells: Vec<JigCell>,
+        elapsed: u32,
     },
     Tim {
         acc: u64,
@@ -134,7 +158,14 @@ pub struct GuestSnap {
     pub fpu: FpuState,
     pub runtime: EngineRuntimeSnap,
     pub rams: Vec<(u32, Vec<u8>)>,
+    pub flash_pages: Vec<(u32, Vec<u8>)>,
+    pub dynamic_pages: Vec<(u32, Vec<u8>)>,
+    pub mmio_pages: crate::mmio_memory::MmioSnapshot,
     pub writable_flash_pages: Vec<u32>,
+    /// Boot-alias source selected when the snapshot was captured.
+    pub boot_map: u32,
+    /// Snapshot of the machine's persistent MMIO extension, if installed.
+    pub extension: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// One writable RAM window captured at the checkpoint. Dirty granules are
@@ -146,6 +177,7 @@ struct SavedRam {
 
 pub struct Campaign {
     uc: *mut c_void,
+    memory: Box<MachineMemory>,
     eng: Box<Engine>,
     #[allow(dead_code)]
     gate: StepGate,
@@ -162,6 +194,7 @@ pub struct Campaign {
     all_buses: Vec<(String, u32)>,
     all_usbs: Vec<String>,
     writable_flash_pages: Vec<u32>,
+    _ro_sink_ctxs: Vec<Box<RoSinkCtx>>,
     vector_base: u32,
     boot_warnings: Vec<String>,
     cpuid: u32,
@@ -169,6 +202,8 @@ pub struct Campaign {
     boot_sp: Option<u32>,
     boot_entry: Option<u32>,
     initial_devices: Vec<DevSnap>,
+    hooked_mmio_pages: BTreeSet<u32>,
+    ext_mmio_hooked: bool,
     uart: Option<u32>,
     uart_max: usize,
     /// Ordinal passed to `usb_cdc_ready` / `usb_cdc_push_out` / `usb_cdc_drain_in`.
@@ -208,6 +243,97 @@ impl Campaign {
 
     /// Cold-boot a campaign. `install_dirty` defaults to true through [`Campaign::boot`].
     /// Pass `false` when the caller restores RAM without the write-dirty hook.
+    /// Initialize a campaign at instruction 0 without advancing to a checkpoint
+    /// or requiring USB enumeration yet. Used when the caller owns deterministic
+    /// boot replay (e.g. with peripheral banks and boot actions attached).
+    pub fn boot_cold(
+        config: &MachineConfig,
+        firmware: &[u8],
+        install_dirty: bool,
+    ) -> Result<Self, String> {
+        let started = Instant::now();
+        let mut campaign = Self::boot_raw(config, firmware, install_dirty)?;
+        let pc = read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+        campaign.capture()?;
+        campaign.eng.irq_finish(false);
+        campaign.boot = BootReport {
+            checkpoint_pc: pc,
+            boot_instructions: 0,
+            boot_fallbacks: campaign.host.fallbacks.clone(),
+            boot_slow: campaign.host.slow,
+            boot_ms: started.elapsed().as_secs_f64() * 1000.0,
+            status: "boot".into(),
+            boot_warnings: campaign.boot_warnings.clone(),
+        };
+        Ok(campaign)
+    }
+
+    /// Advance one boot chunk from the current guest state without injecting
+    /// fuzz input into UART, USB, or bus channels.
+    /// Execute from the current guest state with a temporary instruction budget.
+    pub fn exec_from_current_state_budget(
+        &mut self,
+        input: &[u8],
+        max_instructions: u64,
+    ) -> Result<SeedReport, String> {
+        self.exec_from_current_state_with_limit(input, max_instructions)
+    }
+
+    /// Advance boot from the current guest state with a temporary instruction
+    /// budget without injecting any fuzz input into UART, USB, or bus channels.
+    pub fn step_boot_chunk_with_limit(
+        &mut self,
+        max_instructions: u64,
+    ) -> Result<SeedReport, String> {
+        let saved = self.exec_max;
+        self.exec_max = max_instructions.max(1);
+        let res = self.step_boot_chunk();
+        self.exec_max = saved;
+        res
+    }
+
+    pub fn set_boot_loop_detect(&mut self, enabled: bool) {
+        self.eng.set_boot_loop_detect(enabled);
+    }
+
+    pub fn ignore_tight_loop(&mut self, pc: u32) {
+        self.eng.ignore_tight_loop(pc);
+    }
+
+    pub fn step_boot_chunk(&mut self) -> Result<SeedReport, String> {
+        let started = Instant::now();
+        self.resume_snapshot = false;
+        let stop = self.execute_inner(self.exec_max, 0, None, false, true)?;
+        let status =
+            if stop.status == "fault" || self.crash_pcs.iter().any(|pc| pc & !1 == stop.pc & !1) {
+                "fault".to_string()
+            } else if stop.status == "timeout"
+                || (stop.status == "instruction_limit" && self.hang_on_limit)
+            {
+                "timeout".to_string()
+            } else {
+                stop.status.clone()
+            };
+        let fallbacks = self.host.fallbacks.len() as u64;
+        let fault = if status == "fault" {
+            Some(self.fault_record(stop.pc, &stop.detail, fallbacks)?)
+        } else {
+            None
+        };
+        Ok(SeedReport {
+            status,
+            detail: stop.detail,
+            instructions: stop.instructions,
+            edges: edge_count(&self.edges[..]),
+            wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fallbacks,
+            slow: self.host.slow,
+            pc: stop.pc,
+            tx: Vec::new(),
+            fault,
+        })
+    }
+
     pub fn boot_with_dirty(
         config: &MachineConfig,
         firmware: &[u8],
@@ -318,7 +444,7 @@ impl Campaign {
         Ok(campaign)
     }
 
-    pub(crate) fn boot_raw(
+    pub fn boot_raw(
         config: &MachineConfig,
         firmware: &[u8],
         install_dirty: bool,
@@ -393,53 +519,54 @@ impl Campaign {
             unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_set_cpu_model(), cpu.model) },
             "uc_ctl_set_cpu_model",
         )?;
-        if let Err(err) = map_machine(uc, config) {
-            unsafe { uc_close(uc) };
-            return Err(err);
+        let need_ro_sink = config.memory.iter().any(|r| {
+            r.peripheral.is_none()
+                && !r.perms.contains('w')
+                && r.ro_write == crate::config::RoWritePolicy::Discard
+                && r.size > 0
+        });
+        if need_ro_sink {
+            check(
+                unsafe {
+                    unicorn_ffi::uc_ctl(
+                        uc,
+                        unicorn_ffi::ctl_set_tlb_type(),
+                        unicorn_ffi::UC_TLB_VIRTUAL,
+                    )
+                },
+                "uc_ctl_tlb_mode",
+            )?;
         }
+        let mut memory = match MachineMemory::build_and_map(uc, config, load_base, image) {
+            Ok(mem) => Box::new(mem),
+            Err(err) => {
+                unsafe { uc_close(uc) };
+                return Err(err);
+            }
+        };
         let flash = config
             .memory
             .iter()
             .find(|r| r.name == "flash")
             .ok_or("chip map has no flash")?;
-        let flash_start = u64::from(flash.base);
-        let flash_end = flash_start + u64::from(flash.size);
-        let img_start = u64::from(load_base);
-        let img_end = img_start + image.len() as u64;
-        if img_start < flash_start || img_end > flash_end {
-            unsafe { uc_close(uc) };
-            return Err(format!(
-                "firmware ({img_start:#010x}..{img_end:#010x}, {} bytes) does not fit in flash ({flash_start:#010x}..{flash_end:#010x})",
-                image.len(),
-            ));
-        }
-        fill_erased_flash(uc, config)?;
-        write_mem(uc, load_base, image)?;
-        mirror_flash_alias(uc, config, load_base, image)?;
-        for (addr, blob) in &config.seeds {
-            write_mem(uc, *addr, blob)?;
-        }
         seed_unclaimed(uc, config)?;
-        protect(uc, config)?;
+        crate::mmio_memory::register(uc, memory.as_ref() as *const MachineMemory);
 
         let mut eng = Box::new(Engine::new());
         eng.set_install_dirty(install_dirty);
         let gate = StepGate::reserve()?;
-        let flash_alias_size = config
-            .memory
-            .iter()
-            .find(|region| region.name == "flash_alias")
-            .map(|region| region.size)
-            .unwrap_or(0);
         let mut host = Box::new(Host {
-            flash_alias_size,
             eng: std::ptr::null_mut(),
+            memory: memory.as_mut() as *mut MachineMemory,
             fallbacks: Vec::new(),
             slow: 0,
             read_default: config.unmapped.read_default,
             action_log: config.unmapped.action == "log",
-            flash_alias_pending: Vec::new(),
-            flash_alias_replay: false,
+            ro_sinks: Vec::new(),
+            unmapped_sentinel: 0,
+            sink_lo: u32::MAX,
+            sink_hi: 0,
+            ro_discard_hi: 0,
         });
         host.eng = eng.as_mut() as *mut Engine;
         let host_ptr = host.as_mut() as *mut Host;
@@ -447,6 +574,7 @@ impl Campaign {
         eng.cbs.mmio = fn_addr(on_mmio as *const ());
         eng.cbs.flush = fn_addr(flush_tlb as *const ());
         eng.cbs.user = host_ptr as *mut c_void;
+        eng.set_mem_write_note(Some(on_host_mem_write));
         eng.hostless = true;
         eng.halt_bkpt = config.run.halt_on_bkpt;
         eng.set_svc_nop(&config.run.svc_nop.iter().copied().collect::<Vec<_>>());
@@ -508,7 +636,12 @@ impl Campaign {
         let rams = config
             .memory
             .iter()
-            .filter(|region| region.save)
+            .filter(|region| {
+                region.save
+                    || (region.peripheral.is_none()
+                        && region.perms.contains('w')
+                        && !region.name.eq_ignore_ascii_case("flash"))
+            })
             .map(|region| SavedRam {
                 base: region.base,
                 bytes: vec![0u8; region.size as usize],
@@ -518,7 +651,7 @@ impl Campaign {
             unsafe { uc_close(uc) };
             return Err("uc_hook_add rejected the block hook".to_string());
         }
-        hook_devices(&mut eng, config)?;
+        let hooked_mmio_pages = hook_devices(&mut eng, config)?;
         let eng_ptr = eng.as_mut() as *mut Engine as *mut c_void;
         if !eng.install_hook_user(
             unicorn_ffi::UC_HOOK_INTR,
@@ -550,19 +683,154 @@ impl Campaign {
             unsafe { uc_close(uc) };
             return Err("uc_hook_add rejected the protection hook".to_string());
         }
-        if flash_alias_size > 0 {
-            let flash_end = u64::from(flash.base) + u64::from(flash.size) - 1;
-            if !eng.install_hook_user(
-                unicorn_ffi::UC_HOOK_MEM_WRITE,
-                on_flash_write as *mut c_void,
-                host_ptr as *mut c_void,
-                u64::from(flash.base),
-                flash_end,
-            ) {
+        let mut ro_sink_ctxs: Vec<Box<RoSinkCtx>> = Vec::new();
+        if need_ro_sink {
+            let windows = memory.ro_write_discard_windows();
+            if windows.is_empty() {
                 unsafe { uc_close(uc) };
-                return Err("uc_hook_add rejected the flash alias hook".to_string());
+                return Err("ro_write: discard configured but no discard windows resolved".to_string());
+            }
+            let total_needed = u64::from(PAGE)
+                + windows.iter().map(|&(_, s)| u64::from(s)).sum::<u64>();
+            let mut sink_cursor = 0xF000_0000u64;
+            let mut found = false;
+            while sink_cursor + total_needed <= 0x1_0000_0000u64 {
+                let win_end = sink_cursor + total_needed;
+                let clash_cfg = config.memory.iter().any(|r| {
+                    let rb = u64::from(r.base);
+                    let re = rb + u64::from(r.size);
+                    rb < win_end && re > sink_cursor
+                });
+                let clash_bak = memory.backings().iter().any(|b| {
+                    let rb = u64::from(b.base);
+                    let re = rb + u64::from(b.size);
+                    rb < win_end && re > sink_cursor
+                });
+                if !clash_cfg && !clash_bak {
+                    found = true;
+                    break;
+                }
+                sink_cursor += 0x0100_0000;
+            }
+            if !found {
+                unsafe { uc_close(uc) };
+                return Err(format!(
+                    "no unmapped physical window of {total_needed:#x} bytes available for read-only write sinks"
+                ));
+            }
+            // Reserve the first page as a guaranteed-unmapped sentinel so direct
+            // guest accesses to internal sink addresses fault as unmapped.
+            let sentinel = sink_cursor as u32;
+            sink_cursor += u64::from(PAGE);
+            let mut sinks = Vec::with_capacity(windows.len());
+            for (guest_base, size) in windows {
+                let sink_addr = sink_cursor as u32;
+                sink_cursor += u64::from(size);
+                let mut ctx = Box::new(RoSinkCtx {
+                    host: host_ptr,
+                    guest_base,
+                });
+                let ctx_ptr = ctx.as_mut() as *mut RoSinkCtx as *mut c_void;
+                let rc = unsafe {
+                    unicorn_ffi::uc_mmio_map(
+                        uc,
+                        u64::from(sink_addr),
+                        u64::from(size),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        on_ro_write_sink as *mut c_void,
+                        ctx_ptr,
+                    )
+                };
+                if rc != unicorn_ffi::UC_ERR_OK {
+                    unsafe { uc_close(uc) };
+                    return Err(format!(
+                        "uc_mmio_map ro write sink at {sink_addr:#010x} failed ({rc})"
+                    ));
+                }
+                ro_sink_ctxs.push(ctx);
+                sinks.push(RoSink {
+                    guest_base,
+                    size,
+                    sink_base: sink_addr,
+                });
+            }
+            let sink_lo = sinks.iter().map(|s| s.sink_base).min().unwrap_or(u32::MAX);
+            let sink_hi = sinks
+                .iter()
+                .map(|s| s.sink_base.saturating_add(s.size))
+                .max()
+                .unwrap_or(0);
+            let ro_discard_hi = sinks
+                .iter()
+                .map(|s| s.guest_base.saturating_add(s.size))
+                .max()
+                .unwrap_or(0);
+            unsafe {
+                (*host_ptr).unmapped_sentinel = sentinel;
+                (*host_ptr).sink_lo = sink_lo;
+                (*host_ptr).sink_hi = sink_hi;
+                (*host_ptr).ro_discard_hi = ro_discard_hi;
+                (*host_ptr).ro_sinks = sinks;
+            }
+            let mut th = 0u64;
+            let rc = unsafe {
+                uc_hook_add(
+                    uc,
+                    &mut th,
+                    unicorn_ffi::UC_HOOK_TLB_FILL,
+                    on_tlb_fill as *mut c_void,
+                    host_ptr as *mut c_void,
+                    1,
+                    0,
+                )
+            };
+            if rc != unicorn_ffi::UC_ERR_OK {
+                unsafe { uc_close(uc) };
+                return Err(format!("uc_hook_add UC_HOOK_TLB_FILL failed ({rc})"));
             }
         }
+        if memory.boot_remap_enabled() {
+            let index = memory
+                .boot_remap_control_base()
+                .and_then(|base| eng.device_index_containing(base));
+            memory.set_boot_remap_device(index);
+            let mut handle = 0u64;
+            let rc = unsafe {
+                uc_hook_add(
+                    uc,
+                    &mut handle,
+                    unicorn_ffi::UC_HOOK_BLOCK,
+                    on_boot_remap_block as *mut c_void,
+                    host_ptr as *mut c_void,
+                    1,
+                    0,
+                )
+            };
+            if rc != unicorn_ffi::UC_ERR_OK {
+                unsafe { uc_close(uc) };
+                return Err("uc_hook_add rejected the boot remap block hook".to_string());
+            }
+            let control = memory.boot_remap_control().unwrap_or(0);
+            let mut wh = 0u64;
+            let rc = unsafe {
+                uc_hook_add(
+                    uc,
+                    &mut wh,
+                    unicorn_ffi::UC_HOOK_MEM_WRITE,
+                    on_boot_remap_write as *mut c_void,
+                    host_ptr as *mut c_void,
+                    u64::from(control),
+                    u64::from(control) + 3,
+                )
+            };
+            if rc != unicorn_ffi::UC_ERR_OK {
+                unsafe { uc_close(uc) };
+                return Err("uc_hook_add rejected the boot remap write hook".to_string());
+            }
+        }
+        // Flash and flash_alias share the same physical pages in MachineMemory;
+        // writes and erases to flash are instantaneously visible at the alias.
         let fuzz = config.fuzz.as_ref();
         let (exec_max, exec_timeout_ms, exec_idle, hang_on_limit, uart_max, crash_pcs) = match fuzz
         {
@@ -678,6 +946,7 @@ impl Campaign {
         let fpu_state = eng.store_fpu();
         let campaign = Campaign {
             uc,
+            memory,
             eng,
             gate,
             host,
@@ -692,7 +961,12 @@ impl Campaign {
                 fpu: fpu_state,
                 runtime: EngineRuntimeSnap::empty(),
                 rams: Vec::new(),
+                flash_pages: Vec::new(),
+                dynamic_pages: Vec::new(),
+                mmio_pages: Default::default(),
                 writable_flash_pages: Vec::new(),
+                boot_map: 0,
+                extension: None,
             },
             resume_snapshot: false,
             kinds,
@@ -700,6 +974,7 @@ impl Campaign {
             all_buses: buses.clone(),
             all_usbs: usbs,
             writable_flash_pages: Vec::new(),
+            _ro_sink_ctxs: ro_sink_ctxs,
             vector_base,
             boot_warnings,
             cpuid: cpu.cpuid,
@@ -707,6 +982,8 @@ impl Campaign {
             boot_sp: config.boot.sp,
             boot_entry: config.boot.entry,
             initial_devices,
+            hooked_mmio_pages,
+            ext_mmio_hooked: false,
             uart: uart_index,
             uart_max,
             usb: usb_index,
@@ -802,7 +1079,7 @@ impl Campaign {
     }
 
     /// Probe-only: acknowledge every nonzero 7-bit address on modeled I2C buses.
-    pub(crate) fn enable_i2c_discovery(&mut self) {
+    pub fn enable_i2c_discovery(&mut self) {
         for (_, index) in &self.all_buses {
             if matches!(self.kinds.get(*index as usize), Some(DevKind::I2c)) {
                 self.eng.set_i2c_ack_all(*index, true);
@@ -904,6 +1181,7 @@ impl Campaign {
         restore_devices_inner(&mut self.eng, &self.initial_devices, true);
         self.eng.mark_rcc_soft_reset();
         self.eng.reset_soft_cpu_state();
+        self.sync_boot_remap();
         unsafe {
             unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
         }
@@ -1018,8 +1296,240 @@ impl Campaign {
     }
 
     /// Mutable engine for library callers that drive hooks or snapshots directly.
+    pub fn engine(&self) -> &Engine {
+        &self.eng
+    }
+
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.eng
+    }
+
+    /// All host-backed guest memory mappings owned by the machine.
+    pub fn mapped_backings(&self) -> &[MappedBacking] {
+        self.memory.backings()
+    }
+
+    /// Currently unlocked/writable 4 KiB flash page base addresses.
+    pub fn writable_flash_pages(&self) -> &[u32] {
+        &self.writable_flash_pages
+    }
+
+
+    /// Install or replace the persistent MMIO extension owned by this machine.
+    pub fn set_mmio_extension(
+        &mut self,
+        ext: Option<Box<dyn jig_core::MmioExtension>>,
+    ) -> Result<Option<Box<dyn jig_core::MmioExtension>>, String> {
+        if ext.is_some() && !self.ext_mmio_hooked {
+            self.install_unclaimed_mmio_hooks()?;
+            self.ext_mmio_hooked = true;
+        }
+        Ok(self.eng.set_mmio_extension(ext))
+    }
+
+    fn install_unclaimed_mmio_hooks(&mut self) -> Result<(), String> {
+        const MMIO_START: u32 = 0x4000_0000;
+        const MMIO_END: u32 = 0x6000_0000;
+        let mut excluded: BTreeSet<u32> = self.hooked_mmio_pages.clone();
+        for b in self.memory.backings() {
+            if b.size == 0 {
+                continue;
+            }
+            let start = (b.base & !0xFFF).max(MMIO_START);
+            let end = (u64::from(b.base) + u64::from(b.size)).min(u64::from(MMIO_END));
+            let mut pg = start;
+            while u64::from(pg) < end {
+                excluded.insert(pg);
+                let next = pg.wrapping_add(PAGE);
+                if next <= pg { break; }
+                pg = next;
+            }
+        }
+        let mut cur = MMIO_START;
+        for &excl in excluded.range(MMIO_START..MMIO_END) {
+            if cur < excl {
+                let end = u64::from(excl) - 1;
+                if !self.eng.install_span(
+                    u64::from(cur),
+                    end,
+                    unicorn_ffi::UC_HOOK_MEM_READ,
+                    unicorn_ffi::UC_HOOK_MEM_WRITE,
+                ) {
+                    return Err(format!("uc_hook_add rejected unclaimed MMIO span {cur:#x}..={end:#x}"));
+                }
+            }
+            cur = excl.saturating_add(PAGE);
+        }
+        if cur < MMIO_END {
+            let end = u64::from(MMIO_END) - 1;
+            if !self.eng.install_span(
+                u64::from(cur),
+                end,
+                unicorn_ffi::UC_HOOK_MEM_READ,
+                unicorn_ffi::UC_HOOK_MEM_WRITE,
+            ) {
+                return Err(format!("uc_hook_add rejected unclaimed MMIO span {cur:#x}..={end:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrow the machine's persistent MMIO extension, if installed.
+    pub fn mmio_extension(&self) -> Option<&dyn jig_core::MmioExtension> {
+        self.eng.mmio_extension()
+    }
+
+    /// Mutably borrow the machine's persistent MMIO extension, if installed.
+    pub fn mmio_extension_mut(&mut self) -> Option<&mut (dyn jig_core::MmioExtension + 'static)> {
+        self.eng.mmio_extension_mut()
+    }
+
+    /// Reset transient per-run state on the machine's persistent MMIO extension.
+    pub fn begin_mmio_extension_run(&mut self) {
+        self.eng.begin_mmio_extension_run();
+    }
+
+    /// Explicit raw pointer to this machine's memory backing for execution backends.
+    pub fn memory_mut(&mut self) -> *mut MachineMemory {
+        self.memory.as_mut() as *mut MachineMemory
+    }
+
+    /// True when the boot alias currently maps internal flash.
+    pub fn alias_is_flash(&self) -> bool {
+        self.memory.alias_is_flash()
+    }
+    /// Read the boot remap control register without side effects.
+    fn boot_remap_register(&self) -> Option<u32> {
+        if !self.memory.boot_remap_enabled() {
+            return None;
+        }
+        let offset = self.memory.boot_remap_offset();
+        if let Some(index) = self.memory.boot_remap_device() {
+            return self.eng.device_word(index, offset);
+        }
+        let addr = self.memory.boot_remap_control()?;
+        let mut buf = [0u8; 4];
+        read_mem(self.uc, addr, &mut buf).ok()?;
+        Some(u32::from_le_bytes(buf))
+    }
+
+    /// Selected boot-alias source according to the control register.
+    pub fn observed_boot_map(&self) -> Option<u32> {
+        let reg = self.boot_remap_register()?;
+        self.memory.boot_map_from_register(reg)
+    }
+
+    /// Apply the mapping selected by the control register, if it changed.
+    /// Returns true when the boot alias was rebound.
+    pub fn sync_boot_remap(&mut self) -> bool {
+        let Some(value) = self.observed_boot_map() else {
+            return false;
+        };
+        let changed = self.memory.apply_boot_map(self.uc, value);
+        if changed {
+            unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb()) };
+        }
+        changed
+    }
+
+    /// Rebind the boot alias to a saved selection and drop stale translations.
+    fn restore_boot_map(&mut self, value: u32) {
+        if self.memory.apply_boot_map(self.uc, value) {
+            unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb()) };
+            self.flush_translations();
+        }
+    }
+
+    pub fn refresh_boot_alias_perms(&mut self) {
+        self.memory.refresh_alias_perms(self.uc);
+    }
+
+    pub fn boot_map_generation(&self) -> u64 {
+        self.memory.boot_map_generation()
+    }
+
+    pub fn boot_map(&self) -> u32 {
+        self.memory.boot_map()
+    }
+
+    pub fn boot_remap_control(&self) -> Option<u32> {
+        self.memory.boot_remap_control()
+    }
+
+    pub fn take_boot_map_stop(&mut self) -> bool {
+        self.memory.take_boot_map_stop()
+    }
+
+    /// Current guest permissions and base of the boot alias, for JIT page tables.
+    pub fn boot_alias_view(&self) -> Option<(u32, u32, u32)> {
+        let base = self.memory.flash_alias_base()?;
+        Some((base, self.memory.flash_alias_size(), self.memory.alias_guest_perms()))
+    }
+
+    /// Open a 4 KiB flash page for unlocked programming, preserving its
+    /// pristine boot bytes for snapshot restore.
+    pub fn open_flash_page(&mut self, page: u32) -> bool {
+        let pg = page & !0xFFF;
+        if !self.memory.record_flash_page_touch(pg) {
+            return false;
+        }
+        if !self.writable_flash_pages.contains(&pg) {
+            on_flash_protect(self.uc, pg, PAGE, true);
+            self.writable_flash_pages.push(pg);
+            self.eng.flash_pages_open = true;
+        }
+        true
+    }
+
+    /// Re-protect all open flash pages back to read-only RX.
+    pub fn close_flash_pages(&mut self) {
+        if self.writable_flash_pages.is_empty() {
+            self.eng.flash_pages_open = false;
+            return;
+        }
+        for page in self.writable_flash_pages.drain(..) {
+            on_flash_protect(self.uc, page, PAGE, false);
+        }
+        self.eng.flash_pages_open = false;
+        unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb()) };
+        self.flush_translations();
+    }
+
+    /// Erase a flash address range to `0xFF` directly in the shared backing
+    /// (updating flash and its boot alias atomically) and track dirty pages.
+    pub fn erase_flash_range(&mut self, base: u32, size: u32) -> bool {
+        if self.memory.erase_flash_range(self.uc, base, size) {
+            self.eng.flash_mutations = self.eng.flash_mutations.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dynamically map a 4 KiB RW data page under `unmapped.action == "log"`
+    /// in the machine's shared memory backing.
+    pub fn map_dynamic_page(&mut self, addr: u32, read_default: u32) -> Option<*mut u8> {
+        self.memory.map_dynamic_page(self.uc, addr, read_default)
+    }
+
+    /// Currently mapped dynamic 4 KiB RW data pages as `(guest_page, host_ptr)` pairs.
+    pub fn dynamic_pages(&self) -> &[(u32, *mut u8)] {
+        self.memory.dynamic_pages()
+    }
+
+    /// Restore dynamically mapped writable pages to match `snap_pages`.
+    /// Returns `(added_pages, removed_pages)` so execution backends can sync
+    /// their page tables.
+    pub fn restore_dynamic_pages(
+        &mut self,
+        snap_pages: &[(u32, Vec<u8>)],
+    ) -> (Vec<(u32, *mut u8)>, Vec<u32>) {
+        self.memory.restore_dynamic_pages(self.uc, snap_pages)
+    }
+
+    /// Unmap and free all temporary dynamic data pages.
+    pub fn unmap_dynamic_pages(&mut self) {
+        self.memory.unmap_dynamic_pages(self.uc);
     }
 
     /// Registered RAM windows as `(base, size)` pairs.
@@ -1070,8 +1580,13 @@ impl Campaign {
     pub fn capture_snapshot(&self) -> Result<GuestSnap, String> {
         let mut rams = Vec::with_capacity(self.rams.len());
         for ram in &self.rams {
-            let mut bytes = vec![0u8; ram.bytes.len()];
-            read_mem(self.uc, ram.base, &mut bytes)?;
+            let bytes = if let Some(slice) = self.memory.slice_for(ram.base, ram.bytes.len()) {
+                slice.to_vec()
+            } else {
+                let mut buf = vec![0u8; ram.bytes.len()];
+                read_mem(self.uc, ram.base, &mut buf)?;
+                buf
+            };
             rams.push((ram.base, bytes));
         }
         let mut regs = read_regs(self.uc)?;
@@ -1090,17 +1605,36 @@ impl Campaign {
             fpu: self.eng.store_fpu(),
             runtime: self.eng.snapshot_runtime_state(),
             rams,
+            flash_pages: self.memory.capture_flash_pages(),
+            dynamic_pages: self.memory.capture_dynamic_pages(),
+            mmio_pages: self.memory.mmio.capture(),
             writable_flash_pages: self.writable_flash_pages.clone(),
+            boot_map: self.memory.boot_map(),
+            extension: self.eng.capture_mmio_extension_snapshot(),
         })
     }
 
     /// Restore a snapshot captured by [`Campaign::capture_snapshot`].
     pub fn restore_snapshot(&mut self, snap: &GuestSnap) -> Result<(), String> {
+        let mut ignored = Vec::new();
+        self.restore_snapshot_with_changed_flash(snap, &mut ignored)
+    }
+
+    /// Restore a snapshot and record every 4 KiB flash page whose contents changed.
+    pub fn restore_snapshot_with_changed_flash(
+        &mut self,
+        snap: &GuestSnap,
+        changed_flash: &mut Vec<u32>,
+    ) -> Result<(), String> {
         for &(reg, value) in &snap.regs {
             write_reg(self.uc, reg, value)?;
         }
         for (base, bytes) in &snap.rams {
-            write_mem(self.uc, *base, bytes)?;
+            if let Some(dst) = self.memory.slice_mut_for(*base, bytes.len()) {
+                dst.copy_from_slice(bytes);
+            } else {
+                write_mem(self.uc, *base, bytes)?;
+            }
             if let Some(saved) = self.rams.iter_mut().find(|ram| ram.base == *base) {
                 if saved.bytes.len() == bytes.len() {
                     saved.bytes.copy_from_slice(bytes);
@@ -1109,10 +1643,16 @@ impl Campaign {
                 }
             }
         }
+        self.memory
+            .restore_flash_pages_tracking(self.uc, &snap.flash_pages, changed_flash);
+        let _ = self.memory.restore_dynamic_pages(self.uc, &snap.dynamic_pages);
+        self.memory.mmio.restore(&snap.mmio_pages);
+        self.restore_boot_map(snap.boot_map);
         self.eng.load_nvic(&snap.nvic);
         self.eng.load_fpu(&snap.fpu);
         restore_devices(&mut self.eng, &snap.devices);
         self.eng.restore_runtime_state(&snap.runtime);
+        self.eng.restore_mmio_extension_snapshot(snap.extension.as_ref())?;
         if self.eng.take_flash_close() || !self.writable_flash_pages.is_empty() {
             for page in self.writable_flash_pages.drain(..) {
                 on_flash_protect(self.uc, page, PAGE, false);
@@ -1120,11 +1660,17 @@ impl Campaign {
             self.eng.flash_pages_open = false;
         }
         for &page in &snap.writable_flash_pages {
+            self.memory.record_flash_page_touch(page);
             on_flash_protect(self.uc, page, PAGE, true);
             self.writable_flash_pages.push(page);
         }
         if !self.writable_flash_pages.is_empty() {
             self.eng.flash_pages_open = true;
+        }
+        if !self.host.ro_sinks.is_empty() {
+            unsafe {
+                unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
+            }
         }
         self.eng.soft_resets_used = 0;
         self.resume_snapshot = false;
@@ -1264,6 +1810,28 @@ impl Campaign {
     /// Unlike [`Campaign::exec_one`], this does not restore the post-boot
     /// checkpoint first. Input is injected into the live UART, USB, or bus
     /// channel, then the same execute and report path runs.
+    pub fn usbs(&self) -> &[String] {
+        &self.all_usbs
+    }
+
+    pub fn uarts(&self) -> &[(String, u32)] {
+        &self.all_uarts
+    }
+
+    pub fn exec_from_current_state_with_limit(
+        &mut self,
+        input: &[u8],
+        max_insns: u64,
+    ) -> Result<SeedReport, String> {
+        let saved = self.exec_max;
+        if max_insns > 0 {
+            self.exec_max = max_insns;
+        }
+        let res = self.exec_from_current_state(input);
+        self.exec_max = saved;
+        res
+    }
+
     pub fn exec_from_current_state(&mut self, input: &[u8]) -> Result<SeedReport, String> {
         let started = Instant::now();
         self.resume_snapshot = false;
@@ -1403,6 +1971,10 @@ impl Campaign {
         self.uart
     }
 
+    pub fn fuzz_usb(&self) -> Option<usize> {
+        self.usb.map(|i| i as usize)
+    }
+
     fn active_uart_after_boot(&mut self) -> Option<String> {
         let mut best: Option<(String, usize)> = None;
         for (name, bytes) in self.drain_all_uarts() {
@@ -1454,6 +2026,18 @@ impl Campaign {
                 .unwrap_or(4096);
         }
         Ok(())
+    }
+
+    /// Grant execute permission to a single 4 KiB RAM page containing copied code.
+    pub fn allow_ram_exec_page(&mut self, addr: u32) -> Result<(), String> {
+        let page = addr & !0xFFF;
+        let perms = unicorn_ffi::UC_PROT_READ
+            | unicorn_ffi::UC_PROT_WRITE
+            | unicorn_ffi::UC_PROT_EXEC;
+        check(
+            unsafe { uc_mem_protect(self.uc, u64::from(page), PAGE as usize, perms) },
+            &format!("uc_mem_protect ram_exec {page:#x}"),
+        )
     }
 
     pub fn sram_u32(&self, offset: u32) -> Result<u32, String> {
@@ -1536,13 +2120,6 @@ impl Campaign {
         unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tb()) };
     }
 
-    fn flush_flash_alias(&mut self) -> Result<(), String> {
-        for (alias, size, buf) in self.host.flash_alias_pending.drain(..) {
-            write_mem(self.uc, alias, &buf[..size as usize])?;
-        }
-        Ok(())
-    }
-
     fn execute(
         &mut self,
         max_instructions: u64,
@@ -1550,6 +2127,19 @@ impl Campaign {
         idle: Option<u64>,
         check_edges: bool,
     ) -> Result<RunStop, String> {
+        self.execute_inner(max_instructions, timeout_ms, idle, check_edges, false)
+    }
+
+    fn execute_inner(
+        &mut self,
+        max_instructions: u64,
+        timeout_ms: u64,
+        idle: Option<u64>,
+        check_edges: bool,
+        preserve_clock: bool,
+    ) -> Result<RunStop, String> {
+        let mut held = zero_cpu();
+        self.eng.store_cpu(&mut held);
         self.eng.configure(&JigConfig {
             block_rejoin: self.rejoin,
             virtual_us: self.virtual_us,
@@ -1563,20 +2153,21 @@ impl Campaign {
             poll_enabled: self.poll_enabled,
             poll_threshold: self.poll_threshold,
         });
-        self.eng.arm_run();
+        self.eng.arm_run_mode(preserve_clock);
         self.eng.hostless = true;
-        self.eng.irq_begin();
+        if !preserve_clock {
+            self.eng.irq_begin();
+        }
         self.host.fallbacks.clear();
         self.host.slow = 0;
         self.edges.fill(0);
         self.edges[0] = 1;
+        let prev_cov = if preserve_clock { held.cov_prev } else { 0 };
         self.eng
-            .set_coverage(self.edges.as_mut_ptr() as u64, (MAP_SIZE - 1) as u32, 0);
+            .set_coverage(self.edges.as_mut_ptr() as u64, (MAP_SIZE - 1) as u32, prev_cov);
         // `snap.it_end` is 0 until `capture`. A boot slice that stops inside
         // an IT span must keep the engine's end address for the next chunk.
         // `restore` asks for the checkpoint value instead.
-        let mut held = zero_cpu();
-        self.eng.store_cpu(&mut held);
         let it_end = if self.resume_snapshot {
             self.resume_snapshot = false;
             self.snap.it_end
@@ -1586,17 +2177,17 @@ impl Campaign {
         let in_handler = held.in_handler;
         self.eng.load_cpu(&JigCpu {
             instructions: 0,
-            cycle_acc: 0,
-            edge_prev: 0,
-            cov_prev: 0,
-            use_insn: 0,
-            recent_len: 0,
-            recent_pc: [0; 8],
-            recent_edge: [0; 8],
+            cycle_acc: if preserve_clock { held.cycle_acc } else { 0 },
+            edge_prev: if preserve_clock { held.edge_prev } else { 0 },
+            cov_prev: prev_cov,
+            use_insn: if preserve_clock { held.use_insn } else { 0 },
+            recent_len: if preserve_clock { held.recent_len } else { 0 },
+            recent_pc: if preserve_clock { held.recent_pc } else { [0; 8] },
+            recent_edge: if preserve_clock { held.recent_edge } else { [0; 8] },
             retire_budget: u64::MAX,
             defer: 0,
-            clock_hot: 0,
-            uart_hot: 0,
+            clock_hot: if preserve_clock { held.clock_hot } else { 0 },
+            uart_hot: if preserve_clock { held.uart_hot } else { 0 },
             in_handler,
             reset_request: 0,
             fault: 0,
@@ -1671,76 +2262,83 @@ impl Campaign {
                 // ignored when restarting at the same PC. Drop the cache.
                 self.flush_translations();
             }
-            status = unsafe { uc_emu_start(self.uc, start_pc, until, timeout_us, 0) };
+            let wall_dl = if timeout_us > 0 {
+                Some(Instant::now() + std::time::Duration::from_micros(timeout_us))
+            } else {
+                None
+            };
+            self.eng.set_wall_deadline(wall_dl);
+            self.eng.suspend_block(start_pc as u32);
+            status = unsafe { uc_emu_start(self.uc, start_pc, until, 0, 0) };
+            let engine_timed_out = self.eng.wall_timed_out;
+            self.eng.set_wall_deadline(None);
             if self.eng.native_blocks_only() && self.eng.take_limit_armed() {
                 let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
                 start_pc = u64::from(pc & !1) | 1;
                 continue;
             }
-            if self.eng.limit_until != 0 && self.eng.native_blocks_only() {
+            let mut limit_hit = false;
+            // If we stopped mid-limit-slice solely to open a flash page for
+            // unlocked programming, keep `limit_until` and `limit_running`
+            // armed so resuming at the faulting instruction still halts at the
+            // exact instruction cap.
+            if self.eng.limit_until != 0
+                && self.eng.native_blocks_only()
+                && self.eng.flash_open_page.is_none()
+                && !self.memory.boot_map_stop_pending()
+            {
                 let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
-                let hit = self.eng.finish_limit_slice(pc);
+                limit_hit = self.eng.finish_limit_slice(pc);
                 // The partial run is over either way. Leaving `until` set
                 // would cut every later run at that address.
                 self.eng.limit_until = 0;
-                if hit {
-                    break;
-                }
             }
-            unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
+            if engine_timed_out {
+                timed_out = 1;
+            } else {
+                unsafe { uc_query(self.uc, unicorn_ffi::UC_QUERY_TIMEOUT, &mut timed_out) };
+            }
             // A redirect miss stops with UC_ERR_OK and an empty detail. Python
             // starts again at redirect_pc from the callback. Resume here, at
             // the same CPU and peripheral state, with the time still left.
             let mut flash_resumed = false;
+            self.eng.flash_alias_sync_pending = false;
             if let Some((ebase, esize)) = self.eng.take_flash_erase() {
-                let ff = vec![0xFFu8; esize as usize];
-                write_mem(self.uc, ebase, &ff)?;
-                if self.host.flash_alias_size > 0 {
-                    mirror_flash_bytes(self.uc, ebase, &ff, self.host.flash_alias_size)?;
-                }
-                unsafe {
-                    unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb());
-                }
+                self.erase_flash_range(ebase, esize);
                 self.eng.note_flash_eop();
                 flash_resumed = true;
             }
-            if !self.host.flash_alias_pending.is_empty() {
-                self.flush_flash_alias()?;
-                let pc = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
-                self.host.flash_alias_replay = true;
-                let replay = unsafe {
-                    uc_emu_start(self.uc, u64::from(pc & !1) | 1, 0, 0, 2)
-                };
-                self.host.flash_alias_replay = false;
-                self.flush_flash_alias()?;
-                if replay != unicorn_ffi::UC_ERR_OK {
-                    status = replay;
-                } else {
-                    status = unicorn_ffi::UC_ERR_OK;
-                }
-                flash_resumed = true;
-            }
             if let Some(page) = self.eng.flash_open_page.take() {
-                if !self.writable_flash_pages.contains(&page) {
-                    on_flash_protect(self.uc, page, PAGE, true);
-                    self.writable_flash_pages.push(page);
-                    self.eng.flash_pages_open = true;
-                }
+                self.open_flash_page(page);
                 self.eng.note_flash_eop();
                 status = unicorn_ffi::UC_ERR_OK;
                 flash_resumed = true;
             }
             if self.eng.take_flash_close() {
-                for page in self.writable_flash_pages.drain(..) {
-                    on_flash_protect(self.uc, page, PAGE, false);
-                }
+                self.close_flash_pages();
                 flash_resumed = true;
+            }
+            if self.eng.take_flash_tlb_flush() {
+                unsafe { unicorn_ffi::uc_ctl(self.uc, unicorn_ffi::ctl_flush_tlb()) };
+                flash_resumed = true;
+            }
+            self.memory.refresh_alias_perms(self.uc);
+            if self.memory.take_boot_map_stop() {
+                self.sync_boot_remap();
+                flash_resumed = true;
+                status = unicorn_ffi::UC_ERR_OK;
+            } else if self.sync_boot_remap() {
+                // The slice ended on the block that changed the mapping.
+            }
+            if limit_hit {
+                break;
             }
             if flash_resumed {
                 let instructions = self.eng.instructions;
                 let under_limit = max_instructions == 0 || instructions < max_instructions;
                 if status == unicorn_ffi::UC_ERR_OK
                     && !self.eng.faulted()
+                    && self.eng.stop_detail.is_empty()
                     && timed_out == 0
                     && under_limit
                 {
@@ -1757,6 +2355,7 @@ impl Campaign {
                     self.eng.flash_pages_open = false;
                 }
                 self.perform_soft_reset()?;
+                self.eng.clear_block_continuation();
                 status = unicorn_ffi::UC_ERR_OK;
                 let instructions = self.eng.instructions;
                 let under_limit = max_instructions == 0 || instructions < max_instructions;
@@ -1824,14 +2423,31 @@ impl Campaign {
             start_pc = u64::from(target & !1) | 1;
         }
         let pc_now = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+        self.eng.suspend_block(pc_now);
         let instructions = self.eng.instructions;
         let detail = if !self.eng.stop_detail.is_empty() {
             self.eng.stop_detail.clone()
-        } else {
+        } else if !self.eng.fault_text.is_empty() {
             self.eng.fault_text.clone()
+        } else if status != unicorn_ffi::UC_ERR_OK {
+            match status {
+                unicorn_ffi::UC_ERR_READ_UNMAPPED => format!("unmapped read at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_WRITE_UNMAPPED => format!("unmapped write at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_FETCH_UNMAPPED => format!("unmapped fetch at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_INSN_INVALID => format!("invalid instruction at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_WRITE_PROT => format!("prot write at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_READ_PROT => format!("prot read at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_FETCH_PROT => format!("prot fetch at {pc_now:#x}"),
+                unicorn_ffi::UC_ERR_EXCEPTION => "exception".to_string(),
+                other => format!("uc_err {other} at {pc_now:#x}"),
+            }
+        } else {
+            String::new()
         };
         let run_status =
-            if detail == "bkpt" || detail.starts_with("halt address") || self.eng.idle_halted {
+            if detail == "tight_loop" {
+                "tight_loop"
+            } else if detail == "bkpt" || detail.starts_with("halt address") || self.eng.idle_halted {
                 "halted"
             } else if self.eng.faulted() || !detail.is_empty() || status != unicorn_ffi::UC_ERR_OK {
                 "fault"
@@ -1942,7 +2558,11 @@ impl Campaign {
 
     fn capture(&mut self) -> Result<(), String> {
         for ram in &mut self.rams {
-            read_mem(self.uc, ram.base, &mut ram.bytes)?;
+            if let Some(slice) = self.memory.slice_for(ram.base, ram.bytes.len()) {
+                ram.bytes.copy_from_slice(slice);
+            } else {
+                read_mem(self.uc, ram.base, &mut ram.bytes)?;
+            }
             let baseline = ram.bytes.as_ptr() as u64;
             self.eng.set_baseline(ram.base, baseline);
         }
@@ -1962,7 +2582,12 @@ impl Campaign {
             .iter()
             .map(|ram| (ram.base, ram.bytes.clone()))
             .collect();
+        self.snap.flash_pages = self.memory.capture_flash_pages();
+        self.snap.dynamic_pages = self.memory.capture_dynamic_pages();
+        self.snap.mmio_pages = self.memory.mmio.capture();
         self.snap.writable_flash_pages = self.writable_flash_pages.clone();
+        self.snap.boot_map = self.memory.boot_map();
+        self.snap.extension = self.eng.capture_mmio_extension_snapshot();
         Ok(())
     }
 
@@ -1972,19 +2597,40 @@ impl Campaign {
         }
         for ram in &self.rams {
             if !self.eng.restore_dirty(ram.base) {
-                write_mem(self.uc, ram.base, &ram.bytes)?;
+                if let Some(dst) = self.memory.slice_mut_for(ram.base, ram.bytes.len()) {
+                    dst.copy_from_slice(&ram.bytes);
+                } else {
+                    write_mem(self.uc, ram.base, &ram.bytes)?;
+                }
                 self.eng.mark_dirty(ram.base, ram.bytes.len() as u32);
                 let _ = self.eng.restore_dirty(ram.base);
             }
         }
+        self.memory
+            .restore_flash_pages(self.uc, &self.snap.flash_pages);
+        let _ = self.memory.restore_dynamic_pages(self.uc, &self.snap.dynamic_pages);
+        self.memory.mmio.restore(&self.snap.mmio_pages);
+        let boot_map = self.snap.boot_map;
+        self.restore_boot_map(boot_map);
         self.eng.load_nvic(&self.snap.nvic);
         self.eng.load_fpu(&self.snap.fpu);
         restore_devices(&mut self.eng, &self.snap.devices);
+        self.eng.restore_block_continuation(&self.snap.runtime);
+        let ext = self.snap.extension.clone();
+        self.eng.restore_mmio_extension_snapshot(ext.as_ref())?;
         if self.eng.take_flash_close() || !self.writable_flash_pages.is_empty() {
             for page in self.writable_flash_pages.drain(..) {
                 on_flash_protect(self.uc, page, PAGE, false);
             }
             self.eng.flash_pages_open = false;
+        }
+        for &page in &self.snap.writable_flash_pages {
+            self.memory.record_flash_page_touch(page);
+            on_flash_protect(self.uc, page, PAGE, true);
+            self.writable_flash_pages.push(page);
+        }
+        if !self.writable_flash_pages.is_empty() {
+            self.eng.flash_pages_open = true;
         }
         self.eng.soft_resets_used = 0;
         self.resume_snapshot = true;
@@ -2039,6 +2685,7 @@ fn campaign_deadline_passed(deadline: Option<Instant>) -> bool {
 impl Drop for Campaign {
     fn drop(&mut self) {
         self.remove_cmp_hook();
+        crate::mmio_memory::unregister(self.memory.as_ref() as *const MachineMemory);
         if !self.uc.is_null() {
             unsafe { uc_close(self.uc) };
             self.uc = std::ptr::null_mut();
@@ -2317,7 +2964,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 let packed = num(&region.config, "pma_stride").unwrap_or(16) != 32;
                 let connect = num(&region.config, "connect_after_us")
                     .map(u64::from)
-                    .unwrap_or(1_000);
+                    .unwrap_or(DEFAULT_USB_FS_CONNECT_US);
                 let index = eng
                     .add_usb_fs(region.base, region.size, irq, packed, connect)
                     .ok_or_else(|| format!("add_usb_fs rejected {}", region.name))?;
@@ -2331,7 +2978,7 @@ fn claim(eng: &mut Engine, config: &MachineConfig) -> Result<Claimed, String> {
                 note(index, DevKind::UsbFs);
                 usbs.push(region.name.clone());
             }
-            Some("stm32_otg") if flag(&region.config, "usb_cdc") => {
+            Some("stm32_otg") => {
                 let irq = num(&region.config, "irq")
                     .map(|n| n as i32)
                     .unwrap_or(DEFAULT_IRQ);
@@ -2611,9 +3258,9 @@ fn usart_info(region: &Region) -> JigUsartInfo {
     }
 }
 
-fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> {
-    let mut pages = BTreeMap::<u32, ()>::new();
-    pages.insert(SCS, ());
+fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<BTreeSet<u32>, String> {
+    let mut pages = BTreeSet::<u32>::new();
+    pages.insert(SCS);
     for region in &config.memory {
         if !region_hooked(region, config) {
             continue;
@@ -2622,7 +3269,7 @@ fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> 
         let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
         let mut page = start;
         loop {
-            pages.insert(page, ());
+            pages.insert(page);
             if page == last {
                 break;
             }
@@ -2630,7 +3277,7 @@ fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> 
         }
     }
     let mut spans: Vec<(u32, u32)> = Vec::new();
-    for page in pages.keys().copied() {
+    for page in pages.iter().copied() {
         if let Some(last) = spans.last_mut() {
             if last.0 + last.1 == page {
                 last.1 += PAGE;
@@ -2650,7 +3297,7 @@ fn hook_devices(eng: &mut Engine, config: &MachineConfig) -> Result<(), String> 
             return Err(format!("uc_hook_add rejected MMIO span {base:#x}"));
         }
     }
-    Ok(())
+    Ok(pages)
 }
 
 fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
@@ -2667,165 +3314,6 @@ fn seed_unclaimed(uc: *mut c_void, config: &MachineConfig) -> Result<(), String>
                 write_mem(uc, region.base + 4, &0x4444_4444u32.to_le_bytes())?;
             }
             _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn mirror_flash_bytes(
-    uc: *mut c_void,
-    addr: u32,
-    bytes: &[u8],
-    alias_size: u32,
-) -> Result<(), String> {
-    if addr < 0x0800_0000 || bytes.is_empty() || alias_size == 0 {
-        return Ok(());
-    }
-    let alias = addr - 0x0800_0000;
-    let end = u64::from(alias).saturating_add(bytes.len() as u64);
-    if end > u64::from(alias_size) {
-        return Ok(());
-    }
-    write_mem(uc, alias, bytes)
-}
-
-fn fill_erased_flash(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
-    let Some(flash) = config.memory.iter().find(|region| region.name == "flash") else {
-        return Ok(());
-    };
-    if flash.base != 0x0800_0000 || flash.size == 0 {
-        return Ok(());
-    }
-    let ff = vec![0xFFu8; flash.size as usize];
-    write_mem(uc, flash.base, &ff)?;
-    if let Some(alias) = config
-        .memory
-        .iter()
-        .find(|region| region.name == "flash_alias")
-    {
-        let n = alias.size.min(flash.size) as usize;
-        write_mem(uc, alias.base, &ff[..n])?;
-    }
-    Ok(())
-}
-
-fn mirror_flash_alias(
-    uc: *mut c_void,
-    config: &MachineConfig,
-    load_base: u32,
-    firmware: &[u8],
-) -> Result<(), String> {
-    let Some(alias) = config
-        .memory
-        .iter()
-        .find(|region| region.name == "flash_alias")
-    else {
-        return Ok(());
-    };
-    let Some(flash) = config
-        .memory
-        .iter()
-        .find(|region| region.name == "flash" && region.base == jig_core::STM32_FLASH)
-    else {
-        return Ok(());
-    };
-    let image_start = u64::from(load_base);
-    let image_end = image_start + firmware.len() as u64;
-    let flash_start = u64::from(flash.base);
-    let flash_end = flash_start + u64::from(flash.size);
-    let start = image_start.max(flash_start);
-    let end = image_end.min(flash_end);
-    if start >= end {
-        return Ok(());
-    }
-    let offset = (start - image_start) as usize;
-    let mut length = (end - start) as usize;
-    let dest = u64::from(alias.base) + (start - flash_start);
-    let room = u64::from(alias.base) + u64::from(alias.size) - dest;
-    length = length.min(room as usize);
-    if length == 0 {
-        return Ok(());
-    }
-    write_mem(uc, dest as u32, &firmware[offset..offset + length])
-}
-
-fn map_machine(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
-    let mut pages: BTreeMap<u32, u32> = BTreeMap::new();
-    for region in &config.memory {
-        let perms = perm_uc(&region.perms)?;
-        let start = region.base & !0xFFF;
-        let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
-        let mut page = start;
-        loop {
-            pages
-                .entry(page)
-                .and_modify(|old| *old |= perms)
-                .or_insert(perms);
-            if page == last {
-                break;
-            }
-            page += PAGE;
-        }
-    }
-    let mut spans: Vec<(u32, u32, u32)> = Vec::new();
-    for (page, perms) in pages {
-        if let Some(last) = spans.last_mut() {
-            if last.0 + last.1 == page && last.2 == perms {
-                last.1 += PAGE;
-                continue;
-            }
-        }
-        spans.push((page, PAGE, perms));
-    }
-    for (base, size, perms) in spans {
-        let mapped = if perms & unicorn_ffi::UC_PROT_WRITE == 0 {
-            perms | unicorn_ffi::UC_PROT_WRITE
-        } else {
-            perms
-        };
-        check(
-            unsafe { uc_mem_map(uc, base as u64, size as usize, mapped) },
-            &format!("uc_mem_map {base:#x}"),
-        )?;
-    }
-    Ok(())
-}
-
-fn protect(uc: *mut c_void, config: &MachineConfig) -> Result<(), String> {
-    // Recompute spans the same way, then drop the temporary write bit.
-    let mut pages: BTreeMap<u32, u32> = BTreeMap::new();
-    for region in &config.memory {
-        let perms = perm_uc(&region.perms)?;
-        let start = region.base & !0xFFF;
-        let last = (region.base as u64 + region.size as u64 - 1) as u32 & !0xFFF;
-        let mut page = start;
-        loop {
-            pages
-                .entry(page)
-                .and_modify(|old| *old |= perms)
-                .or_insert(perms);
-            if page == last {
-                break;
-            }
-            page += PAGE;
-        }
-    }
-    let mut spans: Vec<(u32, u32, u32)> = Vec::new();
-    for (page, perms) in pages {
-        if let Some(last) = spans.last_mut() {
-            if last.0 + last.1 == page && last.2 == perms {
-                last.1 += PAGE;
-                continue;
-            }
-        }
-        spans.push((page, PAGE, perms));
-    }
-    for (base, size, perms) in spans {
-        if perms & unicorn_ffi::UC_PROT_WRITE == 0 {
-            check(
-                unsafe { uc_mem_protect(uc, base as u64, size as usize, perms) },
-                &format!("uc_mem_protect {base:#x}"),
-            )?;
         }
     }
     Ok(())
@@ -2911,6 +3399,7 @@ fn snap_devices(eng: &Engine, kinds: &[DevKind]) -> Vec<DevSnap> {
                         state,
                         seq,
                         cells: read_cells(eng, index),
+                        elapsed: eng.adc_elapsed(index),
                     }
                 }
                 DevKind::Tim => DevSnap::Tim {
@@ -2982,9 +3471,10 @@ fn restore_devices_inner(eng: &mut Engine, devices: &[DevSnap], preserve_backup_
             DevSnap::Dwt(state) => {
                 eng.load_dwt(index, state);
             }
-            DevSnap::Adc { state, seq, cells } => {
+            DevSnap::Adc { state, seq, cells, elapsed } => {
                 eng.set_cells(index, cells);
                 eng.load_adc(index, state, seq);
+                eng.set_adc_elapsed(index, *elapsed);
             }
             DevSnap::Tim { acc, cells } => {
                 eng.set_cells(index, cells);
@@ -3064,7 +3554,9 @@ fn supported_chip(name: Option<&str>) -> bool {
                 | "mk64f12"
                 | "lpc1768"
                 | "lpc1769"
-                | "lpc17xx",
+                | "lpc17xx"
+                | "cortex-m"
+                | "generic",
         )
     )
 }
@@ -3470,6 +3962,120 @@ extern "C" fn flush_tlb(uc: *mut c_void) {
     unsafe { unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_flush_tlb()) };
 }
 
+
+/// Block-boundary observer for runtime boot-address remapping.
+///
+/// Runs at the start of a translated block, where the PC is exact, so stopping
+/// here is safe. If the control register now selects a different source than
+/// the boot alias shows, emulation stops and the host rebinds the alias before
+/// the block executes.
+extern "C" fn on_boot_remap_block(
+    uc: *mut c_void,
+    _address: u64,
+    _size: u32,
+    user: *mut c_void,
+) {
+    if user.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if host.memory.is_null() || host.eng.is_null() {
+        return;
+    }
+    let memory = unsafe { &mut *host.memory };
+    if !memory.boot_remap_enabled() {
+        return;
+    }
+    let eng = unsafe { &*host.eng };
+    let offset = memory.boot_remap_offset();
+    let reg = if let Some(index) = memory.boot_remap_device() {
+        eng.device_word(index, offset)
+    } else if let Some(addr) = memory.boot_remap_control() {
+        let mut buf = [0u8; 4];
+        let ok = unsafe {
+            unicorn_ffi::uc_mem_read(uc, u64::from(addr), buf.as_mut_ptr().cast::<c_void>(), 4)
+                == unicorn_ffi::UC_ERR_OK
+        };
+        ok.then(|| u32::from_le_bytes(buf))
+    } else {
+        None
+    };
+    let Some(reg) = reg else { return };
+    let Some(value) = memory.boot_map_from_register(reg) else { return };
+    if memory.take_boot_map_code_flush() {
+        memory.refresh_alias_perms(uc);
+        unsafe {
+            unicorn_ffi::uc_ctl(uc, unicorn_ffi::ctl_flush_tb());
+        }
+    }
+    if value != memory.boot_map() {
+        memory.note_boot_map_stop();
+        unsafe { unicorn_ffi::uc_emu_stop(uc) };
+    }
+}
+
+
+/// Engine memory writes (DMA, peripheral ports, exception stacking) bypass
+/// guest page protection. Mark flash pages dirty via the campaign's explicit
+/// `MachineMemory` owner before the bytes change so a later snapshot restore
+/// cannot lose the change.
+extern "C" fn on_host_mem_write(user: *mut c_void, address: u64, size: usize) {
+    if user.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if !host.memory.is_null() {
+        unsafe { (*host.memory).note_write(address, size) };
+    }
+}
+
+
+/// Rebind the boot alias as soon as the control register is written.
+///
+/// The store and a following access to address 0 can be in the same block, so
+/// waiting for the next block boundary would be too late. The host pages behind
+/// the alias are replaced here; translated code is dropped at the next block
+/// boundary, before any block fetched through the alias can run again.
+extern "C" fn on_boot_remap_write(
+    uc: *mut c_void,
+    _kind: i32,
+    _address: u64,
+    _size: i32,
+    _value: i64,
+    user: *mut c_void,
+) {
+    if user.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(user as *mut Host) };
+    if host.memory.is_null() || host.eng.is_null() {
+        return;
+    }
+    let memory = unsafe { &mut *host.memory };
+    let eng = unsafe { &*host.eng };
+    let offset = memory.boot_remap_offset();
+    let reg = if let Some(index) = memory.boot_remap_device() {
+        eng.device_word(index, offset)
+    } else if let Some(addr) = memory.boot_remap_control() {
+        let mut buf = [0u8; 4];
+        let ok = unsafe {
+            unicorn_ffi::uc_mem_read(uc, u64::from(addr), buf.as_mut_ptr().cast::<c_void>(), 4)
+                == unicorn_ffi::UC_ERR_OK
+        };
+        ok.then(|| u32::from_le_bytes(buf))
+    } else {
+        None
+    };
+    let Some(reg) = reg else { return };
+    let Some(value) = memory.boot_map_from_register(reg) else { return };
+    if value != memory.boot_map() {
+        // uc is not needed for the host rebind; permissions are refreshed by
+        // the campaign when the slice returns or at the next boundary.
+        memory.apply_boot_map(std::ptr::null_mut(), value);
+        memory.note_boot_map_code_flush();
+    }
+}
+
 extern "C" fn on_flash_protect(uc: *mut c_void, base: u32, size: u32, writable: bool) {
     let perms = if writable {
         unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE
@@ -3510,40 +4116,118 @@ extern "C" fn on_intr(_uc: *mut c_void, intno: u32, user: *mut c_void) {
     unsafe { (*(user as *mut Engine)).on_unicorn_intr(intno) };
 }
 
-extern "C" fn on_flash_write(
+#[inline]
+fn clear_stale_itstate(uc: *mut c_void) {
+    // Unicorn 2.1.4 calls cpu_restore_state() before memory/TLB callbacks, which
+    // writes in-block condexec_bits (ITSTATE) into xPSR without clearing them
+    // when the Thumb IT block finishes (unicorn issue #2309). Clear ITSTATE
+    // ([26:25] and [15:10]) so the next translation block is not spuriously
+    // predicated.
+    const ITSTATE_MASK: u64 = (3 << 25) | (0x3F << 10);
+    let mut xpsr: u64 = 0;
+    if unsafe { unicorn_ffi::uc_reg_read(uc, unicorn_ffi::UC_ARM_REG_XPSR as i32, &mut xpsr) }
+        == unicorn_ffi::UC_ERR_OK
+        && (xpsr & ITSTATE_MASK) != 0
+    {
+        let cleaned = xpsr & !ITSTATE_MASK;
+        let _ = unsafe {
+            unicorn_ffi::uc_reg_write(uc, unicorn_ffi::UC_ARM_REG_XPSR as i32, &cleaned)
+        };
+    }
+}
+
+extern "C" fn on_tlb_fill(
     uc: *mut c_void,
-    _access: i32,
-    address: u64,
-    size: i32,
-    value: i64,
+    vaddr: u64,
+    access: i32,
+    result: *mut unicorn_ffi::UcTlbEntry,
+    user: *mut c_void,
+) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    if access != unicorn_ffi::UC_MEM_FETCH {
+        clear_stale_itstate(uc);
+    }
+    let page = vaddr as u32;
+    let entry = unsafe { &mut *result };
+    if !user.is_null() {
+        let host = unsafe { &*(user as *const Host) };
+        // Fast path: 99%+ of accesses are outside internal sink ranges.
+        if page >= host.sink_lo && page < host.sink_hi {
+            for sink in &host.ro_sinks {
+                if page >= sink.sink_base && page - sink.sink_base < sink.size {
+                    if access == unicorn_ffi::UC_MEM_FETCH {
+                        return false;
+                    }
+                    entry.paddr = u64::from(host.unmapped_sentinel);
+                    entry.perms = unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE;
+                    return true;
+                }
+            }
+        }
+        if page < host.ro_discard_hi && !host.eng.is_null() && !host.memory.is_null() {
+            let eng = unsafe { &*host.eng };
+            let mem = unsafe { &*host.memory };
+            let unlocked_flash = eng.flash_programming_active() && mem.is_flash_address(page);
+            if !unlocked_flash && mem.discards_ro_write(page) {
+                if access == unicorn_ffi::UC_MEM_WRITE {
+                    for sink in &host.ro_sinks {
+                        if page >= sink.guest_base && page - sink.guest_base < sink.size {
+                            entry.paddr =
+                                u64::from(sink.sink_base + (page - sink.guest_base));
+                            entry.perms = unicorn_ffi::UC_PROT_WRITE;
+                            return true;
+                        }
+                    }
+                } else {
+                    // Never grant UC_PROT_WRITE on a read/fetch TLB fill of a
+                    // discard-policy RO region, so subsequent writes always
+                    // miss addr_write and route to the write sink.
+                    entry.paddr = u64::from(page);
+                    entry.perms = unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_EXEC;
+                    return true;
+                }
+            }
+        }
+    }
+    if page >= 0xE000_0000 {
+        if access == unicorn_ffi::UC_MEM_FETCH {
+            return false;
+        }
+        entry.paddr = u64::from(page);
+        entry.perms = unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE;
+        return true;
+    }
+    entry.paddr = u64::from(page);
+    entry.perms = unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE | unicorn_ffi::UC_PROT_EXEC;
+    true
+}
+
+extern "C" fn on_ro_write_sink(
+    uc: *mut c_void,
+    offset: u64,
+    size: u32,
+    value: u64,
     user: *mut c_void,
 ) {
-    if user.is_null() || size <= 0 || size > 8 {
+    clear_stale_itstate(uc);
+    if user.is_null() {
         return;
     }
-    let host = unsafe { &mut *(user as *mut Host) };
-    if host.flash_alias_size == 0 || host.eng.is_null() {
+    let ctx = unsafe { &*(user as *const RoSinkCtx) };
+    if ctx.host.is_null() {
         return;
     }
-    let eng = unsafe { &*host.eng };
-    let Some(alias) = eng.flash_alias_addr(address as u32) else {
-        return;
-    };
-    if alias.saturating_add(size as u32) > host.flash_alias_size {
+    let host = unsafe { &mut *ctx.host };
+    if host.eng.is_null() || host.memory.is_null() {
         return;
     }
-    let mut buf = [0u8; 8];
-    let n = size as usize;
-    buf[..n].copy_from_slice(&(value as u64).to_le_bytes()[..n]);
-    if host.flash_alias_pending.len() < 32 {
-        host.flash_alias_pending.push((alias, size as u8, buf));
-    }
-    if host.flash_alias_replay {
-        return;
-    }
-    unsafe {
-        unicorn_ffi::uc_emu_stop(uc);
-    }
+    let addr = ctx.guest_base.wrapping_add(offset as u32);
+    let pc = read_reg(uc, unicorn_ffi::UC_ARM_REG_PC).unwrap_or(0) as u32 & !1;
+    let eng = unsafe { &mut *host.eng };
+    let mem = unsafe { &*host.memory };
+    let _ = mem.handle_ro_write(eng, pc, addr, size.clamp(1, 8) as u8, value as u32);
 }
 
 extern "C" fn on_mem_fault(
@@ -3584,27 +4268,15 @@ extern "C" fn on_mem_fault(
         }
         return false;
     }
-    let page = address & !0xFFF;
-    if unsafe {
-        uc_mem_map(
-            uc,
-            page,
-            PAGE as usize,
-            unicorn_ffi::UC_PROT_READ | unicorn_ffi::UC_PROT_WRITE,
-        )
-    } != 0
-    {
-        return false;
+    let page = (address as u32) & !0xFFF;
+    if !host.memory.is_null() {
+        return unsafe {
+            (*host.memory)
+                .map_dynamic_page(uc, page, host.read_default)
+                .is_some()
+        };
     }
-    if host.read_default != 0 {
-        let word = host.read_default.to_le_bytes();
-        let mut fill = vec![0u8; PAGE as usize];
-        for chunk in fill.chunks_mut(4) {
-            chunk.copy_from_slice(&word);
-        }
-        unsafe { uc_mem_write(uc, page, fill.as_ptr() as *const c_void, fill.len()) };
-    }
-    true
+    false
 }
 
 #[cfg(test)]
@@ -3701,7 +4373,7 @@ devices:
     }
 
     #[test]
-    fn claim_usb_cdc_snapshots_and_leaves_a_bare_otg_on_reset() {
+    fn claim_usb_cdc_snapshots_every_otg_controller_as_the_full_model() {
         let text = r#"
 name: cdc
 arch: cortex-m
@@ -3758,11 +4430,10 @@ devices:
         });
         let Claimed { kinds, usbs, .. } = claim(&mut eng, &cfg).expect("claim");
         assert!(kinds.iter().any(|kind| matches!(kind, DevKind::Usb)));
-        assert_eq!(usbs, vec!["otg_fs".to_string()]);
+        assert_eq!(usbs, vec!["otg_hs".to_string(), "otg_fs".to_string()]);
         assert_eq!(eng.on_mmio_read(0x5000_0040, 4), Some(0x4F54_281A));
-        assert_eq!(eng.on_mmio_read(0x5002_0000, 4), Some(0));
+        assert_eq!(eng.on_mmio_read(0x4004_0040, 4), Some(0x4F54_281A));
         assert_ne!(eng.on_mmio_read(0x4004_0010, 4).unwrap() & (1 << 31), 0);
-        assert_eq!(eng.on_mmio_read(0x4004_0040, 4), Some(0));
         let snap = snap_devices(&eng, &kinds);
         assert!(eng.guest_write(0x5000_0008, 4, 1));
         assert_eq!(eng.on_mmio_read(0x5000_0008, 4), Some(1));
@@ -4006,7 +4677,9 @@ run:
         )
         .unwrap();
         let mut campaign = Campaign::boot(&cfg, &img).expect("boot");
-        let first = campaign.execute(16, 1000, None, false).expect("program");
+        // Instructions 0..=9 unlock flash and perform the first write; 10..=13 are NOPs;
+        // 14..=15 perform the second write. Stop inside the NOP window at 12 instructions.
+        let first = campaign.execute(12, 1000, None, false).expect("program");
         assert_ne!(first.status, "fault", "{first:?}");
         let written = campaign.read_bytes(0x0800_4000, 4).expect("read");
         assert_eq!(written, 0xA5A5_A5A5u32.to_le_bytes());
@@ -4024,7 +4697,18 @@ run:
         push_u32(&mut fault, 0x0800_0009);
         push_u16(&mut fault, 0x2000); // movs r0, #0
         push_u16(&mut fault, 0x6003); // str r3, [r0]
-        let mut bad = Campaign::boot(&cfg, &fault).expect("boot fault");
+        push_u16(&mut fault, 0xE7FE); // b .
+        let mut aliased = Campaign::boot(&cfg, &fault).expect("boot aliased");
+        let stop_a = aliased.execute(8, 1000, None, false).expect("run aliased");
+        assert_ne!(stop_a.status, "fault", "{stop_a:?}");
+        assert_eq!(aliased.engine().ro_write_findings().len(), 1);
+        assert!(aliased.engine().ro_write_findings()[0].null_deref);
+        assert_eq!(aliased.read_bytes(0x0000_0000, 4).unwrap(), 0x2000_5000u32.to_le_bytes());
+
+        let mut cfg_no_alias = cfg.clone();
+        cfg_no_alias.memory.retain(|r| r.name != "flash_alias");
+        cfg_no_alias.unmapped.action = "fault".to_string();
+        let mut bad = Campaign::boot(&cfg_no_alias, &fault).expect("boot fault");
         let stop = bad.execute(8, 1000, None, false).expect("run");
         assert_eq!(stop.status, "fault", "{stop:?}");
         assert!(
@@ -4250,6 +4934,59 @@ run:
         assert_eq!(campaign.read_bytes(0x0000_4000, 4).expect("alias bank1"), marker);
         assert_eq!(
             campaign.read_bytes(0x0008_4000, 4).expect("alias bank2"),
+            vec![0xFF; 4]
+        );
+    }
+
+    #[test]
+    fn flash_erase_mid_block_preserves_stack_pointer() {
+        // Multi-instruction basic block: push {r7}; sub sp, #12; unlock FLASH;
+        // write FLASH_AR = 0x0800_4000; trigger FLASH_CR.PER|STRT; add sp, #12;
+        // pop {r7}; bkpt. Stopping mid-TB on the FLASH_CR write would re-run
+        // push/sub and leave SP shifted down by 16 bytes.
+        let mut img = Vec::new();
+        push_u32(&mut img, 0x2000_5000);
+        push_u32(&mut img, 0x0800_0009);
+        push_u16(&mut img, 0xB480); // push {r7}
+        push_u16(&mut img, 0xB083); // sub sp, #12
+        let insn = ldr_pc(&img, 0, 0x40);
+        push_u16(&mut img, insn); // r0 = FLASH (0x4002_2000)
+        let insn = ldr_pc(&img, 1, 0x44);
+        push_u16(&mut img, insn); // KEY1
+        push_u16(&mut img, 0x6041); // str r1, [r0, #4]
+        let insn = ldr_pc(&img, 1, 0x48);
+        push_u16(&mut img, insn); // KEY2
+        push_u16(&mut img, 0x6041); // str r1, [r0, #4]
+        let insn = ldr_pc(&img, 2, 0x4C);
+        push_u16(&mut img, insn); // r2 = 0x0800_4000
+        push_u16(&mut img, 0x6142); // str r2, [r0, #0x14] FLASH_AR
+        push_u16(&mut img, 0x2142); // movs r1, #0x42 (PER | STRT)
+        push_u16(&mut img, 0x6101); // str r1, [r0, #0x10] FLASH_CR
+        push_u16(&mut img, 0xB003); // add sp, #12
+        push_u16(&mut img, 0xBC80); // pop {r7}
+        push_u16(&mut img, 0xBE00); // bkpt #0
+        while img.len() < 0x40 {
+            push_u16(&mut img, 0xBF00);
+        }
+        push_u32(&mut img, 0x4002_2000);
+        push_u32(&mut img, 0x4567_0123);
+        push_u32(&mut img, 0xCDEF_89AB);
+        push_u32(&mut img, 0x0800_4000);
+
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: flashtb\narch: cortex-m\nchip: stm32f103\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n  halt_on_bkpt: true\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut campaign = Campaign::boot(&cfg, &img).expect("boot");
+        let stop = campaign.execute(80, 1000, None, false).expect("erase");
+        assert_eq!(stop.status, "halted", "{stop:?}");
+        let sp = read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_SP).expect("sp") as u32;
+        assert_eq!(sp, 0x2000_5000, "mid-block flash erase must not re-run prologue");
+        assert_eq!(
+            campaign.read_bytes(0x0800_4000, 4).expect("erased"),
             vec![0xFF; 4]
         );
     }
@@ -4531,5 +5268,333 @@ run:
         assert_eq!(read_u32(0x1000_014C), 0x1122_3346);
         assert_eq!(read_u32(0x1000_0150), 0x1122_3347);
         assert_eq!(read_u32(0x1000_0160), 0);
+    }
+}
+
+#[cfg(test)]
+mod boot_remap_tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    fn push16(img: &mut Vec<u8>, v: u16) {
+        img.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push32(img: &mut Vec<u8>, v: u32) {
+        img.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn boot_alias_follows_runtime_remap_and_snapshots() {
+        let mut img = Vec::new();
+        push32(&mut img, 0x2000_5000);
+        push32(&mut img, 0x0800_0009);
+        push16(&mut img, 0x4806); // ldr r0, [pc, #24] -> SRAM base at 0x24
+        push16(&mut img, 0x4907); // ldr r1, [pc, #28] -> marker at 0x28
+        push16(&mut img, 0x6001); // str r1, [r0]
+        push16(&mut img, 0x4A07); // ldr r2, [pc, #28] -> control at 0x2C
+        push16(&mut img, 0x2303); // movs r3, #3
+        push16(&mut img, 0x6013); // str r3, [r2]
+        push16(&mut img, 0x2400); // movs r4, #0
+        push16(&mut img, 0x6825); // ldr r5, [r4]
+        push16(&mut img, 0x6045); // str r5, [r0, #4]
+        push16(&mut img, 0xE7FE); // b .
+        while img.len() < 0x24 {
+            push16(&mut img, 0xBF00);
+        }
+        push32(&mut img, 0x2000_0000);
+        push32(&mut img, 0x1357_9BDF);
+        push32(&mut img, 0x4001_3800);
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: remap\narch: cortex-m\nchip: stm32f405\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 20000\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let alias = cfg.memory.iter().find(|r| r.name == "flash_alias").unwrap();
+        assert!(alias.config.contains_key("boot_remap"), "chip data describes boot remap");
+        let mut camp = Campaign::boot(&cfg, &img).expect("boot");
+        assert_eq!(camp.boot_map(), 0);
+        let flash0 = camp.read_bytes(0, 4).unwrap();
+        assert_eq!(flash0, 0x2000_5000u32.to_le_bytes());
+        camp.execute(40, 1000, None, false).expect("run");
+        assert_eq!(camp.boot_map(), 3, "control register remaps address 0 to SRAM");
+        let seen = camp.read_bytes(0x2000_0004, 4).unwrap();
+        assert_eq!(seen, 0x1357_9BDFu32.to_le_bytes(), "read at 0 sees SRAM");
+        assert_eq!(camp.read_bytes(0, 4).unwrap(), 0x1357_9BDFu32.to_le_bytes());
+        let snap = camp.capture_snapshot().expect("snap");
+        assert_eq!(snap.boot_map, 3);
+        camp.restore_boot_map(0);
+        assert_eq!(camp.read_bytes(0, 4).unwrap(), flash0);
+        camp.restore_snapshot(&snap).expect("restore");
+        assert_eq!(camp.boot_map(), 3);
+        assert_eq!(camp.read_bytes(0, 4).unwrap(), 0x1357_9BDFu32.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod ro_write_virtual_tlb_tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    fn thumb_store_image(target_addr: u32, value: u32, load_base: u32) -> Vec<u8> {
+        let mut img = Vec::new();
+        img.extend_from_slice(&0x2000_2000u32.to_le_bytes()); // initial SP
+        img.extend_from_slice(&(load_base + 9).to_le_bytes()); // reset vector (Thumb)
+        // 0x08: ldr r0, [pc, #8]  -> 0x14 (target_addr)
+        // 0x0a: ldr r1, [pc, #8]  -> 0x18 (value)
+        // 0x0c: str r1, [r0]
+        // 0x0e: bkpt #0
+        // 0x10: b .
+        img.extend_from_slice(&0x4802u16.to_le_bytes());
+        img.extend_from_slice(&0x4903u16.to_le_bytes());
+        img.extend_from_slice(&0x6001u16.to_le_bytes());
+        img.extend_from_slice(&0xBE00u16.to_le_bytes());
+        img.extend_from_slice(&0xE7FEu16.to_le_bytes());
+        img.extend_from_slice(&0xBF00u16.to_le_bytes());
+        img.extend_from_slice(&target_addr.to_le_bytes());
+        img.extend_from_slice(&value.to_le_bytes());
+        img
+    }
+
+    fn thumb_load_image(target_addr: u32, load_base: u32) -> Vec<u8> {
+        let mut img = Vec::new();
+        img.extend_from_slice(&0x2000_2000u32.to_le_bytes());
+        img.extend_from_slice(&(load_base + 9).to_le_bytes());
+        // 0x08: ldr r0, [pc, #4] -> 0x10 (target_addr)
+        // 0x0a: ldr r1, [r0]
+        // 0x0c: bkpt #0
+        // 0x0e: b .
+        img.extend_from_slice(&0x4801u16.to_le_bytes());
+        img.extend_from_slice(&0x6801u16.to_le_bytes());
+        img.extend_from_slice(&0xBE00u16.to_le_bytes());
+        img.extend_from_slice(&0xE7FEu16.to_le_bytes());
+        img.extend_from_slice(&target_addr.to_le_bytes());
+        img
+    }
+
+    fn generic_cfg(flash_ro_write: &str, unmapped_action: &str) -> MachineConfig {
+        let yaml = format!(
+            r#"
+name: ro-policy-test
+arch: cortex-m
+cpu: cortex-m4
+memory:
+  - {{ name: flash, base: 0x08000000, size: 0x10000, perms: rx, ro_write: {flash_ro_write} }}
+  - {{ name: rom,   base: 0x1FFF0000, size: 0x4000,  perms: rx, ro_write: fault }}
+  - {{ name: sram,  base: 0x20000000, size: 0x4000,  perms: rw, save: true }}
+boot:
+  mode: vector
+  vector_base: 0x08000000
+unmapped:
+  action: {unmapped_action}
+  read_default: 0
+run:
+  execution: block
+  timeout_ms: 1000
+  max_instructions: 64
+  halt_on_bkpt: true
+"#
+        );
+        let mut cfg = parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("yaml");
+        cfg.load_base = 0x0800_0000;
+        cfg
+    }
+
+    #[test]
+    fn ro_write_internal_sinks_are_invisible_to_guest() {
+        // First boot to discover the exact internal sink base allocated for flash.
+        let cfg = generic_cfg("discard", "fault");
+        let probe = Campaign::boot(&cfg, &thumb_load_image(0x2000_0000, 0x0800_0000)).expect("boot");
+        assert_eq!(probe.host.ro_sinks.len(), 1);
+        let sink_addr = probe.host.ro_sinks[0].sink_base;
+        assert!(sink_addr >= 0xF000_0000);
+        drop(probe);
+
+        // Direct guest write to the internal sink address must fault as unmapped
+        // and must NOT record an RO-write finding.
+        let mut w_camp =
+            Campaign::boot(&cfg, &thumb_store_image(sink_addr, 0xCAFE_BABE, 0x0800_0000))
+                .expect("boot write");
+        let stop = w_camp.execute(32, 1000, None, false).expect("exec write");
+        assert_eq!(stop.status, "fault", "direct write to sink must fault: {stop:?}");
+        assert!(
+            stop.detail.contains("unmapped write"),
+            "expected unmapped write fault, got: {}",
+            stop.detail
+        );
+        assert!(
+            w_camp.engine().ro_write_findings().is_empty(),
+            "direct write to internal sink must not produce an RO-write finding"
+        );
+
+        // Direct guest read from the internal sink address must also fault as unmapped.
+        let mut r_camp =
+            Campaign::boot(&cfg, &thumb_load_image(sink_addr, 0x0800_0000)).expect("boot read");
+        let stop = r_camp.execute(32, 1000, None, false).expect("exec read");
+        assert_eq!(stop.status, "fault", "direct read from sink must fault: {stop:?}");
+        assert!(
+            stop.detail.contains("unmapped read"),
+            "expected unmapped read fault, got: {}",
+            stop.detail
+        );
+    }
+
+    #[test]
+    fn ro_write_virtual_tlb_preserves_prot_unmapped_dynamic_and_snapshot() {
+        // 1. Config-driven discard without any flash controller: writing to flash
+        //    discards and records a finding, while leaving flash bytes unchanged.
+        let cfg_discard = generic_cfg("discard", "fault");
+        let mut camp =
+            Campaign::boot(&cfg_discard, &thumb_store_image(0x0800_0100, 0xDEAD_BEEF, 0x0800_0000))
+                .expect("boot discard");
+        let before = camp.read_bytes(0x0800_0100, 4).unwrap();
+        let stop = camp.execute(32, 1000, None, false).expect("exec discard");
+        assert_eq!(stop.status, "halted", "discard region should continue to bkpt: {stop:?}");
+        assert_eq!(camp.read_bytes(0x0800_0100, 4).unwrap(), before);
+        assert_eq!(camp.engine().ro_write_findings().len(), 1);
+        assert_eq!(camp.engine().ro_write_findings()[0].addr, 0x0800_0100);
+
+        // 2. Non-discard RO region (rom, ro_write: fault) STILL faults with UC_ERR_WRITE_PROT
+        //    even while UC_TLB_VIRTUAL is active.
+        let mut rom_camp =
+            Campaign::boot(&cfg_discard, &thumb_store_image(0x1FFF_0000, 0x1234_5678, 0x0800_0000))
+                .expect("boot rom");
+        let stop = rom_camp.execute(32, 1000, None, false).expect("exec rom");
+        assert_eq!(stop.status, "fault", "non-discard RO region must fault: {stop:?}");
+        assert!(
+            stop.detail.contains("prot write"),
+            "expected UC_ERR_WRITE_PROT, got: {}",
+            stop.detail
+        );
+
+        // 3. Unmapped access under action: fault STILL faults with UC_ERR_WRITE_UNMAPPED.
+        let mut unm_camp =
+            Campaign::boot(&cfg_discard, &thumb_store_image(0x3000_0000, 0x55AA_55AA, 0x0800_0000))
+                .expect("boot unmapped");
+        let stop = unm_camp.execute(32, 1000, None, false).expect("exec unmapped");
+        assert_eq!(stop.status, "fault", "unmapped write must fault: {stop:?}");
+        assert!(
+            stop.detail.contains("unmapped write"),
+            "expected UC_ERR_WRITE_UNMAPPED, got: {}",
+            stop.detail
+        );
+
+        // 4. Dynamic mapping under action: log + snapshot restore under UC_TLB_VIRTUAL.
+        let cfg_log = generic_cfg("discard", "log");
+        let mut dyn_camp =
+            Campaign::boot(&cfg_log, &thumb_store_image(0x3000_0000, 0xA5A5_5A5A, 0x0800_0000))
+                .expect("boot dynamic");
+        let snap = dyn_camp.capture_snapshot().expect("capture before dynamic map");
+        let stop = dyn_camp.execute(32, 1000, None, false).expect("exec dynamic");
+        assert_eq!(stop.status, "halted", "action: log should map dynamic page: {stop:?}");
+        assert_eq!(
+            dyn_camp.read_bytes(0x3000_0000, 4).unwrap(),
+            0xA5A5_5A5Au32.to_le_bytes()
+        );
+        dyn_camp.restore_snapshot(&snap).expect("restore snapshot");
+        // After restoring the pre-write snapshot, the dynamic page is unmapped again.
+        assert!(
+            dyn_camp.read_bytes(0x3000_0000, 4).is_err(),
+            "restoring pre-dynamic snapshot should unmap the dynamic page"
+        );
+
+        // 5. Generic machine with ro_write: fault (default) faults on flash write.
+        let cfg_fault = generic_cfg("fault", "fault");
+        let mut f_camp =
+            Campaign::boot(&cfg_fault, &thumb_store_image(0x0800_0100, 0xDEAD_BEEF, 0x0800_0000))
+                .expect("boot fault");
+        let stop = f_camp.execute(32, 1000, None, false).expect("exec fault");
+        assert_eq!(stop.status, "fault", "ro_write: fault must fault on flash write: {stop:?}");
+        assert!(
+            stop.detail.contains("prot write"),
+            "expected UC_ERR_WRITE_PROT, got: {}",
+            stop.detail
+        );
+    }
+
+    #[test]
+    fn ro_write_sink_setup_fails_closed_when_no_window_fits() {
+        let yaml = r#"
+name: sink-oom-test
+arch: cortex-m
+cpu: cortex-m4
+memory:
+  - { name: flash, base: 0x08000000, size: 0x10000, perms: rx, ro_write: discard }
+  - { name: sram,  base: 0x20000000, size: 0x4000,  perms: rw, save: true }
+  - { name: high_block, base: 0xF0000000, size: 0x10000000, perms: rw, peripheral: unimplemented }
+boot:
+  mode: vector
+  vector_base: 0x08000000
+run:
+  execution: block
+  timeout_ms: 1000
+  max_instructions: 64
+"#;
+        let mut cfg = parse_config(serde_yaml::from_str(yaml).unwrap()).expect("yaml");
+        cfg.load_base = 0x0800_0000;
+        let res = Campaign::boot(&cfg, &thumb_load_image(0x2000_0000, 0x0800_0000));
+        let err = match res {
+            Ok(_) => panic!("expected Campaign::boot to fail closed when no sink window fits"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("no unmapped physical window"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_mid_it_block_discarded_write_preserves_remaining_predication() {
+        // Verify that a data TLB fill / discarded RO write inside a Thumb IT block
+        // does NOT erase predication for remaining instructions in the IT block,
+        // under both block execution and single-step (count = 1).
+        let mut fw = vec![0u8; 0x100];
+        fw[0..4].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        fw[4..8].copy_from_slice(&0x0800_0011u32.to_le_bytes());
+        let insns: &[u16] = &[
+            0x2080, // 0x10: movs r0, #0x80 (RO flash alias 0x0000_0080)
+            0x2155, // 0x12: movs r1, #0x55
+            0x2200, // 0x14: movs r2, #0
+            0x2300, // 0x16: movs r3, #0
+            0x2700, // 0x18: movs r7, #0
+            0x2F00, // 0x1a: cmp r7, #0   (Z=1 => EQ true, NE false)
+            0xBF0C, // 0x1c: ite eq
+            0x6001, // 0x1e: streq r1, [r0, #0] (RO write inside IT block)
+            0x2242, // 0x20: movne r2, #0x42    (must be skipped -> r2 stays 0)
+            0x2399, // 0x22: movs r3, #0x99     (must execute -> r3 == 0x99)
+            0xBE00, // 0x24: bkpt #0
+        ];
+        for (i, &hw) in insns.iter().enumerate() {
+            fw[0x10 + i * 2..0x12 + i * 2].copy_from_slice(&hw.to_le_bytes());
+        }
+        let yaml = "name: mid_it_test\narch: cortex-m\nchip: stm32f405\ncpu: cortex-m4f\nload:\n  base: 0x08000000\nboot:\n  mode: vector\n  vector_base: 0x08000000\nrun:\n  execution: block\n  timeout_ms: 2000\n  max_instructions: 100\n  halt_on_bkpt: true\n";
+        let tmp = std::env::temp_dir().join("mid_it_test.yaml");
+        std::fs::write(&tmp, yaml).unwrap();
+        let cfg = crate::config::load_config(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let read_r = |uc: *mut c_void, id: u32| {
+            let mut v = 0u64;
+            unsafe { uc_reg_read(uc, id as i32, &mut v); }
+            v as u32
+        };
+
+        // Block execution
+        let mut camp_a = Campaign::boot_cold(&cfg, &fw, false).unwrap();
+        let _ = camp_a.exec_from_current_state_budget(&[], 100).unwrap();
+        let uc_a = camp_a.unicorn_handle() as *mut c_void;
+        assert_eq!(read_r(uc_a, unicorn_ffi::UC_ARM_REG_R0 + 2), 0, "movne must not execute (block)");
+        assert_eq!(read_r(uc_a, unicorn_ffi::UC_ARM_REG_R0 + 3), 0x99, "post-IT movs must execute (block)");
+
+        // Single-step (count = 1)
+        let mut camp_b = Campaign::boot_cold(&cfg, &fw, false).unwrap();
+        for _ in 0..16 {
+            let rep = camp_b.exec_from_current_state_budget(&[], 1).unwrap();
+            if rep.status == "halted" { break; }
+        }
+        let uc_b = camp_b.unicorn_handle() as *mut c_void;
+        assert_eq!(read_r(uc_b, unicorn_ffi::UC_ARM_REG_R0 + 2), 0, "movne must not execute (single-step)");
+        assert_eq!(read_r(uc_b, unicorn_ffi::UC_ARM_REG_R0 + 3), 0x99, "post-IT movs must execute (single-step)");
     }
 }

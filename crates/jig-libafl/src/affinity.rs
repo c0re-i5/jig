@@ -21,6 +21,7 @@ fn read_i64(path: String) -> Option<i64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn allowed_cpus() -> Vec<usize> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
@@ -33,6 +34,14 @@ fn allowed_cpus() -> Vec<usize> {
     (0..libc::CPU_SETSIZE as usize)
         .filter(|&i| unsafe { libc::CPU_ISSET(i, &set) })
         .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allowed_cpus() -> Vec<usize> {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    (0..n).collect()
 }
 
 /// Logical CPUs in placement order: fastest physical cores first, one thread
@@ -73,6 +82,13 @@ pub fn placement_order() -> Vec<usize> {
 
 /// Pin the calling thread to one logical CPU chosen for worker `index`.
 /// Returns the CPU it was pinned to.
+#[cfg(not(target_os = "linux"))]
+pub fn pin_worker(_index: usize) -> Option<usize> {
+    // Thread affinity APIs used on Linux are not available here.
+    None
+}
+
+#[cfg(target_os = "linux")]
 pub fn pin_worker(index: usize) -> Option<usize> {
     let order = placement_order();
     if order.is_empty() {
