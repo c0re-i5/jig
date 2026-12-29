@@ -1512,6 +1512,22 @@ fn lpc17_name(name: &str) -> bool {
     matches!(name, "lpc1768" | "lpc1769" | "lpc17xx")
 }
 
+/// Distance from a conventional flash base within which the generic profile
+/// keeps that base.
+pub const GENERIC_FLASH_REACH: u32 = 0x0040_0000;
+
+/// Where the generic profile maps flash for an image loaded at `load_base`.
+/// Images near a conventional flash base share that base. Anywhere else,
+/// flash starts at the 1 MiB boundary at or below the image.
+pub fn generic_flash_base(load_base: u32) -> u32 {
+    for conventional in [0, FLASH] {
+        if load_base >= conventional && load_base - conventional < GENERIC_FLASH_REACH {
+            return conventional;
+        }
+    }
+    load_base & !0x000F_FFFF
+}
+
 /// Cortex-M3 profile whose flash is mapped at 0x0000_0000, with local SRAM at
 /// 0x1000_0000 and AHB SRAM at 0x2007_C000.
 fn expand_generic_cortex_m(
@@ -1531,7 +1547,12 @@ fn expand_generic_cortex_m(
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0x0000_0000);
-    let flash_base = if load_base >= FLASH { FLASH } else { 0x0000_0000 };
+    let mut flash_base = generic_flash_base(load_base);
+    // A configuration that already sized a conventional bank to reach the image keeps it.
+    let conventional = if load_base >= FLASH { FLASH } else { 0 };
+    if load_base - conventional < flash_kb.saturating_mul(1024) {
+        flash_base = conventional;
+    }
     let cpu_str = root
         .get("cpu")
         .and_then(Value::as_str)

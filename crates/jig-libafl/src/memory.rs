@@ -1649,6 +1649,27 @@ mod tests {
     }
 
     #[test]
+    fn generic_flash_follows_the_load_address() {
+        for (load, flash) in [
+            (0x4000u32, 0u32),
+            (0x0800_8000, 0x0800_0000),
+            (0x1000_0000, 0x1000_0000),
+            (0x6000_2000, 0x6000_0000),
+            (0x9000_0000, 0x9000_0000),
+        ] {
+            let text = format!(
+                "name: t\narch: cortex-m\nchip: cortex-m\nchip_config: {{flash_kb: 512}}\nload: {{base: {load:#x}}}\nboot: {{mode: vector, vector_base: {load:#x}}}\nrun: {{execution: block, max_instructions: 1000}}\n"
+            );
+            let cfg = crate::config::load_config_str(&text).unwrap();
+            let region = cfg.memory.iter().find(|r| r.name == "flash").unwrap();
+            assert_eq!(region.base, flash);
+            let mut img = minimal_image();
+            img[4..8].copy_from_slice(&(load + 9).to_le_bytes());
+            Campaign::boot(&cfg, &img).expect("boot");
+        }
+    }
+
+    #[test]
     fn last_page_is_never_mapped_on_demand() {
         let cfg = parse_config(
             serde_yaml::from_str(

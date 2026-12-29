@@ -356,7 +356,7 @@ fn parse_elf32(raw: &[u8]) -> Result<LoadedFirmware, String> {
     if chunks.is_empty() {
         return Err("ELF image has no file-backed PT_LOAD segments".to_string());
     }
-    drop_ram_chunks_when_flash_present(&mut chunks);
+    drop_ram_chunks_when_flash_present(&mut chunks, Some(e_entry));
     if chunks.is_empty() {
         return Err("ELF image has no file-backed PT_LOAD segments".to_string());
     }
@@ -402,7 +402,7 @@ fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
         .iter()
         .map(|(a, d)| (*a, d.as_slice()))
         .collect();
-    drop_ram_chunks_when_flash_present(&mut refs);
+    drop_ram_chunks_when_flash_present(&mut refs, parsed.entry);
     if refs.is_empty() {
         return Err("Intel HEX image has no data records".to_string());
     }
@@ -515,9 +515,17 @@ fn cortex_m_ram_addr(addr: u32) -> bool {
     (0x1000_0000..0x1002_0000).contains(&addr) || (0x1FFF_0000..CORTEX_M_SRAM_HI).contains(&addr)
 }
 
-fn drop_ram_chunks_when_flash_present(chunks: &mut Vec<(u32, &[u8])>) {
-    if chunks.iter().any(|(addr, _)| !cortex_m_ram_addr(*addr)) {
-        chunks.retain(|(addr, _)| !cortex_m_ram_addr(*addr));
+fn drop_ram_chunks_when_flash_present(chunks: &mut Vec<(u32, &[u8])>, entry: Option<u32>) {
+    // The low window below 0x1002_0000 is RAM on some parts and the start of
+    // external flash on others. It is flash when the program starts there, or
+    // when other code continues in the same 16 MiB bank and none lies below it.
+    const LOW_BANK: std::ops::Range<u32> = 0x1000_0000..0x1100_0000;
+    let low_is_flash = entry.is_some_and(|e| LOW_BANK.contains(&e))
+        || (chunks.iter().any(|(addr, _)| LOW_BANK.contains(addr) && !cortex_m_ram_addr(*addr))
+            && !chunks.iter().any(|(addr, _)| *addr < LOW_BANK.start));
+    let is_ram = |addr: u32| cortex_m_ram_addr(addr) && !(low_is_flash && LOW_BANK.contains(&addr));
+    if chunks.iter().any(|(addr, _)| !is_ram(*addr)) {
+        chunks.retain(|(addr, _)| !is_ram(*addr));
     }
 }
 
