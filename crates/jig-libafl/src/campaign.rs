@@ -607,6 +607,7 @@ impl Campaign {
         // `WFE` stop emulation on their own.
         eng.disable_step_gate();
         eng.set_flash_window(flash.base, flash.size);
+        eng.set_flash_storage(&config.flash_storage);
         let sram = config
             .memory
             .iter()
@@ -4169,7 +4170,8 @@ extern "C" fn on_tlb_fill(
         if page < host.ro_discard_hi && !host.eng.is_null() && !host.memory.is_null() {
             let eng = unsafe { &*host.eng };
             let mem = unsafe { &*host.memory };
-            let unlocked_flash = eng.flash_programming_active() && mem.is_flash_address(page);
+            let unlocked_flash = mem.is_flash_address(page)
+                && (eng.flash_programming_active() || eng.flash_write_allowed(u64::from(page)));
             if !unlocked_flash && mem.discards_ro_write(page) {
                 if access == unicorn_ffi::UC_MEM_WRITE {
                     for sink in &host.ro_sinks {
@@ -4253,7 +4255,7 @@ extern "C" fn on_mem_fault(
     };
     if kind == unicorn_ffi::UC_MEM_WRITE_PROT && !host.eng.is_null() {
         let eng = unsafe { &mut *host.eng };
-        if eng.flash_programming_active() && eng.in_flash_window(address) {
+        if eng.flash_write_allowed(address) {
             eng.flash_open_page = Some((address as u32) & !0xFFF);
             eng.flash_mutations = eng.flash_mutations.wrapping_add(1);
             return false;

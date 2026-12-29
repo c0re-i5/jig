@@ -48,6 +48,7 @@ const TOP_KEYS: &[&str] = &[
     "firmware",
     "uart_links",
     "ram_exec_pages",
+    "flash_storage",
     "ram_inits",
     "peripherals",
     "bus_devices",
@@ -171,6 +172,8 @@ pub struct MachineConfig {
     pub watched_gpio: BTreeSet<String>,
     /// Page-aligned RAM addresses permitted to execute copied code.
     pub ram_exec_pages: Vec<u32>,
+    /// Flash ranges `(base, size)` that the firmware writes as storage.
+    pub flash_storage: Vec<(u32, u32)>,
     /// Initial RAM copies from flash image inferred when startup lacks a copy loop.
     pub ram_inits: Vec<RamInitConfig>,
     /// Canonical per-register peripheral models persisted by machine init.
@@ -643,6 +646,7 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
         devices,
         watched_gpio,
         ram_exec_pages: parse_ram_exec_pages(&root)?,
+        flash_storage: parse_flash_storage(&root)?,
         ram_inits: parse_ram_inits(&root)?,
         peripherals: parse_peripherals(&root)?,
         bus_devices: parse_bus_devices(&root)?,
@@ -1026,6 +1030,30 @@ fn parse_ram_inits(root: &BTreeMap<String, Value>) -> Result<Vec<RamInitConfig>,
             dst: get_u32("dst")?,
             len: get_u32("len")?,
         });
+    }
+    Ok(out)
+}
+
+fn parse_flash_storage(root: &BTreeMap<String, Value>) -> Result<Vec<(u32, u32)>, String> {
+    let Some(val) = root.get("flash_storage") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "flash_storage must be a list of {base, size} mappings".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| "flash_storage[] must be a mapping".to_string())?;
+        let get_u32 = |k: &str| -> Result<u32, String> {
+            let v = map
+                .get(Value::String(k.to_string()))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("flash_storage[].{k} must be an unsigned integer"))?;
+            u32::try_from(v).map_err(|_| format!("flash_storage[].{k} out of 32-bit range"))
+        };
+        out.push((get_u32("base")?, get_u32("size")?));
     }
     Ok(out)
 }

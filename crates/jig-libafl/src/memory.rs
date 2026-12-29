@@ -1337,7 +1337,9 @@ impl MachineMemory {
         size: u8,
         value: u32,
     ) -> bool {
-        if eng.flash_programming_active() && self.is_flash_address(addr) {
+        if self.is_flash_address(addr)
+            && (eng.flash_programming_active() || eng.flash_write_allowed(u64::from(addr)))
+        {
             return false;
         }
         if !self.discards_ro_write(addr) {

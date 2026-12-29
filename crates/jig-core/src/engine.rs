@@ -1019,6 +1019,8 @@ pub struct Engine {
     pub irq: IrqState,
     flash_base: u32,
     flash_size: u32,
+    /// Flash ranges `(base, size)` that accept writes without a modeled controller.
+    flash_storage: Vec<(u32, u32)>,
     pub flash_alias_sync_pending: bool,
     pub flash_pages_open: bool,
     pub flash_open_page: Option<u32>,
@@ -1233,6 +1235,7 @@ impl Engine {
             flash_base: 0,
             flash_size: 0,
             flash_alias_sync_pending: false,
+            flash_storage: Vec::new(),
             flash_pages_open: false,
             flash_open_page: None,
             flash_close_pending: false,
@@ -1720,6 +1723,9 @@ impl Engine {
 
     /// True when a flash controller is unlocked (LOCK == 0).
     pub fn flash_unlocked(&self) -> bool {
+        if !self.flash_storage.is_empty() {
+            return true;
+        }
         self.devs.iter().any(|dev| {
             let Dev::F4(block) = dev else {
                 return false;
@@ -1760,6 +1766,36 @@ impl Engine {
             let cr = block.word_value(cr_off);
             (cr & (1 << lock_bit)) == 0 && (cr & 1) != 0
         })
+    }
+
+    /// Declare flash ranges that the firmware uses as storage. Writes there
+    /// are accepted without a modeled flash controller.
+    pub fn set_flash_storage(&mut self, ranges: &[(u32, u32)]) {
+        self.flash_storage = ranges
+            .iter()
+            .copied()
+            .filter(|&(base, size)| size != 0 && self.in_flash_window(u64::from(base)))
+            .collect();
+    }
+
+    pub fn flash_storage(&self) -> &[(u32, u32)] {
+        &self.flash_storage
+    }
+
+    /// The registered flash bank as `(base, size)`.
+    pub fn flash_window(&self) -> (u32, u32) {
+        (self.flash_base, self.flash_size)
+    }
+
+    /// True when a write to `addr` in flash may proceed.
+    pub fn flash_write_allowed(&self, addr: u64) -> bool {
+        if !self.in_flash_window(addr) {
+            return false;
+        }
+        self.flash_storage
+            .iter()
+            .any(|&(base, size)| addr >= u64::from(base) && addr < u64::from(base) + u64::from(size))
+            || self.flash_programming_active()
     }
 
     /// True when a flash controller peripheral is attached to this engine.
@@ -15891,6 +15927,19 @@ mod tests {
         assert_eq!(eng.active[11], 1);
         assert_eq!(fake.regs[8] & !1, 0x0800_0100);
         assert_eq!(fake.regs[11], 0x55, "svc 0 leaves r0 for the handler");
+    }
+
+    #[test]
+    fn flash_storage_accepts_writes_only_inside_its_range() {
+        let mut eng = Engine::new();
+        eng.set_flash_window(0x0800_0000, 64 * 1024);
+        assert!(!eng.flash_write_allowed(0x0800_8000));
+        eng.set_flash_storage(&[(0x0800_8000, 0x2000)]);
+        assert!(eng.flash_write_allowed(0x0800_9ffc));
+        assert!(!eng.flash_write_allowed(0x0800_a000));
+        assert!(!eng.flash_write_allowed(0x0800_0000));
+        eng.flash_pages_open = true;
+        assert!(!eng.take_flash_close());
     }
 
     #[test]
