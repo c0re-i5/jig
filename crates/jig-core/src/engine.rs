@@ -6781,25 +6781,51 @@ impl Engine {
         if self.hold && self.in_handler {
             return false;
         }
-        let mut best: Option<u32> = self.systick_cycles_until_irq();
-        for i in 0..self.tim_index.len() {
-            if let Some(cycles) = self.timer_cycles_until_irq(self.tim_index[i]) {
-                best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
-            }
-        }
-        if let Some(cycles) = self.usb_cycles_until_connect() {
-            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
-        }
-        if let Some(cycles) = self.ext_timer_cycles() {
-            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
-        }
-        let Some(need) = best else {
+        let Some(need) = self.cycles_until_timer_wakeup() else {
             return false;
         };
-        if need == 0 {
-            return true;
+        self.advance_clocks(need);
+        true
+    }
+
+    /// Cycles until SysTick next reaches zero, whether or not that raises an interrupt.
+    pub fn systick_cycles_until_wrap(&self) -> Option<u32> {
+        let Dev::SysTick(st) = self.devs.get(self.systick_index?)? else { return None };
+        let load = st.load & 0xFF_FFFF;
+        if st.ctrl & 1 == 0 || load == 0 {
+            return None;
         }
-        // Advance all the way to the scheduled event. Long timer intervals
+        Some(if st.val == 0 { load + 1 } else { st.val })
+    }
+
+    /// Whether the DWT cycle counter is running.
+    pub fn dwt_running(&self) -> bool {
+        matches!(self.dwt_index.and_then(|i| self.devs.get(i)), Some(Dev::Dwt(d)) if d.ctrl & 1 != 0)
+    }
+
+    /// Cycles until the next event that can wake the CPU.
+    pub fn cycles_until_timer_wakeup(&self) -> Option<u32> {
+        let timers = self.tim_index.iter().filter_map(|&i| self.timer_cycles_until_irq(i));
+        timers
+            .chain(self.systick_cycles_until_irq())
+            .chain(self.usb_cycles_until_connect())
+            .chain(self.ext_timer_cycles())
+            .min()
+    }
+
+    /// Cycles until the slowest armed timer has fired once.
+    pub fn cycles_until_every_timer(&self) -> u32 {
+        let timers = self.tim_index.iter().filter_map(|&i| self.timer_cycles_until_irq(i));
+        let ext = (0..self.ext_timer_count()).filter_map(|i| self.ext_timer(i)).map(|(_, c)| c);
+        timers.chain(self.systick_cycles_until_irq()).chain(ext).max().unwrap_or(0)
+    }
+
+    /// Let `need` cycles pass on every hardware clock.
+    pub fn advance_clocks(&mut self, need: u32) -> bool {
+        if self.hold && self.in_handler {
+            return false;
+        }
+        // Long intervals
         // are split only to keep each clock update bounded.
         let mut remaining = need;
         while remaining > 0 {

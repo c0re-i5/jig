@@ -199,6 +199,8 @@ pub struct MachineConfig {
 /// when `ack_ones` is set and as zeros otherwise, clears those bits.
 /// With `count_reg`, that register holds a counter `count_bits` wide which
 /// moves on each expiry to the deadline written in `alarm_reg`.
+/// With `enable_mask`, the status bits stay set and `irq` is raised only
+/// while any of those bits written to `enable_reg` is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerConfig {
     pub irq: u32,
@@ -211,6 +213,8 @@ pub struct TimerConfig {
     pub count_reg: u32,
     pub alarm_reg: u32,
     pub count_bits: u32,
+    pub enable_reg: u32,
+    pub enable_mask: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1088,6 +1092,8 @@ fn parse_timers(root: &BTreeMap<String, Value>) -> Result<Vec<TimerConfig>, Stri
             count_reg: get("count_reg", false)?,
             alarm_reg: get("alarm_reg", false)?,
             count_bits: get("count_bits", false)?,
+            enable_reg: get("enable_reg", false)?,
+            enable_mask: get("enable_mask", false)?,
         };
         if t.irq >= 256 || t.period == 0 {
             return Err("timers[] needs irq below 256 and a nonzero period".into());
