@@ -4259,22 +4259,25 @@ extern "C" fn on_mem_fault(
             return false;
         }
     }
-    if prot || kind == unicorn_ffi::UC_MEM_FETCH_UNMAPPED || !host.action_log {
-        if !host.eng.is_null() {
-            unsafe {
-                (*host.eng).stop_detail = format!("{label} at {address:#x}");
-                (*host.eng).fault_text = (*host.eng).stop_detail.clone();
-            }
+    if !prot && kind != unicorn_ffi::UC_MEM_FETCH_UNMAPPED && host.action_log {
+        if host.memory.is_null() {
+            return false;
         }
-        return false;
-    }
-    let page = (address as u32) & !0xFFF;
-    if !host.memory.is_null() {
-        return unsafe {
+        let page = (address as u32) & !0xFFF;
+        let mapped = unsafe {
             (*host.memory)
                 .map_dynamic_page(uc, page, host.read_default)
                 .is_some()
         };
+        if mapped {
+            return true;
+        }
+    }
+    if !host.eng.is_null() {
+        unsafe {
+            (*host.eng).stop_detail = format!("{label} at {address:#x}");
+            (*host.eng).fault_text = (*host.eng).stop_detail.clone();
+        }
     }
     false
 }

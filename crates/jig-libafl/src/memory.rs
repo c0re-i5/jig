@@ -18,6 +18,7 @@ use crate::unicorn_ffi::{
 };
 
 pub const PAGE_SIZE: u32 = 4096;
+const LAST_PAGE: u32 = !(PAGE_SIZE - 1);
 
 /// One host-backed guest memory mapping owned by [`MachineMemory`].
 #[derive(Clone, Copy, Debug)]
@@ -1002,6 +1003,15 @@ impl MachineMemory {
         read_default: u32,
     ) -> Option<*mut u8> {
         let pg = align_down_page(addr);
+        // Unicorn marks unused TLB entries with -1 and clears the invalid bit
+        // after filling one. That value matches the last page of the 32-bit
+        // address space, so mapping this page inside an unmapped-access hook
+        // reuses a stale TLB entry and can crash the host. The page is in the
+        // reserved vendor region and is only reached through invalid pointers
+        // such as -1, so every backend treats an access there as a fault.
+        if pg == LAST_PAGE {
+            return None;
+        }
         if let Some(&(_, ptr)) = self.dynamic_pages.iter().find(|&&(p, _)| p == pg) {
             return Some(ptr);
         }
@@ -1636,6 +1646,21 @@ mod tests {
         img[4..8].copy_from_slice(&0x0800_0009u32.to_le_bytes());
         img[8..10].copy_from_slice(&0xE7FEu16.to_le_bytes()); // b .
         img
+    }
+
+    #[test]
+    fn last_page_is_never_mapped_on_demand() {
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                "name: mem_test\narch: cortex-m\nchip: stm32f103\nrun:\n  execution: block\n  timeout_ms: 1000\n  max_instructions: 1000\n",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut camp = Campaign::boot(&cfg, &minimal_image()).expect("boot");
+        assert!(camp.map_dynamic_page(0xFFFF_FFFF, 0).is_none());
+        assert!(camp.map_dynamic_page(0xFFFF_F000, 0).is_none());
+        assert!(camp.map_dynamic_page(0xFFFF_E000, 0).is_some());
     }
 
     #[test]
