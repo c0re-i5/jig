@@ -49,6 +49,7 @@ const TOP_KEYS: &[&str] = &[
     "uart_links",
     "ram_exec_pages",
     "flash_storage",
+    "timers",
     "ram_inits",
     "peripherals",
     "bus_devices",
@@ -174,6 +175,8 @@ pub struct MachineConfig {
     pub ram_exec_pages: Vec<u32>,
     /// Flash ranges `(base, size)` that the firmware writes as storage.
     pub flash_storage: Vec<(u32, u32)>,
+    /// Periodic interrupt sources described for the machine.
+    pub timers: Vec<TimerConfig>,
     /// Initial RAM copies from flash image inferred when startup lacks a copy loop.
     pub ram_inits: Vec<RamInitConfig>,
     /// Canonical per-register peripheral models persisted by machine init.
@@ -189,6 +192,20 @@ pub struct MachineConfig {
     pub memory_seeds: Vec<MemorySeedConfig>,
     /// True when init has already resolved peripheral models and checkpoints.
     pub boot_resolved: bool,
+}
+
+/// A periodic interrupt source. Each period it sets `status_mask` in
+/// `status_reg` and raises `irq`. Writing `ack_mask` to `ack_reg`, as ones
+/// when `ack_ones` is set and as zeros otherwise, clears those bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerConfig {
+    pub irq: u32,
+    pub period: u32,
+    pub status_reg: u32,
+    pub status_mask: u32,
+    pub ack_reg: u32,
+    pub ack_mask: u32,
+    pub ack_ones: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -647,6 +664,7 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
         watched_gpio,
         ram_exec_pages: parse_ram_exec_pages(&root)?,
         flash_storage: parse_flash_storage(&root)?,
+        timers: parse_timers(&root)?,
         ram_inits: parse_ram_inits(&root)?,
         peripherals: parse_peripherals(&root)?,
         bus_devices: parse_bus_devices(&root)?,
@@ -1030,6 +1048,43 @@ fn parse_ram_inits(root: &BTreeMap<String, Value>) -> Result<Vec<RamInitConfig>,
             dst: get_u32("dst")?,
             len: get_u32("len")?,
         });
+    }
+    Ok(out)
+}
+
+fn parse_timers(root: &BTreeMap<String, Value>) -> Result<Vec<TimerConfig>, String> {
+    let Some(val) = root.get("timers") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "timers must be a list of mappings".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| "timers[] must be a mapping".to_string())?;
+        let get = |k: &str, required: bool| -> Result<u32, String> {
+            let Some(v) = map.get(Value::String(k.to_string())) else {
+                return if required { Err(format!("timers[].{k} is required")) } else { Ok(0) };
+            };
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("timers[].{k} must be a 32-bit unsigned integer"))
+        };
+        let t = TimerConfig {
+            irq: get("irq", true)?,
+            period: get("period", true)?,
+            status_reg: get("status_reg", false)?,
+            status_mask: get("status_mask", false)?,
+            ack_reg: get("ack_reg", false)?,
+            ack_mask: get("ack_mask", false)?,
+            ack_ones: get("ack_ones", false)?,
+        };
+        if t.irq >= 256 || t.period == 0 {
+            return Err("timers[] needs irq below 256 and a nonzero period".into());
+        }
+        out.push(t);
     }
     Ok(out)
 }

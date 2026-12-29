@@ -822,6 +822,27 @@ pub trait MmioExtension: Send {
     /// Reset transient per-run cursors or counters at the start of an execution.
     fn begin_run(&mut self) {}
 
+    /// Number of periodic interrupt sources the extension drives from the
+    /// engine clock.
+    fn timer_count(&self) -> usize {
+        0
+    }
+
+    /// External interrupt raised by timer `index` and the cycles until it fires.
+    fn timer(&self, _index: usize) -> (u16, u32) {
+        (0, u32::MAX)
+    }
+
+    /// Advance timer `index` by `cycles`. True when it fired.
+    fn advance_timer(&mut self, _index: usize, _cycles: u32) -> bool {
+        false
+    }
+
+    /// Remember timer state so a discarded clock step can be undone.
+    fn save_timers(&mut self) {}
+
+    fn restore_timers(&mut self) {}
+
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -1037,6 +1058,7 @@ pub struct Engine {
     ro_write_findings: Vec<RoWriteFinding>,
     ro_write_index: std::collections::BTreeMap<u32, usize>,
     mmio_ext: Option<Box<dyn MmioExtension>>,
+    ext_timers_saved: bool,
     mem_write_note: Option<extern "C" fn(*mut c_void, u64, usize)>,
     counter_poll_addr: u32,
     counter_polls: u32,
@@ -1248,6 +1270,7 @@ impl Engine {
             ro_write_findings: Vec::new(),
             ro_write_index: std::collections::BTreeMap::new(),
             mmio_ext: None,
+            ext_timers_saved: false,
             mem_write_note: None,
             counter_poll_addr: 0,
             counter_polls: 0,
@@ -4306,7 +4329,7 @@ impl Engine {
                         self.disarm_step();
                         return;
                     }
-                    if self.wake_armed {
+                    if self.wake_armed || self.ext_timer_cycles().is_some() {
                         self.advance_to_wakeup();
                     }
                     match self.pending_exception() {
@@ -5438,7 +5461,7 @@ impl Engine {
                 return None;
             }
         }
-        if self.wake_armed {
+        if self.wake_armed || self.ext_timer_cycles().is_some() {
             self.advance_to_wakeup();
         }
         match self.pending_exception() {
@@ -6697,7 +6720,39 @@ impl Engine {
 
     /// True when a timer or a USB host connection has a scheduled event.
     pub fn has_armed_timer(&self) -> bool {
-        self.systick_can_wake() || self.timer_can_wake() || self.usb_cycles_until_connect().is_some()
+        self.systick_can_wake()
+            || self.timer_can_wake()
+            || self.usb_cycles_until_connect().is_some()
+            || self.ext_timer_cycles().is_some()
+    }
+
+    /// Whether the machine has built-in peripheral devices beyond the core.
+    pub fn has_builtin_peripherals(&self) -> bool {
+        self.devs.iter().any(|d| !matches!(d, Dev::SysTick(_) | Dev::Dwt(_) | Dev::Sticky(_)))
+    }
+
+    fn ext_timer(&self, index: usize) -> Option<(usize, u32)> {
+        let (irq, left) = self.mmio_ext.as_ref()?.timer(index);
+        let irq = usize::from(irq);
+        (irq < 256 && self.ext_enabled[irq] != 0).then_some((irq, left.max(1)))
+    }
+
+    fn ext_timer_count(&self) -> usize {
+        self.mmio_ext.as_ref().map_or(0, |e| e.timer_count())
+    }
+
+    /// Cycles until the next enabled timer of the MMIO extension fires.
+    fn ext_timer_cycles(&self) -> Option<u32> {
+        (0..self.ext_timer_count()).filter_map(|i| self.ext_timer(i)).map(|(_, c)| c).min()
+    }
+
+    fn ext_timer_chunk(&mut self, cycles: u32) {
+        for i in 0..self.ext_timer_count() {
+            let Some((irq, _)) = self.ext_timer(i) else { continue };
+            if self.mmio_ext.as_mut().is_some_and(|e| e.advance_timer(i, cycles)) {
+                self.pend_irq(irq as i32);
+            }
+        }
     }
 
     /// Number of independent timer sources that can wake the CPU.
@@ -6716,6 +6771,7 @@ impl Engine {
         if self.usb_cycles_until_connect().is_some() {
             count += 1;
         }
+        count += (0..self.ext_timer_count()).filter(|&i| self.ext_timer(i).is_some()).count() as u32;
         count
     }
 
@@ -6732,6 +6788,9 @@ impl Engine {
             }
         }
         if let Some(cycles) = self.usb_cycles_until_connect() {
+            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
+        }
+        if let Some(cycles) = self.ext_timer_cycles() {
             best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
         }
         let Some(need) = best else {
@@ -6942,6 +7001,9 @@ impl Engine {
             best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
         }
         if let Some(cycles) = self.usb_cycles_until_connect() {
+            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
+        }
+        if let Some(cycles) = self.ext_timer_cycles() {
             best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
         }
         best
@@ -7184,6 +7246,9 @@ impl Engine {
         for i in 0..self.uart_live.len() {
             let index = self.uart_live[i];
             self.uart_chunk(index, steps, cycles);
+        }
+        if cycles != 0 && self.mmio_ext.is_some() {
+            self.ext_timer_chunk(cycles);
         }
         let us = self.usb_us(cycles);
         self.usb_chunk(us);
@@ -7437,7 +7502,13 @@ impl Engine {
     }
 
     fn save_clocks_for_rollback(&mut self, steps: u32, cycles: u32) {
-        if self.clocks_rollback_needed(steps, cycles) {
+        self.ext_timers_saved = self.ext_timer_count() != 0;
+        if self.ext_timers_saved {
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                ext.save_timers();
+            }
+        }
+        if self.ext_timers_saved || self.clocks_rollback_needed(steps, cycles) {
             self.snap_clocks();
             self.clocks_saved = true;
         } else {
@@ -7536,6 +7607,12 @@ impl Engine {
             return;
         }
         self.clocks_saved = false;
+        if self.ext_timers_saved {
+            self.ext_timers_saved = false;
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                ext.restore_timers();
+            }
+        }
         self.cycle_acc = self.clock_snap.acc;
         self.usb_frac = self.clock_snap.usb_frac;
         self.restore_pending_ids();
