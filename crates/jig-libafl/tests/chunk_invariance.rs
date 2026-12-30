@@ -52,8 +52,8 @@ sys.stdout.buffer.write(mod.assemble(sys.stdin.read(), base=0x08000000))
     out.stdout
 }
 
-fn machine() -> jig_libafl::config::MachineConfig {
-    let yaml = r#"
+fn machine(flash_controller: bool) -> jig_libafl::config::MachineConfig {
+    let base = r#"
 name: chunk-invariance
 arch: cortex-m
 cpu: cortex-m3
@@ -72,13 +72,19 @@ memory:
     perms: rw
     peripheral: systick
   - {name: scs_hi, base: 0xE000E020, size: 0xFE0, perms: rw}
-run:
+@FLASH@run:
   execution: block
   timeout_ms: 10000
   max_instructions: 1000000
   halt_on_bkpt: true
 "#;
-    parse_config(serde_yaml::from_str(yaml).unwrap()).expect("yaml")
+    let flash = if flash_controller {
+        "  - {name: flash_if, base: 0x40022000, size: 0x400, perms: rw, peripheral: stm32_flash}\n"
+    } else {
+        ""
+    };
+    let yaml = base.replace("@FLASH@", flash);
+    parse_config(serde_yaml::from_str(&yaml).unwrap()).expect("yaml")
 }
 
 // SysTick fires every 97 cycles and counts in SRAM. The main loop is a long
@@ -172,6 +178,69 @@ systick_isr:
     bx lr
 "#;
 
+// Programs a word into one of eight flash pages, then turns programming off,
+// which locks the pages again. Every store to flash therefore faults on a
+// closed page first, and the core has to open it and retry that store.
+// SysTick runs alongside, and SRAM keeps a sum of what reads back.
+const PROGRAM_FLASH_WITH_TICKS: &str = r#"
+    .thumb_word 0x20008000
+    .thumb_word reset
+    .zero 52
+    .thumb_word systick_isr
+reset:
+    cpsie i
+    movw r5, #0
+    movt r5, #0x2000
+    movs r0, #0
+    str r0, [r5]
+    str r0, [r5, #4]
+    movw r4, #0xE010
+    movt r4, #0xE000
+    movs r0, #97
+    str r0, [r4, #4]
+    movs r0, #0
+    str r0, [r4, #8]
+    movs r0, #7
+    str r0, [r4]
+    movw r4, #0x2000
+    movt r4, #0x4002
+    movw r0, #0x0123
+    movt r0, #0x4567
+    str r0, [r4, #4]
+    movw r0, #0x89ab
+    movt r0, #0xcdef
+    str r0, [r4, #4]
+    movw r6, #0x8000
+    movt r6, #0x0800
+    movs r1, #0
+program:
+    movs r0, #1
+    str r0, [r4, #0x10]
+    movs r3, #7
+    ands r3, r1
+    lsls r3, r3, #12
+    adds r3, r6
+    lsrs r2, r1, #3
+    lsls r2, r2, #2
+    adds r3, r2
+    str r1, [r3]
+    ldr r2, [r3]
+    ldr r0, [r5, #4]
+    adds r0, r2
+    str r0, [r5, #4]
+    movs r0, #0
+    str r0, [r4, #0x10]
+    adds r1, #1
+    b program
+systick_isr:
+    movw r0, #0
+    movt r0, #0x2000
+    ldr r1, [r0]
+    adds r1, #1
+    str r1, [r0]
+    bx lr
+"#;
+
 #[derive(Debug, PartialEq, Eq)]
 struct State {
     regs: Vec<(i32, u64)>,
@@ -183,7 +252,16 @@ struct State {
 /// block mode boot initialization uses: a block's time is charged when it
 /// starts, and a pause holds the unrun rest of it without charging it again.
 fn run_in_pieces(image: &[u8], total: u64, piece: u64, continuous: bool) -> State {
-    let cfg = machine();
+    run_on(machine(false), image, total, piece, continuous)
+}
+
+fn run_on(
+    cfg: jig_libafl::config::MachineConfig,
+    image: &[u8],
+    total: u64,
+    piece: u64,
+    continuous: bool,
+) -> State {
     let mut campaign = Campaign::boot(&cfg, image).expect("boot");
     campaign.engine_mut().continuous_blocks = continuous;
     let mut done = 0u64;
@@ -266,6 +344,29 @@ fn hardware_event_reading_counts_down_one_per_instruction() {
                 );
             }
             last = Some(now);
+        }
+    }
+}
+
+/// A store to a closed flash page stops the core so the page can be opened,
+/// then the same store runs again. That stop is not a pause the firmware can
+/// see: stepping through it in pieces of any size, including a piece that ends
+/// exactly on the faulting store, must reach the same state and must never
+/// report a step that made no progress.
+#[test]
+fn opening_a_flash_page_mid_step_does_not_change_execution() {
+    let image = assemble(PROGRAM_FLASH_WITH_TICKS);
+    for total in [20_000u64, 20_009] {
+        let whole = run_on(machine(true), &image, total, total, true);
+        assert!(ticks(&whole) >= 10, "SysTick should have fired: {whole:?}");
+        let sum = u32::from_le_bytes(whole.sram[4..8].try_into().unwrap());
+        assert_ne!(sum, 0, "flash writes should read back: {whole:?}");
+        for piece in [1u64, 2, 3, 7, 13, 333, 997, 1000] {
+            let split = run_on(machine(true), &image, total, piece, true);
+            assert_eq!(
+                split, whole,
+                "state differs after {total} instructions paused every {piece}"
+            );
         }
     }
 }

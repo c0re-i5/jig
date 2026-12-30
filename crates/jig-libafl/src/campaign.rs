@@ -2430,6 +2430,14 @@ impl Campaign {
                 start_pc = u64::from(pc & !1) | 1;
                 continue;
             }
+            // With continuous blocks a block is charged whole at entry. When
+            // the core stops inside it (an instruction cap, a flash page that
+            // has to be opened, a remap), the instructions from the stop PC on
+            // have not run yet. Hand them back now, so every check below sees
+            // the instructions that really retired, and the next start resumes
+            // them without charging them twice.
+            let pc_after = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+            self.eng.suspend_block(pc_after);
             let mut limit_hit = false;
             // If we stopped mid-limit-slice solely to open a flash page for
             // unlocked programming, keep `limit_until` and `limit_running`
@@ -4269,8 +4277,20 @@ extern "C" fn on_intr(_uc: *mut c_void, intno: u32, user: *mut c_void) {
     unsafe { (*(user as *mut Engine)).on_unicorn_intr(intno) };
 }
 
+/// Call at the start of every Unicorn memory hook callback, including hooks
+/// added outside this crate.
+///
+/// Translated code keeps the IT state of the block it is running to itself, and
+/// a translation block that ends inside an IT block stores that state as it
+/// exits, so between translation blocks the CPU copy is only nonzero when the
+/// next block starts inside an IT block. Clearing it during a callback is
+/// therefore always safe, and leaving it set is not.
+///
+/// # Safety
+///
+/// `uc` must be the live Unicorn handle the callback was invoked for.
 #[inline]
-fn clear_stale_itstate(uc: *mut c_void) {
+pub unsafe fn clear_stale_itstate(uc: *mut c_void) {
     // Unicorn 2.1.4 calls cpu_restore_state() before memory/TLB callbacks, which
     // writes in-block condexec_bits (ITSTATE) into xPSR without clearing them
     // when the Thumb IT block finishes (unicorn issue #2309). Clear ITSTATE
@@ -4300,7 +4320,7 @@ extern "C" fn on_tlb_fill(
         return false;
     }
     if access != unicorn_ffi::UC_MEM_FETCH {
-        clear_stale_itstate(uc);
+        unsafe { clear_stale_itstate(uc) };
     }
     let page = vaddr as u32;
     let entry = unsafe { &mut *result };
@@ -4365,7 +4385,7 @@ extern "C" fn on_ro_write_sink(
     value: u64,
     user: *mut c_void,
 ) {
-    clear_stale_itstate(uc);
+    unsafe { clear_stale_itstate(uc) };
     if user.is_null() {
         return;
     }
@@ -5753,5 +5773,141 @@ run:
         let uc_b = camp_b.unicorn_handle() as *mut c_void;
         assert_eq!(read_r(uc_b, unicorn_ffi::UC_ARM_REG_R0 + 2), 0, "movne must not execute (single-step)");
         assert_eq!(read_r(uc_b, unicorn_ffi::UC_ARM_REG_R0 + 3), 0x99, "post-IT movs must execute (single-step)");
+    }
+}
+
+#[cfg(test)]
+mod stale_itstate {
+    use super::*;
+    use crate::config::parse_config;
+
+    const FLASH: u32 = 0x0800_0000;
+    const SRAM: u32 = 0x2000_0000;
+    const CODE: u32 = FLASH + 0x100;
+
+    fn put_half(image: &mut [u8], off: u32, half: u16) {
+        let off = off as usize;
+        image[off..off + 2].copy_from_slice(&half.to_le_bytes());
+    }
+
+    // The shape of CanoKey's flash routine: an IT block whose only executed
+    // slot is a RAM store, then a branch that ends the translation block, then
+    // plain instructions that must all run.
+    fn image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x200];
+        image[0..4].copy_from_slice(&(SRAM + 0x2000).to_le_bytes());
+        image[4..8].copy_from_slice(&(CODE | 1).to_le_bytes());
+        let code: [u16; 11] = [
+            0x2000, // movs r0, #0        Z = 1
+            0xBF17, // itett ne
+            0x2101, // movne r1, #1       skipped
+            0x7020, // strbeq r0, [r4]    runs: RAM store
+            0x2202, // movne r2, #2       skipped
+            0x2303, // movne r3, #3       skipped
+            0xE000, // b.n +4             ends the translation block
+            0xBF00, // nop
+            0x2505, // movs r5, #5
+            0x2606, // movs r6, #6
+            0xBE00, // bkpt
+        ];
+        for (i, half) in code.iter().enumerate() {
+            put_half(&mut image, 0x100 + 2 * i as u32, *half);
+        }
+        image
+    }
+
+    fn boot() -> Campaign {
+        let cfg = parse_config(
+            serde_yaml::from_str(
+                r#"
+name: stale-itstate
+arch: cortex-m
+chip: stm32f103
+chip_config:
+  flash_kb: 16
+  sram_kb: 8
+run:
+  execution: block
+  timeout_ms: 2000
+  max_instructions: 1000
+  halt_on_bkpt: true
+"#,
+            )
+            .unwrap(),
+        )
+        .expect("yaml");
+        // Without per-store dirty tracking, as Jig Pro boots: that hook clears
+        // the stale bits itself and would hide the bug.
+        Campaign::boot_with_dirty(&cfg, &image(), false).expect("boot")
+    }
+
+    extern "C" fn each_instruction(_: *mut c_void, _: u64, _: u32, _: *mut c_void) {}
+
+    extern "C" fn watch_only(_: *mut c_void, _: i32, _: u64, _: i32, _: i64, _: *mut c_void) {}
+
+    extern "C" fn watch_and_clear(uc: *mut c_void, _: i32, _: u64, _: i32, _: i64, _: *mut c_void) {
+        unsafe { clear_stale_itstate(uc) };
+    }
+
+    /// Run the routine with an extra write hook, as Jig Pro's boot observer
+    /// adds one, and return r5 and r6.
+    fn run_with_write_hook(cb: *mut c_void) -> (u64, u64) {
+        let mut campaign = boot();
+        let mut hh = 0u64;
+        check(
+            unsafe {
+                unicorn_ffi::uc_hook_add(
+                    campaign.uc,
+                    &mut hh,
+                    unicorn_ffi::UC_HOOK_MEM_WRITE,
+                    cb,
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                )
+            },
+            "write hook",
+        )
+        .expect("hook");
+        let mut hc = 0u64;
+        check(
+            unsafe {
+                unicorn_ffi::uc_hook_add(
+                    campaign.uc,
+                    &mut hc,
+                    unicorn_ffi::UC_HOOK_CODE,
+                    each_instruction as *const () as *mut c_void,
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                )
+            },
+            "code hook",
+        )
+        .expect("hook");
+        write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_R0 + 4, u64::from(SRAM + 0x100)).expect("r4");
+        write_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_PC, u64::from(CODE)).expect("pc");
+        let stop = campaign.execute(64, 1000, None, false).expect("execute");
+        assert_eq!(stop.detail, "bkpt", "{stop:?}");
+        (
+            read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_R0 + 5).unwrap(),
+            read_reg(campaign.uc, unicorn_ffi::UC_ARM_REG_R0 + 6).unwrap(),
+        )
+    }
+
+    /// Unicorn issue #2309: a hook on the store inside the IT block leaves
+    /// that block's condition bits in the CPU, so the instructions after the
+    /// branch start predicated and are silently skipped. This shows the
+    /// fixture really triggers it; drop it if Unicorn fixes the bug.
+    #[test]
+    fn a_foreign_write_hook_alone_skips_instructions_after_an_it_block() {
+        let (r5, r6) = run_with_write_hook(watch_only as *const () as *mut c_void);
+        assert!(r5 != 5 || r6 != 6, "Unicorn no longer leaves stale IT bits: r5={r5} r6={r6}");
+    }
+
+    #[test]
+    fn clearing_stale_itstate_in_the_hook_runs_every_instruction() {
+        let (r5, r6) = run_with_write_hook(watch_and_clear as *const () as *mut c_void);
+        assert_eq!((r5, r6), (5, 6));
     }
 }
