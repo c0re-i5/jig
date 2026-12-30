@@ -1808,6 +1808,7 @@ impl Campaign {
                 tc_line: state.tc_line,
                 quiet: state.quiet,
                 nctrl: state.nctrl,
+                rx_flags: 0,
             };
             state.armed = 0;
             if !self.eng.load_usart(index, &state, ctrl, tx, input) {
@@ -3937,6 +3938,7 @@ fn usart_zero() -> JigUsartState {
         tc_line: 0,
         quiet: 1,
         nctrl: 0,
+        rx_flags: 0,
     }
 }
 

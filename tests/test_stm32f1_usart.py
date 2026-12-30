@@ -107,3 +107,47 @@ def test_one_byte_per_irq_drains_a_queued_burst(chip: str):
     assert got == _BURST
     assert bytes(usart.rx) == b""
     assert machine.read_mmio(USART1 + SR, 4) & RXNE == 0
+
+
+IDLE = 1 << 4
+
+
+def test_usart_idle_sets_when_rx_drains_survives_a_snapshot_and_clears_like_hardware():
+    machine = _machine()
+    usart = machine.peripheral("usart1")
+    # UE | TE | RE | IDLEIE | RXNEIE
+    machine.write_mmio(USART1 + 0x0C, (1 << 13) | (1 << 3) | (1 << 2) | IDLE | RXNE, 4)
+    usart.queue_rx(b"ab")
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE == 0
+    assert machine.read_mmio(USART1 + DR, 4) == ord("a")
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE == 0, "bytes still waiting"
+    assert machine.read_mmio(USART1 + DR, 4) == ord("b")
+    snap = machine.snapshot()
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE, "IDLE once the line goes quiet"
+    armed = machine.snapshot()
+
+    machine.restore(snap)
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE, "restore keeps IDLE"
+    machine.restore(armed)
+    machine.read_mmio(USART1 + DR, 4)
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE == 0, "SR then DR clears IDLE, across a restore"
+    machine.read_mmio(USART1 + DR, 4)
+    assert machine.read_mmio(USART1 + SR, 4) & IDLE == 0, "IDLE sets once per burst"
+
+
+def test_usart_idleie_raises_the_rx_interrupt_once_per_burst():
+    machine = _machine()
+    usart = machine.peripheral("usart1")
+    raised: list[int] = []
+    usart._inject = raised.append
+    usart.write(0x0C, 4, (1 << 13) | (1 << 2) | IDLE)
+    usart.rx.extend(b"xy")
+    usart.read(DR, 4)
+    assert raised == []
+    usart.read(DR, 4)
+    assert raised == [_IRQ_USART1]
+    usart.read(SR, 4)
+    usart.read(DR, 4)
+    assert raised == [_IRQ_USART1]
+    state = usart.snapshot_state()
+    assert state["idle"] is False and state["rtof"] is False

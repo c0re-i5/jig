@@ -257,6 +257,11 @@ struct Usart {
     ie_clear_off: i32,
     /// V2 `ISR.RTOF`. Cleared by `ICR.RTOCF`.
     rtof: bool,
+    /// STM32 `IDLE`: the line went quiet after received data. Cleared by a
+    /// status read followed by a data read (v1) or by `ICR.IDLECF` (v2).
+    idle: bool,
+    /// The status read that arms the v1 `IDLE` clear has happened.
+    idle_seen: bool,
 }
 
 /// STM32 hardware semaphore block: 32 locks, 1-step `RLR` and 2-step `R`.
@@ -1519,6 +1524,8 @@ impl Engine {
             ie_set_off: -1,
             ie_clear_off: -1,
             rtof: false,
+            idle: false,
+            idle_seen: false,
         }));
         self.uart_index.push(index);
         self.refresh_clock_live();
@@ -3269,6 +3276,9 @@ impl Engine {
         uart.txe_line = state.txe_line != 0;
         uart.tc_line = state.tc_line != 0;
         uart.quiet = state.quiet != 0;
+        uart.rtof = state.rx_flags & 1 != 0;
+        uart.idle = state.rx_flags & 2 != 0;
+        uart.idle_seen = state.rx_flags & 4 != 0;
         uart.controls = ctrl.iter().map(|cell| (cell.off, cell.val)).collect();
         uart.tx = tx.to_vec();
         uart.rx = rx.to_vec();
@@ -3298,6 +3308,7 @@ impl Engine {
         state.tc_line = uart.tc_line as u32;
         state.quiet = uart.quiet as u32;
         state.nctrl = uart.controls.len() as u32;
+        state.rx_flags = uart.rtof as u32 | (uart.idle as u32) << 1 | (uart.idle_seen as u32) << 2;
         true
     }
 
@@ -8223,6 +8234,15 @@ impl Engine {
             if shrunk {
                 self.pending_uart_note = Some(index as u32);
             }
+            let drained = match &mut self.devs[index] {
+                Dev::Usart(uart) if offset == data_off && before > 0 && uart.rx.is_empty() => {
+                    Some(uart.latch_idle())
+                }
+                _ => None,
+            };
+            if let Some(Some(irq)) = drained {
+                self.pend_irq(irq);
+            }
         }
         match self.devs.get(index) {
             Some(Dev::Usart(_)) => self.refresh_uart_live(),
@@ -8929,7 +8949,7 @@ impl Engine {
                 dma.busy = false;
                 dma.finish_en(channel, ccr | 1);
                 if total_moved > 0 {
-                    self.latch_uart_rtof(uart_index);
+                    self.rx_went_quiet(uart_index);
                 }
                 return Effect::Done;
             }
@@ -8999,6 +9019,15 @@ impl Engine {
                 if circular && !drained {
                     continue;
                 }
+                if drained {
+                    let idle = match self.devs.get_mut(uart_index) {
+                        Some(Dev::Usart(uart)) => uart.latch_idle(),
+                        _ => None,
+                    };
+                    if let Some(irq) = idle {
+                        self.pend_irq(irq);
+                    }
+                }
                 if let Dev::Dma(dma) = &mut self.devs[index] {
                     dma.busy = false;
                 }
@@ -9012,10 +9041,23 @@ impl Engine {
                 dma.finish_en(channel, ccr | 1);
             }
             if moved > 0 && drained {
-                self.latch_uart_rtof(uart_index);
+                self.rx_went_quiet(uart_index);
             }
             return Effect::Done;
         }
+    }
+
+    /// DMA drained the receiver: the line is idle, and on v2 the receiver
+    /// timeout runs out.
+    fn rx_went_quiet(&mut self, uart_index: usize) {
+        let idle = match self.devs.get_mut(uart_index) {
+            Some(Dev::Usart(uart)) => uart.latch_idle(),
+            _ => return,
+        };
+        if let Some(irq) = idle {
+            self.pend_irq(irq);
+        }
+        self.latch_uart_rtof(uart_index);
     }
 
     fn latch_uart_rtof(&mut self, uart_index: usize) {
@@ -10207,6 +10249,11 @@ impl Usart {
             if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
                 self.rx_reads = self.rx_reads.saturating_add(1);
             }
+            // v1 clears IDLE with a status read followed by this data read.
+            if self.idle && self.idle_seen && !self.v2() {
+                self.idle = false;
+                self.idle_seen = false;
+            }
             if self.rx.is_empty() { return Some(0); }
             let byte = self.rx.remove(0) as u32;
             if self.rx.is_empty() || self.rx_level { self.armed = false; }
@@ -10218,6 +10265,9 @@ impl Usart {
         if offset == self.status_off {
             if self.rx_on != 0 && self.cr1() & self.rx_on == self.rx_on {
                 self.rx_polls = self.rx_polls.saturating_add(1);
+            }
+            if self.idle {
+                self.idle_seen = true;
             }
             return Some(self.status_flags() & mask(size));
         }
@@ -10253,6 +10303,10 @@ impl Usart {
         if self.v2() && offset == 0x20 {
             if value & (1 << 11) != 0 {
                 self.rtof = false;
+            }
+            if value & (1 << 4) != 0 {
+                self.idle = false;
+                self.idle_seen = false;
             }
             if let Some(index) = self.control_index(offset, size) {
                 let base = self.controls[index].0;
@@ -10302,6 +10356,7 @@ impl Usart {
         };
         if !self.rx.is_empty() { flags |= self.rx_ready; }
         if self.rtof { flags |= 1 << 11; }
+        if self.idle { flags |= 1 << 4; }
         // v2 USART/UART/LPUART keep ISR at +0x1C and CR1 at +0x00. TEACK and
         // REACK follow UE together with TE or RE, matching RM0351.
         if self.v2() {
@@ -10337,6 +10392,22 @@ impl Usart {
 
     fn v2(&self) -> bool {
         self.status_off == 0x1C && self.cr1_off == 0
+    }
+
+    /// STM32 USART layouts: v1 has SR at +0x00 and CR1 at +0x0C.
+    fn stm32(&self) -> bool {
+        self.v2() || (self.status_off == 0 && self.cr1_off == 0x0C)
+    }
+
+    /// The receive line went quiet after data arrived: `IDLE` sets once per
+    /// burst. Returns the RX IRQ when `IDLEIE` is on.
+    fn latch_idle(&mut self) -> Option<i32> {
+        if !self.stm32() || self.idle {
+            return None;
+        }
+        self.idle = true;
+        self.idle_seen = false;
+        (self.cr1() & (1 << 4) != 0 && self.rx_irq >= 0).then_some(self.rx_irq)
     }
 
     fn cr2(&self) -> u32 {
@@ -12508,6 +12579,7 @@ mod tests {
                 tc_line: 0,
                 quiet: 1,
                 nctrl: 1,
+                rx_flags: 0,
             },
             &[JigCell { off: 0, val: 0 }],
             &[],
@@ -12542,6 +12614,7 @@ mod tests {
                 tc_line: 0,
                 quiet: 1,
                 nctrl: 1,
+                rx_flags: 0,
             },
             &[JigCell { off: 0, val: 0x2C00_0000 }],
             &[0x4B],
@@ -13156,9 +13229,75 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: controls.len() as u32,
+            rx_flags: 0,
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         eng
+    }
+
+    fn usart_with_rx(mut eng: Engine, rx: &[u8], cr1_off: u32, cr1: u32) -> Engine {
+        let mut state = JigUsartState::default();
+        assert!(eng.store_usart(0, &mut state));
+        let nctrl = eng.usart_ctrls(0, std::ptr::null_mut(), 0).max(0) as usize;
+        let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+        eng.usart_ctrls(0, ctrl.as_mut_ptr(), nctrl as u32);
+        for cell in &mut ctrl {
+            if cell.off == cr1_off {
+                cell.val = cr1;
+            }
+        }
+        assert!(eng.load_usart(0, &state, &ctrl, &[], rx));
+        eng
+    }
+
+    #[test]
+    fn usart_idle_sets_when_rx_drains_and_clears_like_hardware() {
+        let base = 0x4001_3800u32;
+        // v1: UE|RE|IDLEIE|RXNEIE.
+        let mut eng = usart_with_rx(f1_usart(base), b"ab", 0x0C, (1 << 13) | (1 << 2) | (1 << 4) | (1 << 5));
+        assert_eq!(eng.on_mmio_read(base, 4).unwrap() & (1 << 4), 0, "no IDLE before the burst ends");
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(b'a' as u32));
+        assert_eq!(eng.on_mmio_read(base, 4).unwrap() & (1 << 4), 0, "bytes still waiting");
+        eng.ext_pending[37] = 0;
+        assert_eq!(eng.on_mmio_read(base + 4, 4), Some(b'b' as u32));
+        assert_eq!(eng.ext_pending[37], 1, "IDLEIE raises the USART interrupt");
+
+        // A snapshot keeps IDLE and the armed clear.
+        let mut state = JigUsartState::default();
+        assert!(eng.store_usart(0, &mut state));
+        assert_eq!(state.rx_flags & 0b110, 0b010);
+        let sr = eng.on_mmio_read(base, 4).unwrap();
+        assert_ne!(sr & (1 << 4), 0, "IDLE after the line goes quiet");
+        assert!(eng.store_usart(0, &mut state));
+        assert_eq!(state.rx_flags & 0b110, 0b110, "status read arms the clear");
+        let nctrl = eng.usart_ctrls(0, std::ptr::null_mut(), 0).max(0) as usize;
+        let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+        eng.usart_ctrls(0, ctrl.as_mut_ptr(), nctrl as u32);
+        let mut restored = f1_usart(base);
+        assert!(restored.load_usart(0, &state, &ctrl, &[], &[]));
+        assert_ne!(restored.on_mmio_read(base, 4).unwrap() & (1 << 4), 0, "restore keeps IDLE");
+        restored.on_mmio_read(base + 4, 4);
+        assert_eq!(restored.on_mmio_read(base, 4).unwrap() & (1 << 4), 0, "SR then DR clears IDLE");
+
+        // v2: IDLE stays until ICR.IDLECF, and RTOF survives a snapshot.
+        let v2 = 0x4000_4C00u32;
+        let mut eng = v2_usart(v2);
+        assert!(eng.tune_usart_rx_data(0, 0x24));
+        let mut eng = usart_with_rx(eng, b"z", 0, 0x5);
+        eng.on_mmio_read(v2 + 0x24, 4);
+        assert_ne!(eng.on_mmio_read(v2 + 0x1C, 4).unwrap() & (1 << 4), 0);
+        eng.on_mmio_read(v2 + 0x24, 4);
+        assert_ne!(eng.on_mmio_read(v2 + 0x1C, 4).unwrap() & (1 << 4), 0, "v2 data reads do not clear IDLE");
+        eng.on_mmio_write(v2 + 0x20, 4, 1 << 4);
+        assert_eq!(eng.on_mmio_read(v2 + 0x1C, 4).unwrap() & (1 << 4), 0, "IDLECF clears IDLE");
+        let mut state = JigUsartState::default();
+        assert!(eng.store_usart(0, &mut state));
+        state.rx_flags = 1;
+        let nctrl = eng.usart_ctrls(0, std::ptr::null_mut(), 0).max(0) as usize;
+        let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];
+        eng.usart_ctrls(0, ctrl.as_mut_ptr(), nctrl as u32);
+        assert!(eng.load_usart(0, &state, &ctrl, &[], &[]));
+        assert_ne!(eng.on_mmio_read(v2 + 0x1C, 4).unwrap() & (1 << 11), 0, "restore keeps RTOF");
     }
 
     fn v2_usart(base: u32) -> Engine {
@@ -13196,6 +13335,7 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: controls.len() as u32,
+            rx_flags: 0,
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         eng
@@ -13236,6 +13376,7 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: controls.len() as u32,
+            rx_flags: 0,
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         assert!(eng.set_usart_sercom(index));
@@ -13324,6 +13465,7 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: 0,
+            rx_flags: 0,
         };
         assert!(eng.store_usart(index, &mut state));
         let nctrl = eng.usart_ctrls(index, std::ptr::null_mut(), 0).max(0) as usize;
@@ -15634,6 +15776,7 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: controls.len() as u32,
+            rx_flags: 0,
         };
         assert!(eng.load_usart(index as u32, &state, &controls, &[], &[]));
         assert!(eng.tune_usart_ie(index, 0x08, 0x0C));
@@ -16456,6 +16599,7 @@ mod tests {
             tc_line: 0,
             quiet: 0,
             nctrl: 0,
+            rx_flags: 0,
         };
         let nctrl = eng.usart_ctrls(0, std::ptr::null_mut(), 0).max(0) as usize;
         let mut ctrl = vec![JigCell { off: 0, val: 0 }; nctrl];

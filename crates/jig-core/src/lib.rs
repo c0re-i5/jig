@@ -188,7 +188,7 @@ pub struct JigUsartInfo {
 }
 
 #[repr(C)]
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct JigUsartState {
     pub tx_dropped: u32,
     pub armed: u32,
@@ -199,6 +199,9 @@ pub struct JigUsartState {
     pub tc_line: u32,
     pub quiet: u32,
     pub nctrl: u32,
+    /// Receive status latches: bit 0 `RTOF`, bit 1 `IDLE`, bit 2 the status
+    /// read that arms the v1 `IDLE` clear.
+    pub rx_flags: u32,
 }
 
 #[repr(C)]
