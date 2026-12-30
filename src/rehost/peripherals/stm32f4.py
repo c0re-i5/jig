@@ -1456,13 +1456,22 @@ class I2c(RegFile):
 class Adc(RegFile):
     """ADC1/2/3 in one window. SWSTART raises EOC. DR reads the channel sample.
 
+    JSWSTART raises JEOC and JSTRT, which stay set until software clears
+    them. JDR1..JDR4 read the samples of the channels JSQR names.
+
     The sample defaults to mid-scale so a temperature manager does not see
     an open or shorted thermistor. ``channels`` overrides a channel number.
     """
 
     config_keys = RegFile.config_keys | {"channels", "default_sample"}
-    register_names: ClassVar[dict[int, str]] = {0x00: "SR", 0x04: "CR1", 0x08: "CR2", 0x4C: "DR"}
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {1: "EOC", 4: "STRT"}, 0x08: {0: "ADON", 30: "SWSTART"}}
+    register_names: ClassVar[dict[int, str]] = {
+        0x00: "SR", 0x04: "CR1", 0x08: "CR2", 0x38: "JSQR",
+        0x3C: "JDR1", 0x40: "JDR2", 0x44: "JDR3", 0x48: "JDR4", 0x4C: "DR",
+    }
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x00: {1: "EOC", 2: "JEOC", 3: "JSTRT", 4: "STRT"},
+        0x08: {0: "ADON", 22: "JSWSTART", 30: "SWSTART"},
+    }
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1478,8 +1487,9 @@ class Adc(RegFile):
             self.channels[channel] = parse_u32(sample, what=f"{self.name} sample") & 0xFFF
         self._eoc = [False, False, False]
         self._sample = [self.default_sample, self.default_sample, self.default_sample]
-        for offset in (0x00, 0x08, 0x4C, 0x100, 0x108, 0x14C, 0x200, 0x208, 0x24C):
-            self._modeled.add(offset)
+        for bank in range(3):
+            for local in (0x00, 0x08, 0x3C, 0x40, 0x44, 0x48, 0x4C):
+                self._modeled.add(bank * 0x100 + local)
 
     def transform_read(self, offset: int, stored: int) -> int:
         bank, local = self._bank(offset)
@@ -1490,6 +1500,16 @@ class Adc(RegFile):
             if self._eoc[bank]:
                 value |= 1 << 1
             return value
+        if 0x3C <= local <= 0x48:
+            # With JL + 1 conversions the sequence occupies the last ranks
+            # of JSQR, so JDR1 holds the first of them.
+            jsqr = self.cells.get(bank * 0x100 + 0x38, 0)
+            length = (jsqr >> 20) & 3
+            rank = (local - 0x3C) // 4
+            if rank > length:
+                return 0
+            channel = (jsqr >> (5 * (3 - length + rank))) & 0x1F
+            return self.channels.get(channel, self.default_sample) & 0xFFF
         if local == 0x4C:
             self._eoc[bank] = False
             return self._sample[bank] & 0xFFF
@@ -1501,11 +1521,17 @@ class Adc(RegFile):
         bank, local = self._bank(offset)
         if bank is None:
             return new
-        if local == 0x08 and (new & (1 << 30)):
-            self._eoc[bank] = True
-            channel = self.cells.get(self._sqr3(bank), 0) & 0x1F
-            self._sample[bank] = self.channels.get(channel, self.default_sample)
-            return new & ~(1 << 30)
+        if local == 0x08 and (new & ((1 << 30) | (1 << 22))):
+            if new & (1 << 30):
+                self._eoc[bank] = True
+                channel = self.cells.get(self._sqr3(bank), 0) & 0x1F
+                self._sample[bank] = self.channels.get(channel, self.default_sample)
+            if new & (1 << 22):
+                # An injected conversion completes at once. JEOC and JSTRT
+                # stay set in SR until software clears them.
+                sr = bank * 0x100
+                self.cells[sr] = self.cells.get(sr, 0) | (1 << 2) | (1 << 3)
+            return new & ~((1 << 30) | (1 << 22))
         if local == 0x00:
             return old & new
         return new

@@ -440,6 +440,20 @@ def test_gap16_adc_swstart_raises_eoc_and_dr_returns_the_board_sample():
     assert adc.default_sample == 2048, "no sample named means mid-scale, not an open or shorted sensor"
 
 
+def test_gap16_adc_jswstart_raises_jeoc_and_jdr_returns_the_injected_channel():
+    machine = _board(devices=[{"name": "hotend", "kind": "adc", "peripheral": "adc", "channel": 12, "value": 3000}])
+    _wr(machine, ADC + 0x38, 12 << 15)  # JSQR, JL = 0, the one conversion is JSQ4 = channel 12
+    _wr(machine, ADC + 8, 1)  # ADON
+    assert not _rd(machine, ADC) & (1 << 2)
+    _wr(machine, ADC + 8, (1 << 22) | 1)  # JSWSTART
+    assert not _rd(machine, ADC + 8) & (1 << 22), "JSWSTART clears when the conversion starts"
+    assert _rd(machine, ADC) & (1 << 2), "JEOC"
+    assert _rd(machine, ADC + 0x3C) == 3000
+    assert _rd(machine, ADC) & (1 << 2), "reading JDR1 leaves JEOC set"
+    _wr(machine, ADC, ~(1 << 2) & 0xFFFFFFFF)
+    assert not _rd(machine, ADC) & (1 << 2), "software clears JEOC"
+
+
 # --- Row 17 to 19: external parts behind SPI, I2C and SDIO --------------------------------------
 
 

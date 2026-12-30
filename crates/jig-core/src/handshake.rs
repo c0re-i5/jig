@@ -34,7 +34,10 @@ const I2C_BUSY: u32 = 1 << 1;
 const I2C_TRA: u32 = 1 << 2;
 
 const ADC_EOC: u32 = 1 << 1;
+const ADC_JEOC: u32 = 1 << 2;
+const ADC_JSTRT: u32 = 1 << 3;
 const ADC_SWSTART: u32 = 1 << 30;
+const ADC_JSWSTART: u32 = 1 << 22;
 /// EOC and STRT are not stored in SR. EOC comes from the conversion flag.
 const ADC_SR_STATUS: u32 = (1 << 1) | (1 << 4);
 
@@ -291,7 +294,7 @@ impl Handshake {
         match &self.body {
             Body::Spi(_) => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
             Body::I2c(_) => matches!(word, 0x00 | 0x04 | 0x10 | 0x14 | 0x18),
-            Body::Adc(_) => word < 0x300 && matches!(word % 0x100, 0x00 | 0x08 | 0x4C),
+            Body::Adc(_) => word < 0x300 && matches!(word % 0x100, 0x00 | 0x08 | 0x3C | 0x40 | 0x44 | 0x48 | 0x4C),
         }
     }
 
@@ -302,7 +305,7 @@ impl Handshake {
         let shown = match &mut self.body {
             Body::Spi(spi) => spi_read(&self.cells, spi, word, stored),
             Body::I2c(i2c) => i2c_read(i2c, word, stored, cr1, self.feed.as_mut()),
-            Body::Adc(adc) => adc_read(adc, word, stored),
+            Body::Adc(adc) => adc_read(&self.cells, adc, word, stored),
         };
         Some(extract(shown, offset, size, word))
     }
@@ -323,7 +326,7 @@ impl Handshake {
         let stored = match &mut self.body {
             Body::Spi(spi) => spi_write(spi, word, new, self.feed.as_mut()),
             Body::I2c(i2c) => i2c_write(i2c, word, old, new),
-            Body::Adc(adc) => adc_write(&self.cells, adc, word, old, new),
+            Body::Adc(adc) => adc_write(&mut self.cells, adc, word, old, new),
         };
         self.cells.insert(word, stored);
         true
@@ -743,10 +746,22 @@ fn adc_bank(offset: u32) -> Option<(usize, u32)> {
     Some(((offset / 0x100) as usize, offset % 0x100))
 }
 
-fn adc_read(adc: &mut AdcBody, word: u32, stored: u32) -> u32 {
+fn adc_read(cells: &BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, stored: u32) -> u32 {
     let Some((bank, local)) = adc_bank(word) else {
         return stored;
     };
+    if (0x3C..=0x48).contains(&local) {
+        // JDR1..JDR4. With JL + 1 conversions the sequence occupies the
+        // last ranks of JSQR, so JDR1 holds the first of them.
+        let jsqr = cells.get(&(bank as u32 * 0x100 + 0x38)).copied().unwrap_or(0);
+        let length = (jsqr >> 20) & 3;
+        let rank = (local - 0x3C) / 4;
+        if rank > length {
+            return 0;
+        }
+        let channel = (jsqr >> (5 * (3 - length + rank))) & 0x1F;
+        return adc_sample(adc, channel);
+    }
     if local == 0x00 {
         let mut value = stored & !ADC_SR_STATUS;
         if adc.eoc[bank] {
@@ -764,24 +779,28 @@ fn adc_read(adc: &mut AdcBody, word: u32, stored: u32) -> u32 {
     stored
 }
 
-fn adc_write(cells: &BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, old: u32, new: u32) -> u32 {
+fn adc_sample(adc: &AdcBody, channel: u32) -> u32 {
+    adc.channels.get(&channel).copied().unwrap_or(adc.default_sample) & 0xFFF
+}
+
+fn adc_write(cells: &mut BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, old: u32, new: u32) -> u32 {
     let Some((bank, local)) = adc_bank(word) else {
         return new;
     };
-    if local == 0x08 && new & ADC_SWSTART != 0 {
-        adc.eoc[bank] = true;
-        let channel = cells
-            .get(&(bank as u32 * 0x100 + 0x34))
-            .copied()
-            .unwrap_or(0)
-            & 0x1F;
-        adc.sample[bank] = adc
-            .channels
-            .get(&channel)
-            .copied()
-            .unwrap_or(adc.default_sample)
-            & 0xFFF;
-        return new & !ADC_SWSTART;
+    if local == 0x08 && new & (ADC_SWSTART | ADC_JSWSTART) != 0 {
+        if new & ADC_SWSTART != 0 {
+            adc.eoc[bank] = true;
+            let channel = cells.get(&(bank as u32 * 0x100 + 0x34)).copied().unwrap_or(0) & 0x1F;
+            adc.sample[bank] = adc_sample(adc, channel);
+        }
+        if new & ADC_JSWSTART != 0 {
+            // An injected conversion completes at once. JEOC and JSTRT stay
+            // set in SR until software clears them.
+            let sr = bank as u32 * 0x100;
+            let value = cells.get(&sr).copied().unwrap_or(0) | ADC_JEOC | ADC_JSTRT;
+            cells.insert(sr, value);
+        }
+        return new & !(ADC_SWSTART | ADC_JSWSTART);
     }
     if local == 0x00 {
         return old & new;
@@ -870,6 +889,23 @@ fn insert(word: u32, offset: u32, size: u32, word_off: u32, value: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adc_jswstart_raises_jeoc_and_jdr_returns_the_injected_channel() {
+        let mut adc = Handshake::adc(0x4001_2000, 0x400, 2048, &[(4, 3000), (9, 100)]);
+        // JL = 1: two conversions in JSQ3 and JSQ4.
+        assert!(adc.write(0x38, 4, (1 << 20) | (4 << 10) | (9 << 15)));
+        assert_eq!(adc.read(0x00, 4).unwrap() & ADC_JEOC, 0);
+        assert!(adc.write(0x08, 4, ADC_JSWSTART | 1));
+        assert_eq!(adc.read(0x08, 4).unwrap() & ADC_JSWSTART, 0);
+        assert_ne!(adc.read(0x00, 4).unwrap() & ADC_JEOC, 0);
+        assert_eq!(adc.read(0x3C, 4), Some(3000));
+        assert_eq!(adc.read(0x40, 4), Some(100));
+        assert_eq!(adc.read(0x44, 4), Some(0));
+        assert_ne!(adc.read(0x00, 4).unwrap() & ADC_JEOC, 0, "reading JDR leaves JEOC set");
+        assert!(adc.write(0x00, 4, !ADC_JEOC));
+        assert_eq!(adc.read(0x00, 4).unwrap() & ADC_JEOC, 0, "software clears JEOC");
+    }
 
     const I2C_PE: u32 = 1;
     const I2C_START: u32 = 1 << 8;
