@@ -97,6 +97,10 @@ struct I2cBody {
     reading: bool,
     rx_full: bool,
     shift_full: bool,
+    /// Whether a second byte follows is decided when firmware first looks at
+    /// the received byte, so ACK set just after ADDR clears still counts: the
+    /// hardware samples ACK at the end of the byte, not at the address.
+    shift_pending: bool,
     rx_byte: u8,
     /// Last 7-bit address on the bus. Used only while a fuzz feed is armed.
     addr: u8,
@@ -222,6 +226,7 @@ impl Handshake {
                 reading: false,
                 rx_full: false,
                 shift_full: false,
+                shift_pending: false,
                 rx_byte: 0xFF,
                 addr: 0,
             }),
@@ -606,6 +611,9 @@ fn i2c_read(
     cr1: u32,
     mut feed: Option<&mut BusFeed>,
 ) -> u32 {
+    if (word == 0x14 || word == 0x10) && i2c.shift_pending {
+        i2c_decide_shift(i2c, cr1);
+    }
     if word == 0x14 {
         i2c.sr1_read = true;
         let mut value = i2c.sr1 | I2C_TXE;
@@ -624,7 +632,7 @@ fn i2c_read(
             i2c.sr1_read = false;
             // Reception starts after ADDR is cleared, once ACK/POS are programmed.
             if armed && i2c.reading && i2c.master {
-                i2c_rx_start(i2c, cr1, feed.as_deref());
+                i2c_rx_start(i2c, feed.as_deref());
             }
         }
         let mut value = 0;
@@ -666,14 +674,22 @@ fn i2c_read(
     stored
 }
 
-fn i2c_rx_start(i2c: &mut I2cBody, cr1: u32, feed: Option<&BusFeed>) {
+fn i2c_rx_start(i2c: &mut I2cBody, feed: Option<&BusFeed>) {
     i2c.rx_byte = match feed {
         Some(feed) if feed.matches(i2c.addr) => feed.peek(),
         _ => 0xFF,
     };
     i2c.rx_full = true;
-    // ACK, or POS with ACK cleared, clocks a second byte into the shifter (BTF).
-    i2c.shift_full = cr1 & (I2C_ACK | I2C_POS) != 0;
+    i2c.shift_full = false;
+    i2c.shift_pending = true;
+}
+
+/// ACK, or POS with ACK cleared, clocks a second byte into the shifter (BTF).
+fn i2c_decide_shift(i2c: &mut I2cBody, cr1: u32) {
+    i2c.shift_pending = false;
+    if i2c.reading && i2c.rx_full {
+        i2c.shift_full = cr1 & (I2C_ACK | I2C_POS) != 0;
+    }
 }
 
 fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
@@ -697,6 +713,7 @@ fn i2c_write(i2c: &mut I2cBody, word: u32, old: u32, new: u32) -> u32 {
             i2c.reading = false;
             i2c.rx_full = false;
             i2c.shift_full = false;
+            i2c.shift_pending = false;
         }
         return new & !(I2C_START | I2C_STOP);
     }
@@ -732,6 +749,7 @@ fn i2c_address(i2c: &mut I2cBody, byte: u8) {
     i2c.tra = !read;
     i2c.rx_full = false;
     i2c.shift_full = false;
+    i2c.shift_pending = false;
     if acked {
         i2c.sr1 = (i2c.sr1 | I2C_ADDR) & !I2C_AF;
     } else {
@@ -816,7 +834,9 @@ fn i2c_state(i2c: &I2cBody) -> JigI2cState {
         sr1_read: u32::from(i2c.sr1_read),
         expect_address: u32::from(i2c.expect_address),
         reading: u32::from(i2c.reading),
-        rx_full: u32::from(i2c.rx_full) | (u32::from(i2c.shift_full) << 1),
+        rx_full: u32::from(i2c.rx_full)
+            | (u32::from(i2c.shift_full) << 1)
+            | (u32::from(i2c.shift_pending) << 2),
         rx_byte: u32::from(i2c.rx_byte),
     }
 }
@@ -830,6 +850,7 @@ fn load_i2c(i2c: &mut I2cBody, state: &JigI2cState) {
     i2c.reading = state.reading != 0;
     i2c.rx_full = state.rx_full & 1 != 0;
     i2c.shift_full = state.rx_full & 2 != 0;
+    i2c.shift_pending = state.rx_full & 4 != 0;
     i2c.rx_byte = (state.rx_byte & 0xFF) as u8;
 }
 

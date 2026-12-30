@@ -64,8 +64,10 @@ def test_transmitter_address_btf_and_stop_follow_the_hal_sequence():
     rd(SR1)
     rd(SR2)  # clears ADDR
     assert not rd(SR1) & ADDR
-    assert rd(SR1) & (TXE | BTF) == TXE | BTF
-    assert tick() == [EV]  # BTF / TXE: send the word address
+    # EV8_1 (RM0090): TXE with DR and the shifter empty, but no BTF until a
+    # data byte has gone out. ITBUFEN raises the event on TXE.
+    assert rd(SR1) & (TXE | BTF) == TXE
+    assert tick() == [EV]  # TXE: send the word address
     wr(DR, 0x00)
     wr(DR, 0x10)
     wr(DR, 0x5A)

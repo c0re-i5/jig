@@ -917,3 +917,54 @@ def test_parity_tim_center_aligned_turns_at_arr_and_flags_compare_by_mode():
     assert not tim.read(0x10, 4) & 2, "CC1 matched counting up, CMS=01 ignores it"
     tim.on_instructions(1, 4)
     assert tim.read(0x24, 4) == 3 and tim.read(0x10, 4) & 2, "CC1 matches counting down"
+
+
+def _i2c(**config):
+    from rehost.peripherals.stm32f4 import I2c
+
+    i2c = I2c(name="i2c1", base=0x40005400, size=0x400, config=config)
+    i2c.write(0x00, 4, 1)  # PE
+    return i2c
+
+
+def _i2c_address(i2c, addr8: int) -> int:
+    i2c.write(0x00, 4, i2c.read(0x00, 4) | (1 << 8))  # START
+    assert i2c.read(0x14, 4) & 1
+    i2c.write(0x10, 4, addr8)
+    sr1 = i2c.read(0x14, 4)
+    i2c.read(0x18, 4)  # SR1 then SR2 clears ADDR
+    return sr1
+
+
+def test_parity_i2c_master_tx_has_no_btf_until_a_byte_goes_out():
+    i2c = _i2c(ack_addresses=[0x3C])
+    assert _i2c_address(i2c, 0x78) & 2
+    assert not i2c.read(0x14, 4) & 4, "no BTF before the first data byte (RM0090 EV8_1)"
+    i2c.write(0x10, 4, 0x00)
+    assert i2c.read(0x14, 4) & 4, "BTF once the byte went out"
+
+
+def test_parity_i2c_master_rx_without_a_slave_model_reads_the_idle_bus():
+    i2c = _i2c(ack_addresses=[0x3C])
+    i2c.write(0x00, 4, 1 | (1 << 11))  # PE | POS: two-byte read
+    assert _i2c_address(i2c, 0x79) & 2
+    sr1 = i2c.read(0x14, 4)
+    assert sr1 & (1 << 6) and sr1 & 4, "RXNE and BTF without a slave model"
+    i2c.write(0x00, 4, 1 | (1 << 11) | (1 << 9))  # STOP
+    assert (i2c.read(0x10, 4), i2c.read(0x10, 4)) == (0xFF, 0xFF)
+    assert not i2c.read(0x14, 4) & (1 << 6)
+
+
+def test_parity_i2c_ack_set_just_after_addr_clears_still_receives_more_bytes():
+    i2c = _i2c(ack_addresses=[0x3C])
+    assert _i2c_address(i2c, 0x79) & 2
+    state = i2c.snapshot_state()
+    assert state["shift_pending"] is True
+    i2c.write(0x00, 4, 1 | (1 << 10))  # ACK after ADDR cleared
+    assert i2c.read(0x14, 4) & 4, "the ACKed first byte lets a second one in"
+    i2c.restore_state(state)
+    i2c.write(0x00, 4, 1)  # ACK still off when firmware looks: a single byte
+    sr1 = i2c.read(0x14, 4)
+    assert sr1 & (1 << 6) and not sr1 & 4
+    i2c.read(0x10, 4)
+    assert not i2c.read(0x14, 4) & (1 << 6)
