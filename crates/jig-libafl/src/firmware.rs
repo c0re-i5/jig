@@ -13,7 +13,7 @@ const PT_LOAD: u32 = 1;
 const PF_W: u32 = 2;
 const MAX_IMAGE_SPAN: u64 = 16 * 1024 * 1024;
 const DEFAULT_FLASH_BASE: u32 = 0x0800_0000;
-const CORTEX_M_SRAM_LO: u32 = 0x2000_0000;
+const CORTEX_M_SRAM_LO: u32 = 0x1000_0000;
 const CORTEX_M_SRAM_HI: u32 = 0x4000_0000;
 /// Stack window reserved below an uncovered initial SP when the image has no
 /// writable SRAM `PT_LOAD` to bound the live RAM.
@@ -356,7 +356,7 @@ fn parse_elf32(raw: &[u8]) -> Result<LoadedFirmware, String> {
     if chunks.is_empty() {
         return Err("ELF image has no file-backed PT_LOAD segments".to_string());
     }
-    drop_ram_chunks_when_flash_present(&mut chunks);
+    drop_ram_chunks_when_flash_present(&mut chunks, Some(e_entry));
     if chunks.is_empty() {
         return Err("ELF image has no file-backed PT_LOAD segments".to_string());
     }
@@ -402,7 +402,7 @@ fn parse_ihex(raw: &[u8]) -> Result<LoadedFirmware, String> {
         .iter()
         .map(|(a, d)| (*a, d.as_slice()))
         .collect();
-    drop_ram_chunks_when_flash_present(&mut refs);
+    drop_ram_chunks_when_flash_present(&mut refs, parsed.entry);
     if refs.is_empty() {
         return Err("Intel HEX image has no data records".to_string());
     }
@@ -515,9 +515,17 @@ fn cortex_m_ram_addr(addr: u32) -> bool {
     (0x1000_0000..0x1002_0000).contains(&addr) || (0x1FFF_0000..CORTEX_M_SRAM_HI).contains(&addr)
 }
 
-fn drop_ram_chunks_when_flash_present(chunks: &mut Vec<(u32, &[u8])>) {
-    if chunks.iter().any(|(addr, _)| !cortex_m_ram_addr(*addr)) {
-        chunks.retain(|(addr, _)| !cortex_m_ram_addr(*addr));
+fn drop_ram_chunks_when_flash_present(chunks: &mut Vec<(u32, &[u8])>, entry: Option<u32>) {
+    // The low window below 0x1002_0000 is RAM on some parts and the start of
+    // external flash on others. It is flash when the program starts there, or
+    // when other code continues in the same 16 MiB bank and none lies below it.
+    const LOW_BANK: std::ops::Range<u32> = 0x1000_0000..0x1100_0000;
+    let low_is_flash = entry.is_some_and(|e| LOW_BANK.contains(&e))
+        || (chunks.iter().any(|(addr, _)| LOW_BANK.contains(addr) && !cortex_m_ram_addr(*addr))
+            && !chunks.iter().any(|(addr, _)| *addr < LOW_BANK.start));
+    let is_ram = |addr: u32| cortex_m_ram_addr(addr) && !(low_is_flash && LOW_BANK.contains(&addr));
+    if chunks.iter().any(|(addr, _)| !is_ram(*addr)) {
+        chunks.retain(|(addr, _)| !is_ram(*addr));
     }
 }
 
@@ -950,8 +958,7 @@ fn read_image_u32(loaded: &LoadedFirmware, address: u32) -> Option<u32> {
 
 fn plausible_sp(sp: u32) -> bool {
     let sp = align_initial_sp(sp);
-    sp != 0
-        && ((0x1FFF_0000..0x4000_0000).contains(&sp) || (0x1000_0000..0x1002_0000).contains(&sp))
+    sp != 0 && (0x1000_0000..0x4000_0000).contains(&sp)
 }
 
 fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
@@ -963,23 +970,11 @@ fn pc_in_image(loaded: &LoadedFirmware, pc: u32) -> bool {
 }
 
 pub fn profile_flash_base(chip: &str) -> u32 {
-    match chip {
-        "sam3x" | "sam3x8e" => 0x0008_0000,
-        "samd21" | "samd" | "samr21" | "kinetis_k64f" | "mk64f12" | "lpc1768" | "lpc1769"
-        | "lpc17xx" => 0,
-        _ => 0x0800_0000,
-    }
+    crate::config::chip_memory_hints(chip).flash_base
 }
 
 pub fn profile_flash_kb(chip: &str) -> u32 {
-    match chip {
-        "stm32f103c8" => 64,
-        "stm32f103" | "gd32f103" | "samd21" | "samd" | "samr21" | "stm32f0" | "stm32f030"
-        | "stm32f3" | "stm32f303" | "stm32wl" => 256,
-        "stm32l152" | "stm32l1" | "sam3x" | "sam3x8e" => 512,
-        "stm32f429" => 2048,
-        _ => 1024,
-    }
+    crate::config::chip_memory_hints(chip).flash_kb
 }
 
 fn image_extent_end(report: &InspectReport) -> u32 {

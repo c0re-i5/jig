@@ -116,6 +116,7 @@ pub struct ProbeReport {
     pub recommended_checkpoint: Option<u64>,
     pub recommended_idle: u64,
     pub fault_detail: Option<String>,
+    pub ro_write_findings: Vec<jig_core::RoWriteFinding>,
     pub fault_pc: Option<u32>,
     pub fallbacks: Vec<u32>,
     pub hot_pcs: Vec<(u32, u64)>,
@@ -517,6 +518,7 @@ pub fn run_probe(
         recommended_checkpoint,
         recommended_idle: opts.idle_instructions.unwrap_or(DEFAULT_IDLE_INSTRUCTIONS),
         fault_detail,
+        ro_write_findings: campaign.engine().ro_write_findings().to_vec(),
         fault_pc,
         fallbacks,
         hot_pcs,
@@ -1155,30 +1157,24 @@ mod tests {
             other => panic!("expected uart, got {other:?}"),
         }
 
-        // 1: writing to 0x0800_4000 after relocking must fault with prot write
-        let locked = run_probe(&synthetic_flash_pg_f4(1), None, &opts).expect("locked fault");
-        assert_eq!(locked.status, "fault");
+        // 1: writing to 0x0800_4000 after relocking is discarded by the flash
+        // controller (no BusFault), leaves flash unchanged, and records a finding.
+        let locked = run_probe(&synthetic_flash_pg_f4(1), None, &opts).expect("locked ro write");
+        assert_ne!(locked.status, "fault", "{locked:?}");
         assert!(
-            locked
-                .fault_detail
-                .as_deref()
-                .unwrap_or("")
-                .contains("prot write at 0x8004000"),
-            "unexpected fault: {:?}",
-            locked.fault_detail
+            locked.ro_write_findings.iter().any(|f| f.addr == 0x0800_4000 && !f.null_deref),
+            "expected locked flash RO write finding: {:?}",
+            locked.ro_write_findings
         );
 
-        // 2: writing to 0x0 (NULL) must still fault with prot write at 0x0
-        let null_w = run_probe(&synthetic_flash_pg_f4(2), None, &opts).expect("null fault");
-        assert_eq!(null_w.status, "fault");
+        // 2: writing to 0x0 (NULL) under default flash_alias is discarded by the
+        // flash controller and recorded as a null-deref finding.
+        let null_w = run_probe(&synthetic_flash_pg_f4(2), None, &opts).expect("null ro write");
+        assert!(!null_w.fault_detail.as_deref().unwrap_or("").contains("prot write at 0x0"), "{null_w:?}");
         assert!(
-            null_w
-                .fault_detail
-                .as_deref()
-                .unwrap_or("")
-                .contains("prot write at 0x0"),
-            "unexpected fault: {:?}",
-            null_w.fault_detail
+            null_w.ro_write_findings.iter().any(|f| f.addr == 0 && f.null_deref),
+            "expected null-deref RO write finding: {:?}",
+            null_w.ro_write_findings
         );
     }
 
@@ -1394,6 +1390,7 @@ mod tests {
             recommended_checkpoint: None,
             recommended_idle: 0,
             fault_detail: None,
+            ro_write_findings: Vec::new(),
             fault_pc: None,
             fallbacks: Vec::new(),
             hot_pcs: Vec::new(),
@@ -1668,6 +1665,7 @@ run:
             recommended_checkpoint: Some(250_000),
             recommended_idle: 0,
             fault_detail: None,
+            ro_write_findings: Vec::new(),
             fault_pc: None,
             fallbacks: Vec::new(),
             hot_pcs: Vec::new(),

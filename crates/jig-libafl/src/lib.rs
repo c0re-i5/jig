@@ -17,6 +17,8 @@ pub mod fault;
 pub mod firmware;
 pub mod frontier;
 pub mod fuzz;
+pub mod memory;
+pub mod mmio_memory;
 mod guest;
 mod image;
 pub mod pathmap;
@@ -27,7 +29,7 @@ pub mod triage;
 mod tui;
 pub(crate) mod unicorn_ffi;
 
-pub use campaign::{BootReport, Campaign, DevSnap, GuestSnap, SeedReport};
+pub use campaign::{BootReport, BufferFeed, BusFeed, Campaign, DevSnap, GuestSnap, SeedReport};
 pub use guest::{ExecReport, Guest, MAP_SIZE};
 pub use image::DAC_CR;
 pub use smoke::{run, SmokeSummary};

@@ -21,7 +21,7 @@ const CCM: u32 = 0x1000_0000;
 const SRAM: u32 = 0x2000_0000;
 const SAM3X_SRAM: u32 = 0x2007_0000;
 /// Cortex-M SRAM window used when firmware names RAM the chip template missed.
-const CORTEX_M_SRAM_LO: u32 = 0x2000_0000;
+const CORTEX_M_SRAM_LO: u32 = 0x1000_0000;
 const CORTEX_M_SRAM_HI: u32 = 0x4000_0000;
 const SRAM_PAGE: u32 = 0x1000;
 const BITBAND_SRAM: u32 = 0x2200_0000;
@@ -47,6 +47,17 @@ const TOP_KEYS: &[&str] = &[
     "devices",
     "firmware",
     "uart_links",
+    "ram_exec_pages",
+    "flash_storage",
+    "timers",
+    "ram_inits",
+    "peripherals",
+    "bus_devices",
+    "dma_channels",
+    "boot_checkpoints",
+    "boot_actions",
+    "memory_seeds",
+    "boot_resolved",
 ];
 const REGION_KEYS: &[&str] = &[
     "name",
@@ -58,6 +69,7 @@ const REGION_KEYS: &[&str] = &[
     "mmio",
     "read_default",
     "save",
+    "ro_write",
 ];
 const BOOT_KEYS: &[&str] = &["mode", "vector_base", "sp", "entry"];
 const RUN_KEYS: &[&str] = &[
@@ -159,6 +171,202 @@ pub struct MachineConfig {
     pub devices: Vec<Device>,
     /// GPIO ports an RS485 DE or /RE pin watches. Python leaves those unclaimed.
     pub watched_gpio: BTreeSet<String>,
+    /// Page-aligned RAM addresses permitted to execute copied code.
+    pub ram_exec_pages: Vec<u32>,
+    /// Flash ranges `(base, size)` that the firmware writes as storage.
+    pub flash_storage: Vec<(u32, u32)>,
+    /// Periodic interrupt sources described for the machine.
+    pub timers: Vec<TimerConfig>,
+    /// Initial RAM copies from flash image inferred when startup lacks a copy loop.
+    pub ram_inits: Vec<RamInitConfig>,
+    /// Canonical per-register peripheral models persisted by machine init.
+    pub peripherals: Vec<RegisterModelConfig>,
+    /// Generic stateful external serial-bus device descriptors persisted by init.
+    pub bus_devices: Vec<BusDeviceConfig>,
+    /// Generic DMA channel descriptors persisted by machine init.
+    pub dma_channels: Vec<DmaChannelConfig>,
+    /// Ordered boot checkpoint instruction counts (primary first).
+    pub boot_checkpoints: Vec<u64>,
+    /// Deterministic boot-time interrupt actions persisted by init.
+    pub boot_actions: Vec<BootActionConfig>,
+    pub memory_seeds: Vec<MemorySeedConfig>,
+    /// True when init has already resolved peripheral models and checkpoints.
+    pub boot_resolved: bool,
+}
+
+/// A periodic interrupt source. Each period it sets `status_mask` in
+/// `status_reg` and raises `irq`. Writing `ack_mask` to `ack_reg`, as ones
+/// when `ack_ones` is set and as zeros otherwise, clears those bits.
+/// With `count_reg`, that register holds a counter `count_bits` wide which
+/// moves on each expiry to the deadline written in `alarm_reg`.
+/// With `enable_mask`, the status bits stay set and `irq` is raised only
+/// while any of those bits written to `enable_reg` is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerConfig {
+    pub irq: u32,
+    pub period: u32,
+    pub status_reg: u32,
+    pub status_mask: u32,
+    pub ack_reg: u32,
+    pub ack_mask: u32,
+    pub ack_ones: u32,
+    pub count_reg: u32,
+    pub alarm_reg: u32,
+    pub count_bits: u32,
+    pub enable_reg: u32,
+    pub enable_mask: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RamInitConfig {
+    pub src: u32,
+    pub dst: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootActionConfig {
+    pub at_insns: u64,
+    pub kind: String,
+    pub selector: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySeedConfig {
+    pub addr: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusTransitionConfig {
+    pub trigger_kind: String,
+    pub trigger_reg: u32,
+    pub trigger_mask: u32,
+    pub trigger_value: u32,
+    pub set_mask: u32,
+    pub clear_mask: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterModelConfig {
+    pub addr: u32,
+    pub kind: String,
+    pub reset: u32,
+    pub rw_mask: u32,
+    pub w1c_mask: u32,
+    pub rc_mask: u32,
+    pub step: u32,
+    pub down: bool,
+    pub width_bits: u8,
+    pub status_reg: u32,
+    pub status_mask: u32,
+    pub transitions: Vec<StatusTransitionConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusRuleConfig {
+    pub tx_prefix: Vec<u8>,
+    pub rx_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitBangDeviceConfig {
+    pub clk_set_reg: u32,
+    pub clk_set_mask: u32,
+    pub clk_clr_reg: u32,
+    pub clk_clr_mask: u32,
+    pub mosi_reg: u32,
+    pub mosi_mask: u32,
+    pub ctrl_reg: u32,
+    pub ctrl_mask: u32,
+    pub miso_reg: u32,
+    pub miso_mask: u32,
+    pub frame_bits: u16,
+    pub data_start: u16,
+    pub data_len: u16,
+    pub addr_start: u16,
+    pub addr_len: u16,
+    pub write_suffix: Vec<u8>,
+    pub read_suffix: Vec<u8>,
+    pub pipelined: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusDeviceConfig {
+    pub bus_kind: String,
+    pub data_reg: u32,
+    pub tx_reg: u32,
+    pub status_reg: u32,
+    pub addr_reg: u32,
+    pub device_addr: Option<u8>,
+    pub rules: Vec<BusRuleConfig>,
+    pub bitbang: Option<BitBangDeviceConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmaChannelConfig {
+    pub periph_addr: u32,
+    pub len_reg: u32,
+    pub ram_addr: u32,
+    pub len: u32,
+    /// Bytes per transfer unit in the length register. Zero means one byte.
+    pub element_size: u8,
+    pub dir: String,
+    /// Generic DMA transfer layout: "reg", "desc_table", "desc_chain", or "desc_ptr_table".
+    pub kind: String,
+    /// RAM base address of descriptor table / chain head / pointer table (0 for "reg").
+    pub desc_base: u32,
+    /// Byte stride between adjacent descriptors (0 for "reg").
+    pub desc_stride: u32,
+    /// Number of descriptors in the table/chain/pointer-table (0 for "reg").
+    pub desc_count: u32,
+    /// Byte offset inside each descriptor to the RAM buffer pointer.
+    pub buf_ptr_offset: u32,
+    /// Optional byte offset inside each descriptor to the next-descriptor pointer.
+    pub next_ptr_offset: Option<u32>,
+    /// Optional byte offset inside each descriptor to the length/control word.
+    pub len_offset: Option<u32>,
+    /// Bitmask applied to the descriptor length word (0 = full word).
+    pub len_mask: u32,
+    /// Right-shift applied after masking the descriptor length word.
+    pub len_shift: u8,
+    /// Optional byte offset inside each descriptor to the status/ownership word.
+    pub status_offset: Option<u32>,
+    /// Hardware ownership bitmask cleared in status word on transfer completion.
+    pub own_mask: u32,
+    /// Optional peripheral source/data register address.
+    pub src_periph_reg: u32,
+    /// Optional MMIO trigger/control register address.
+    pub trigger_reg: u32,
+    /// Exact external IRQ number (0..=239) associated with this channel, if inferred.
+    pub irq: Option<u16>,
+    /// Optional source RAM buffer address for memory-to-memory register transfers.
+    pub src_ram_addr: u32,
+    /// Optional byte offset inside each descriptor to the source RAM pointer (M2M).
+    pub src_ptr_offset: Option<u32>,
+    /// Optional byte offset inside each descriptor for received-length writeback.
+    pub rx_len_offset: Option<u32>,
+    /// Bitmask for received-length writeback in `rx_len_offset` (0 = full word).
+    pub rx_len_mask: u32,
+    /// Left-shift for received-length writeback in `rx_len_offset`.
+    pub rx_len_shift: u8,
+    /// Completion status bits OR'd into `status_offset` on transfer completion.
+    pub status_set_mask: u32,
+    /// Optional MMIO status register updated on transfer completion.
+    pub status_reg: u32,
+    /// Completion bitmask OR'd into `status_reg` on transfer completion.
+    pub status_reg_set_mask: u32,
+}
+
+/// Behavior when guest code writes to a read-only memory region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RoWritePolicy {
+    /// Reject with a memory-protection fault (hardware BusFault / MemManage).
+    #[default]
+    Fault,
+    /// Silently discard the write while recording an RO-write finding (and
+    /// latching the flash controller error flag if one is present).
+    Discard,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +379,7 @@ pub struct Region {
     pub config: BTreeMap<String, Value>,
     pub read_default: u32,
     pub save: bool,
+    pub ro_write: RoWritePolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +518,14 @@ struct ChipBuilt {
     flash_base: u32,
     regions: Vec<Region>,
     seeds: Vec<(u32, Vec<u8>)>,
+}
+
+pub fn load_config_str(text: &str) -> Result<MachineConfig, String> {
+    let value: Value = serde_yaml::from_str(text).map_err(|err| format!("invalid YAML: {err}"))?;
+    if value.is_null() {
+        return Err("config is empty".to_string());
+    }
+    parse_config(value)
 }
 
 pub fn load_config(path: &Path) -> Result<MachineConfig, String> {
@@ -454,7 +671,482 @@ pub fn parse_config(value: Value) -> Result<MachineConfig, String> {
         seeds,
         devices,
         watched_gpio,
+        ram_exec_pages: parse_ram_exec_pages(&root)?,
+        flash_storage: parse_flash_storage(&root)?,
+        timers: parse_timers(&root)?,
+        ram_inits: parse_ram_inits(&root)?,
+        peripherals: parse_peripherals(&root)?,
+        bus_devices: parse_bus_devices(&root)?,
+        dma_channels: parse_dma_channels(&root)?,
+        boot_checkpoints: parse_boot_checkpoints(&root)?,
+        boot_actions: parse_boot_actions(&root)?,
+        memory_seeds: parse_memory_seeds(&root)?,
+        boot_resolved: root
+            .get("boot_resolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
+}
+
+fn parse_u32_field(map: &BTreeMap<String, Value>, key: &str, default: u32) -> Result<u32, String> {
+    let Some(v) = map.get(key) else {
+        return Ok(default);
+    };
+    let raw = v
+        .as_u64()
+        .ok_or_else(|| format!("{key} must be an unsigned integer"))?;
+    u32::try_from(raw).map_err(|_| format!("{key} out of 32-bit range"))
+}
+
+fn parse_peripherals(root: &BTreeMap<String, Value>) -> Result<Vec<RegisterModelConfig>, String> {
+    let Some(val) = root.get("peripherals") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "peripherals must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = mapping(item, "peripherals[]")?;
+        let addr = parse_u32_field(&map, "addr", 0)?;
+        let kind = map
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("storage")
+            .to_string();
+        let mut transitions = Vec::new();
+        if let Some(tval) = map.get("transitions") {
+            let tseq = tval
+                .as_sequence()
+                .ok_or_else(|| "peripherals[].transitions must be a list".to_string())?;
+            for titem in tseq {
+                let tmap = mapping(titem, "peripherals[].transitions[]")?;
+                transitions.push(StatusTransitionConfig {
+                    trigger_kind: tmap
+                        .get("trigger")
+                        .and_then(Value::as_str)
+                        .unwrap_or("always")
+                        .to_string(),
+                    trigger_reg: parse_u32_field(&tmap, "reg", 0)?,
+                    trigger_mask: parse_u32_field(&tmap, "mask", 0)?,
+                    trigger_value: parse_u32_field(&tmap, "value", 0)?,
+                    set_mask: parse_u32_field(&tmap, "set_mask", 0)?,
+                    clear_mask: parse_u32_field(&tmap, "clear_mask", 0)?,
+                });
+            }
+        }
+        out.push(RegisterModelConfig {
+            addr,
+            kind,
+            reset: parse_u32_field(&map, "reset", 0)?,
+            rw_mask: parse_u32_field(&map, "rw_mask", u32::MAX)?,
+            w1c_mask: parse_u32_field(&map, "w1c_mask", 0)?,
+            rc_mask: parse_u32_field(&map, "rc_mask", 0)?,
+            step: parse_u32_field(&map, "step", 1)?,
+            down: map.get("down").and_then(Value::as_bool).unwrap_or(false),
+            width_bits: parse_u32_field(&map, "width_bits", 32)?.min(32) as u8,
+            status_reg: parse_u32_field(&map, "status_reg", 0)?,
+            status_mask: parse_u32_field(&map, "status_mask", 0)?,
+            transitions,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_byte_seq(map: &BTreeMap<String, Value>, key: &str) -> Result<Vec<u8>, String> {
+    let Some(v) = map.get(key) else {
+        return Ok(Vec::new());
+    };
+    let seq = v
+        .as_sequence()
+        .ok_or_else(|| format!("{key} must be a list of bytes"))?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let raw = item
+            .as_u64()
+            .ok_or_else(|| format!("{key}[] must be an unsigned byte"))?;
+        let b = u8::try_from(raw).map_err(|_| format!("{key}[] out of byte range"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn parse_bus_devices(root: &BTreeMap<String, Value>) -> Result<Vec<BusDeviceConfig>, String> {
+    let Some(val) = root.get("bus_devices") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "bus_devices must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = mapping(item, "bus_devices[]")?;
+        let bus_kind = map
+            .get("bus_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("spi")
+            .to_string();
+        let device_addr = match map.get("device_addr") {
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| "bus_devices[].device_addr must be an integer".to_string())?;
+                Some(u8::try_from(raw).map_err(|_| "bus_devices[].device_addr out of byte range".to_string())?)
+            }
+            None => None,
+        };
+        let mut rules = Vec::new();
+        if let Some(rval) = map.get("rules") {
+            let rseq = rval
+                .as_sequence()
+                .ok_or_else(|| "bus_devices[].rules must be a list".to_string())?;
+            for ritem in rseq {
+                let rmap = mapping(ritem, "bus_devices[].rules[]")?;
+                rules.push(BusRuleConfig {
+                    tx_prefix: parse_byte_seq(&rmap, "tx_prefix")?,
+                    rx_bytes: parse_byte_seq(&rmap, "rx_bytes")?,
+                });
+            }
+        }
+        let bitbang = if bus_kind == "bitbang_storage" || map.contains_key("clk_set_reg") {
+            Some(BitBangDeviceConfig {
+                clk_set_reg: parse_u32_field(&map, "clk_set_reg", 0)?,
+                clk_set_mask: parse_u32_field(&map, "clk_set_mask", 1)?,
+                clk_clr_reg: parse_u32_field(&map, "clk_clr_reg", 0)?,
+                clk_clr_mask: parse_u32_field(&map, "clk_clr_mask", 0)?,
+                mosi_reg: parse_u32_field(&map, "mosi_reg", 0)?,
+                mosi_mask: parse_u32_field(&map, "mosi_mask", 1)?,
+                ctrl_reg: parse_u32_field(&map, "ctrl_reg", 0)?,
+                ctrl_mask: parse_u32_field(&map, "ctrl_mask", 0)?,
+                miso_reg: parse_u32_field(&map, "miso_reg", 0)?,
+                miso_mask: parse_u32_field(&map, "miso_mask", 1)?,
+                frame_bits: parse_u32_field(&map, "frame_bits", 0)? as u16,
+                data_start: parse_u32_field(&map, "data_start", 0)? as u16,
+                data_len: parse_u32_field(&map, "data_len", 0)? as u16,
+                addr_start: parse_u32_field(&map, "addr_start", 0)? as u16,
+                addr_len: parse_u32_field(&map, "addr_len", 0)? as u16,
+                write_suffix: if map.contains_key("write_suffix") { parse_byte_seq(&map, "write_suffix")? } else { Vec::new() },
+                read_suffix: if map.contains_key("read_suffix") { parse_byte_seq(&map, "read_suffix")? } else { Vec::new() },
+                pipelined: map.get("pipelined").and_then(Value::as_bool).unwrap_or(false),
+            })
+        } else {
+            None
+        };
+        out.push(BusDeviceConfig {
+            bus_kind,
+            data_reg: parse_u32_field(&map, "data_reg", 0)?,
+            tx_reg: parse_u32_field(&map, "tx_reg", 0)?,
+            status_reg: parse_u32_field(&map, "status_reg", 0)?,
+            addr_reg: parse_u32_field(&map, "addr_reg", 0)?,
+            device_addr,
+            rules,
+            bitbang,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_opt_u32_field(map: &BTreeMap<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => parse_u32(v, key).map(Some),
+    }
+}
+
+fn parse_shift_field(map: &BTreeMap<String, Value>, key: &str) -> Result<u8, String> {
+    let raw = parse_u32_field(map, key, 0)?;
+    if raw > 31 {
+        return Err(format!("dma_channels[].{key} must be in 0..=31, got {raw}"));
+    }
+    Ok(raw as u8)
+}
+
+fn parse_dma_channels(root: &BTreeMap<String, Value>) -> Result<Vec<DmaChannelConfig>, String> {
+    let Some(val) = root.get("dma_channels") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "dma_channels must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = mapping(item, "dma_channels[]")?;
+        let dir = match map.get("dir") {
+            None => "rx".to_string(),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "dma_channels[].dir must be a string".to_string())?;
+                match s {
+                    "rx" | "p2m" | "tx" | "m2p" | "m2m" => s.to_string(),
+                    other => {
+                        return Err(format!(
+                            "dma_channels[].dir must be one of rx, p2m, tx, m2p, m2m; got {other:?}"
+                        ));
+                    }
+                }
+            }
+        };
+        let kind = match map.get("kind") {
+            None => "reg".to_string(),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "dma_channels[].kind must be a string".to_string())?;
+                match s {
+                    "reg" | "desc_table" | "desc_chain" | "desc_ptr_table" => s.to_string(),
+                    other => {
+                        return Err(format!(
+                            "dma_channels[].kind must be one of reg, desc_table, desc_chain, desc_ptr_table; got {other:?}"
+                        ));
+                    }
+                }
+            }
+        };
+        let irq = match parse_opt_u32_field(&map, "irq")? {
+            None => None,
+            Some(v) if v <= 239 => Some(v as u16),
+            Some(v) => {
+                return Err(format!("dma_channels[].irq must be in 0..=239, got {v}"));
+            }
+        };
+        let len_shift = parse_shift_field(&map, "len_shift")?;
+        let rx_len_shift = parse_shift_field(&map, "rx_len_shift")?;
+        out.push(DmaChannelConfig {
+            periph_addr: parse_u32_field(&map, "periph_addr", 0)?,
+            len_reg: parse_u32_field(&map, "len_reg", 0)?,
+            ram_addr: parse_u32_field(&map, "ram_addr", 0)?,
+            len: parse_u32_field(&map, "len", 0)?,
+            element_size: match parse_u32_field(&map, "element_size", 0)? {
+                v @ (0 | 1 | 2 | 4) => v as u8,
+                _ => return Err("dma_channels[].element_size must be 1, 2, or 4".into()),
+            },
+            dir,
+            kind,
+            desc_base: parse_u32_field(&map, "desc_base", 0)?,
+            desc_stride: parse_u32_field(&map, "desc_stride", 0)?,
+            desc_count: parse_u32_field(&map, "desc_count", 0)?,
+            buf_ptr_offset: parse_u32_field(&map, "buf_ptr_offset", 0)?,
+            next_ptr_offset: parse_opt_u32_field(&map, "next_ptr_offset")?,
+            len_offset: parse_opt_u32_field(&map, "len_offset")?,
+            len_mask: parse_u32_field(&map, "len_mask", 0)?,
+            len_shift,
+            status_offset: parse_opt_u32_field(&map, "status_offset")?,
+            own_mask: parse_u32_field(&map, "own_mask", 0)?,
+            src_periph_reg: parse_u32_field(&map, "src_periph_reg", 0)?,
+            trigger_reg: parse_u32_field(&map, "trigger_reg", 0)?,
+            irq,
+            src_ram_addr: parse_u32_field(&map, "src_ram_addr", 0)?,
+            src_ptr_offset: parse_opt_u32_field(&map, "src_ptr_offset")?,
+            rx_len_offset: parse_opt_u32_field(&map, "rx_len_offset")?,
+            rx_len_mask: parse_u32_field(&map, "rx_len_mask", 0)?,
+            rx_len_shift,
+            status_set_mask: parse_u32_field(&map, "status_set_mask", 0)?,
+            status_reg: parse_u32_field(&map, "status_reg", 0)?,
+            status_reg_set_mask: parse_u32_field(&map, "status_reg_set_mask", 0)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_boot_actions(root: &BTreeMap<String, Value>) -> Result<Vec<BootActionConfig>, String> {
+    let Some(val) = root.get("boot_actions") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "boot_actions must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = mapping(item, "boot_actions[]")?;
+        let at_insns = map
+            .get("at_insns")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "boot_actions[].at_insns must be an integer".to_string())?;
+        let kind = map
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "boot_actions[].kind must be a string".to_string())?
+            .to_string();
+        let selector = map
+            .get("selector")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u8;
+        out.push(BootActionConfig {
+            at_insns,
+            kind,
+            selector,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_memory_seeds(root: &BTreeMap<String, Value>) -> Result<Vec<MemorySeedConfig>, String> {
+    let Some(val) = root.get("memory_seeds") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "memory_seeds must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = mapping(item, "memory_seeds[]")?;
+        let addr = map
+            .get("addr")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "memory_seeds[].addr must be an integer".to_string())?
+            as u32;
+        let data_seq = map
+            .get("data")
+            .and_then(Value::as_sequence)
+            .ok_or_else(|| "memory_seeds[].data must be a byte list".to_string())?;
+        let mut data = Vec::with_capacity(data_seq.len());
+        for b in data_seq {
+            let v = b
+                .as_u64()
+                .ok_or_else(|| "memory_seeds[].data[] must be an integer".to_string())?;
+            if v > 0xFF {
+                return Err("memory_seeds[].data[] must be in 0..=255".to_string());
+            }
+            data.push(v as u8);
+        }
+        out.push(MemorySeedConfig { addr, data });
+    }
+    Ok(out)
+}
+
+fn parse_boot_checkpoints(root: &BTreeMap<String, Value>) -> Result<Vec<u64>, String> {
+    let Some(val) = root.get("boot_checkpoints") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "boot_checkpoints must be a list".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let raw = item
+            .as_u64()
+            .ok_or_else(|| "boot_checkpoints[] must be an unsigned integer".to_string())?;
+        out.push(raw);
+    }
+    Ok(out)
+}
+
+fn parse_ram_inits(root: &BTreeMap<String, Value>) -> Result<Vec<RamInitConfig>, String> {
+    let Some(val) = root.get("ram_inits") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "ram_inits must be a list of {src, dst, len} mappings".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| "ram_inits[] must be a mapping".to_string())?;
+        let get_u32 = |k: &str| -> Result<u32, String> {
+            let v = map
+                .get(Value::String(k.to_string()))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("ram_inits[].{k} must be an unsigned integer"))?;
+            u32::try_from(v).map_err(|_| format!("ram_inits[].{k} out of 32-bit range"))
+        };
+        out.push(RamInitConfig {
+            src: get_u32("src")?,
+            dst: get_u32("dst")?,
+            len: get_u32("len")?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_timers(root: &BTreeMap<String, Value>) -> Result<Vec<TimerConfig>, String> {
+    let Some(val) = root.get("timers") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "timers must be a list of mappings".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| "timers[] must be a mapping".to_string())?;
+        let get = |k: &str, required: bool| -> Result<u32, String> {
+            let Some(v) = map.get(Value::String(k.to_string())) else {
+                return if required { Err(format!("timers[].{k} is required")) } else { Ok(0) };
+            };
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("timers[].{k} must be a 32-bit unsigned integer"))
+        };
+        let t = TimerConfig {
+            irq: get("irq", true)?,
+            period: get("period", true)?,
+            status_reg: get("status_reg", false)?,
+            status_mask: get("status_mask", false)?,
+            ack_reg: get("ack_reg", false)?,
+            ack_mask: get("ack_mask", false)?,
+            ack_ones: get("ack_ones", false)?,
+            count_reg: get("count_reg", false)?,
+            alarm_reg: get("alarm_reg", false)?,
+            count_bits: get("count_bits", false)?,
+            enable_reg: get("enable_reg", false)?,
+            enable_mask: get("enable_mask", false)?,
+        };
+        if t.irq >= 256 || t.period == 0 {
+            return Err("timers[] needs irq below 256 and a nonzero period".into());
+        }
+        out.push(t);
+    }
+    Ok(out)
+}
+
+fn parse_flash_storage(root: &BTreeMap<String, Value>) -> Result<Vec<(u32, u32)>, String> {
+    let Some(val) = root.get("flash_storage") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "flash_storage must be a list of {base, size} mappings".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let map = item
+            .as_mapping()
+            .ok_or_else(|| "flash_storage[] must be a mapping".to_string())?;
+        let get_u32 = |k: &str| -> Result<u32, String> {
+            let v = map
+                .get(Value::String(k.to_string()))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("flash_storage[].{k} must be an unsigned integer"))?;
+            u32::try_from(v).map_err(|_| format!("flash_storage[].{k} out of 32-bit range"))
+        };
+        out.push((get_u32("base")?, get_u32("size")?));
+    }
+    Ok(out)
+}
+
+fn parse_ram_exec_pages(root: &BTreeMap<String, Value>) -> Result<Vec<u32>, String> {
+    let Some(val) = root.get("ram_exec_pages") else {
+        return Ok(Vec::new());
+    };
+    let seq = val
+        .as_sequence()
+        .ok_or_else(|| "ram_exec_pages must be a list of addresses".to_string())?;
+    let mut out = Vec::with_capacity(seq.len());
+    for item in seq {
+        let raw = item
+            .as_u64()
+            .ok_or_else(|| "ram_exec_pages[] must be an unsigned integer".to_string())?;
+        let addr = u32::try_from(raw)
+            .map_err(|_| "ram_exec_pages[] out of 32-bit range".to_string())?;
+        let page = addr & !0xFFF;
+        if !out.contains(&page) {
+            out.push(page);
+        }
+    }
+    Ok(out)
 }
 
 impl MachineConfig {
@@ -483,6 +1175,40 @@ impl MachineConfig {
             return Err(format!("firmware not found: {}", path.display()));
         }
         Ok(path)
+    }
+}
+
+/// Default flash/SRAM memory hints for a built-in Cortex-M chip profile.
+///
+/// This is the single source of truth shared by config expansion, firmware
+/// inspection, and machine inference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChipMemoryHints {
+    pub flash_base: u32,
+    pub flash_kb: u32,
+    pub sram_kb: u32,
+}
+
+/// Return the default flash base, flash size (KiB), and main SRAM size (KiB)
+/// for a built-in chip profile.
+pub fn chip_memory_hints(chip: &str) -> ChipMemoryHints {
+    match chip {
+        "stm32f103c8" => ChipMemoryHints { flash_base: FLASH, flash_kb: 64, sram_kb: 20 },
+        "stm32f103" | "gd32f103" => ChipMemoryHints { flash_base: FLASH, flash_kb: 256, sram_kb: 48 },
+        "stm32f405" | "stm32f407" => ChipMemoryHints { flash_base: FLASH, flash_kb: 1024, sram_kb: 128 },
+        "stm32f429" => ChipMemoryHints { flash_base: FLASH, flash_kb: 2048, sram_kb: 192 },
+        "stm32l152" | "stm32l1" => ChipMemoryHints { flash_base: FLASH, flash_kb: 512, sram_kb: 80 },
+        "stm32l4" | "stm32l476" | "stm32l432" => ChipMemoryHints { flash_base: FLASH, flash_kb: 1024, sram_kb: 128 },
+        "stm32f0" | "stm32f030" => ChipMemoryHints { flash_base: FLASH, flash_kb: 256, sram_kb: 32 },
+        "stm32f3" | "stm32f303" => ChipMemoryHints { flash_base: FLASH, flash_kb: 256, sram_kb: 64 },
+        "stm32wl" => ChipMemoryHints { flash_base: FLASH, flash_kb: 256, sram_kb: 64 },
+        "stm32wb" => ChipMemoryHints { flash_base: FLASH, flash_kb: 1024, sram_kb: 256 },
+        "sam3x" | "sam3x8e" => ChipMemoryHints { flash_base: 0x0008_0000, flash_kb: 512, sram_kb: 96 },
+        "samd21" | "samd" | "samr21" => ChipMemoryHints { flash_base: 0, flash_kb: 256, sram_kb: 32 },
+        "kinetis_k64f" | "mk64f12" => ChipMemoryHints { flash_base: 0, flash_kb: 1024, sram_kb: 256 },
+        "lpc1768" | "lpc1769" | "lpc17xx" => ChipMemoryHints { flash_base: 0, flash_kb: 512, sram_kb: 32 },
+        "cortex-m" | "generic" => ChipMemoryHints { flash_base: 0, flash_kb: 2048, sram_kb: 256 },
+        _ => ChipMemoryHints { flash_base: FLASH, flash_kb: 1024, sram_kb: 256 },
     }
 }
 
@@ -541,6 +1267,9 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     if lpc17_name(&chip_name) {
         return expand_lpc17(&chip_name, &options, root);
     }
+    if matches!(chip_name.as_str(), "cortex-m" | "generic") {
+        return expand_generic_cortex_m(&chip_name, &options, root);
+    }
     let (flash_kb, sram_kb, idcode, dma2) = match chip_name.as_str() {
         "stm32f103" | "gd32f103" => (256u32, 48u32, 0x1003_6414u32, true),
         "stm32f103c8" => (64, 20, 0x2003_6410, false),
@@ -559,7 +1288,7 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
     let hse = options.hse_hz.unwrap_or(8_000_000);
     let hsi = options.hsi_hz.unwrap_or(8_000_000);
     let mut regions = vec![
-        flash_region(FLASH, flash_kb * 1024),
+        flash_region_ro_discard(FLASH, flash_kb * 1024),
         plain("system_memory", SYSTEM_F1, 0x800, "r"),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
         periph(
@@ -605,7 +1334,7 @@ fn expand_chip(root: &BTreeMap<String, Value>) -> Result<Option<ChipBuilt>, Stri
         if let Some((base, size)) =
             jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
         {
-            regions.insert(0, flash_alias_region(base, size));
+            regions.insert(0, flash_alias_region_ro_discard(base, size));
         }
     }
     let uid = options.uid.unwrap_or_else(|| {
@@ -754,7 +1483,7 @@ fn expand_f4(
     let hse = options.hse_hz.unwrap_or(8_000_000);
     let hsi = options.hsi_hz.unwrap_or(16_000_000);
     let mut regions = vec![
-        flash_region(FLASH, flash_kb * 1024),
+        flash_region_ro_discard(FLASH, flash_kb * 1024),
         plain("ccm", CCM, ccm_kb * 1024, "rw"),
         plain("system_memory", SYSTEM_F4, 0x8000, "r"),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
@@ -807,11 +1536,15 @@ fn expand_f4(
         if let Some((base, size)) =
             jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
         {
-            regions.insert(0, flash_alias_region(base, size));
+            regions.insert(0, flash_alias_region_ro_discard(base, size));
         }
     }
+    attach_boot_remap(&mut regions, 0x4001_3800, 0x3, &[(0, "flash"), (1, "system_memory"), (3, "sram")]);
     let uid = options.uid.clone().unwrap_or_else(default_uid);
     let seeds = vec![
+        // Unprogrammed NOR-flash OTP blocks (0x1FFF_7800..0x1FFF_79FF) and
+        // OTP lock bytes (0x1FFF_7A00..0x1FFF_7A0F) read as 0xFF on silicon.
+        (SYSTEM_F4 + 0x7800, vec![0xFFu8; 0x210]),
         (SYSTEM_F4 + 0x7A10, uid),
         (SYSTEM_F4 + 0x7A22, (flash_kb as u16).to_le_bytes().to_vec()),
     ];
@@ -876,20 +1609,114 @@ fn lpc17_name(name: &str) -> bool {
     matches!(name, "lpc1768" | "lpc1769" | "lpc17xx")
 }
 
+/// Distance from a conventional flash base within which the generic profile
+/// keeps that base.
+pub const GENERIC_FLASH_REACH: u32 = 0x0040_0000;
+
+/// Where the generic profile maps flash for an image loaded at `load_base`.
+/// Images near a conventional flash base share that base. Anywhere else,
+/// flash starts at the 1 MiB boundary at or below the image.
+pub fn generic_flash_base(load_base: u32) -> u32 {
+    for conventional in [0, FLASH] {
+        if load_base >= conventional && load_base - conventional < GENERIC_FLASH_REACH {
+            return conventional;
+        }
+    }
+    load_base & !0x000F_FFFF
+}
+
 /// Cortex-M3 profile whose flash is mapped at 0x0000_0000, with local SRAM at
 /// 0x1000_0000 and AHB SRAM at 0x2007_C000.
+fn expand_generic_cortex_m(
+    chip_name: &str,
+    options: &ChipOptions,
+    root: &BTreeMap<String, Value>,
+) -> Result<Option<ChipBuilt>, String> {
+    let flash_kb = options.flash_kb.unwrap_or(2048);
+    let sram_kb = options.sram_kb.unwrap_or(256);
+    if flash_kb == 0 || sram_kb == 0 {
+        return Err(format!("{chip_name} memory sizes must be positive"));
+    }
+    let load_base = root
+        .get("load")
+        .and_then(Value::as_mapping)
+        .and_then(|m| m.get(Value::String("base".to_string())))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0x0000_0000);
+    let mut flash_base = generic_flash_base(load_base);
+    // A configuration that already sized a conventional bank to reach the image keeps it.
+    let conventional = if load_base >= FLASH { FLASH } else { 0 };
+    if load_base - conventional < flash_kb.saturating_mul(1024) {
+        flash_base = conventional;
+    }
+    let cpu_str = root
+        .get("cpu")
+        .and_then(Value::as_str)
+        .unwrap_or("cortex-m3");
+    let has_bitband = !matches!(cpu_str, "cortex-m0" | "cortex-m0plus");
+    let mut regions = vec![
+        flash_region(flash_base, flash_kb * 1024),
+        plain("sram", SRAM, sram_kb * 1024, "rw"),
+    ];
+    if has_bitband {
+        regions.push(periph(
+            "sram_bitband",
+            BITBAND_SRAM,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(SRAM))]),
+        ));
+        regions.push(periph(
+            "peripheral_bitband",
+            BITBAND_PERIPH,
+            0x0200_0000,
+            "rw",
+            "bitband",
+            BTreeMap::from([("target".into(), Value::from(0x4000_0000u32))]),
+        ));
+    }
+    regions.push(periph("dwt", 0xE000_1000, 0x1000, "rw", "dwt", BTreeMap::new()));
+    regions.push(periph(
+        "systick",
+        0xE000_E010,
+        0x10,
+        "rw",
+        "systick",
+        BTreeMap::new(),
+    ));
+    if options.flash_alias && flash_base == FLASH {
+        let occupied: Vec<(u32, u32)> = regions.iter().map(|r| (r.base, r.size)).collect();
+        if let Some((base, size)) =
+            jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
+        {
+            regions.insert(0, flash_alias_region(base, size));
+        }
+    }
+    Ok(Some(ChipBuilt {
+        name: chip_name.to_string(),
+        cpu: "cortex-m3".to_string(),
+        flash_base,
+        regions,
+        seeds: Vec::new(),
+    }))
+}
+
 fn expand_lpc17(
     chip_name: &str,
     options: &ChipOptions,
     root: &BTreeMap<String, Value>,
 ) -> Result<Option<ChipBuilt>, String> {
-    let flash_kb = options.flash_kb.unwrap_or(512);
-    if flash_kb == 0 {
+    let hints = chip_memory_hints(chip_name);
+    let flash_kb = options.flash_kb.unwrap_or(hints.flash_kb);
+    let sram_kb = options.sram_kb.unwrap_or(hints.sram_kb);
+    if flash_kb == 0 || sram_kb == 0 {
         return Err(format!("{chip_name} memory sizes must be positive"));
     }
     let mut regions = vec![
         flash_region(0x0000_0000, flash_kb * 1024),
-        plain("sram", 0x1000_0000, 32 * 1024, "rw"),
+        plain("sram", 0x1000_0000, sram_kb * 1024, "rw"),
         plain("boot_rom", 0x1FFF_0000, 0x2000, "rx"),
         plain("ahb_sram", 0x2007_C000, 32 * 1024, "rw"),
         slot_sized("syscon", 0x400F_C000, 0x1000, "stm32_mmio"),
@@ -974,7 +1801,7 @@ fn expand_l1(
     let hse = options.hse_hz.unwrap_or(8_000_000);
     let hsi = options.hsi_hz.unwrap_or(16_000_000);
     let mut regions = vec![
-        flash_region(FLASH, flash_kb * 1024),
+        flash_region_ro_discard(FLASH, flash_kb * 1024),
         plain("eeprom", 0x0808_0000, 16 * 1024, "rw"),
         plain("system_memory", 0x1FF0_0000, 0x2000, "r"),
         plain("signature", 0x1FF8_0000, 0x100, "r"),
@@ -1022,9 +1849,10 @@ fn expand_l1(
         if let Some((base, size)) =
             jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
         {
-            regions.insert(0, flash_alias_region(base, size));
+            regions.insert(0, flash_alias_region_ro_discard(base, size));
         }
     }
+    attach_boot_remap(&mut regions, 0x4001_0000, 0x3, &[(0, "flash"), (1, "system_memory"), (3, "sram")]);
     let uid = options.uid.clone().unwrap_or_else(default_uid);
     let seeds = vec![
         (0x1FF8_00D0, uid),
@@ -1046,14 +1874,16 @@ fn expand_l4(
 ) -> Result<Option<ChipBuilt>, String> {
     let flash_kb = options.flash_kb.unwrap_or(1024);
     let sram_kb = options.sram_kb.unwrap_or(128);
-    if flash_kb == 0 || sram_kb == 0 {
+    let sram2_kb = options.ccm_kb.unwrap_or(32);
+    if flash_kb == 0 || sram_kb == 0 || sram2_kb == 0 {
         return Err(format!("{chip_name} memory sizes must be positive"));
     }
     let idcode = options.idcode.unwrap_or(0x1007_6415);
     let hse = options.hse_hz.unwrap_or(8_000_000);
     let hsi = options.hsi_hz.unwrap_or(16_000_000);
     let mut regions = vec![
-        flash_region(FLASH, flash_kb * 1024),
+        flash_region_ro_discard(FLASH, flash_kb * 1024),
+        plain("sram2", CCM, sram2_kb * 1024, "rw"),
         plain("system_memory", 0x1FFF_0000, 0x8000, "r"),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
         periph(
@@ -1099,11 +1929,14 @@ fn expand_l4(
         if let Some((base, size)) =
             jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
         {
-            regions.insert(0, flash_alias_region(base, size));
+            regions.insert(0, flash_alias_region_ro_discard(base, size));
         }
     }
+    attach_boot_remap(&mut regions, 0x4001_0000, 0x7, &[(0, "flash"), (1, "system_memory"), (3, "sram")]);
     let uid = options.uid.clone().unwrap_or_else(default_uid);
     let seeds = vec![
+        // Unprogrammed NOR-flash OTP area (0x1FFF_7000..0x1FFF_73FF) reads as 0xFF.
+        (0x1FFF_7000, vec![0xFFu8; 0x400]),
         (0x1FFF_7590, uid),
         (0x1FFF_75E0, (flash_kb as u16).to_le_bytes().to_vec()),
     ];
@@ -1145,7 +1978,7 @@ fn expand_ahb2_common(
     let hse = options.hse_hz.unwrap_or(8_000_000);
     let hsi = options.hsi_hz.unwrap_or(part.hsi);
     let mut regions = vec![
-        flash_region(FLASH, flash_kb * 1024),
+        flash_region_ro_discard(FLASH, flash_kb * 1024),
         plain("sram", SRAM, sram_kb * 1024, "rw"),
     ];
     if part.m4 {
@@ -1194,9 +2027,10 @@ fn expand_ahb2_common(
         if let Some((base, size)) =
             jig_core::boot_flash_alias(FLASH, flash_kb.saturating_mul(1024), &occupied)
         {
-            regions.insert(0, flash_alias_region(base, size));
+            regions.insert(0, flash_alias_region_ro_discard(base, size));
         }
     }
+    attach_boot_remap(&mut regions, 0x4001_0000, 0x3, &[(0, "flash"), (1, "system_memory"), (3, "sram")]);
     Ok(Some(ChipBuilt {
         name: chip_name.to_string(),
         cpu: part.cpu.to_string(),
@@ -1332,6 +2166,9 @@ fn ahb2_peripherals(hse: u32, hsi: u32, idcode: u32, part: &Ahb2Part) -> Vec<Reg
         };
         regions.extend(usb_fs_windows(irq, packed, base));
     }
+    // System configuration controller. Its first register selects what the
+    // boot alias at address 0 maps to.
+    regions.push(slot("syscfg", 0x4001_0000, "stm32_syscfg"));
     regions.push(slot("spi1", 0x4001_3000, "stm32_spi"));
     regions.push(usart_l4("usart1", 0x4001_3800, usart1_irq));
     if rcc_base == 0x5800_0000 {
@@ -1549,8 +2386,7 @@ fn k64_peripherals(sdid: u32, fcfg1: u32, fcfg2: u32, sopt1: u32, uid: &[u8]) ->
         regions.push(periph(
             &format!("port{port}"),
             0x4004_9000 + index as u32 * 0x1000,
-            0x1000,
-            "rw",
+            0x1000,            "rw",
             "kinetis_port",
             BTreeMap::new(),
         ));
@@ -1715,13 +2551,16 @@ fn f4_peripherals(hse: u32, hsi: u32, idcode: u32, has_eth: bool, has_otg_hs: bo
         ));
     }
     if has_otg_hs {
+        let mut otg_hs = BTreeMap::new();
+        // RM0090 OTG_HS global interrupt is IRQ 77.
+        otg_hs.insert("irq".into(), Value::from(77));
         regions.push(periph(
             "otg_hs",
             0x4004_0000,
             0x4000,
             "rw",
             "stm32_otg",
-            BTreeMap::new(),
+            otg_hs,
         ));
     }
     let mut otg_fs = BTreeMap::new();
@@ -2207,6 +3046,7 @@ fn plain(name: &str, base: u32, size: u32, perms: &str) -> Region {
         config: BTreeMap::new(),
         read_default: 0,
         save: perms.contains('w'),
+        ro_write: RoWritePolicy::Fault,
     }
 }
 
@@ -2216,9 +3056,58 @@ fn flash_region(base: u32, size: u32) -> Region {
     region
 }
 
+fn flash_region_ro_discard(base: u32, size: u32) -> Region {
+    let mut region = flash_region(base, size);
+    region.ro_write = RoWritePolicy::Discard;
+    region
+}
+
+
+/// Describe runtime remapping of the boot alias as chip data.
+///
+/// The descriptor lives on the `flash_alias` region so the memory system can
+/// rebind address 0 without chip-specific branches. It is attached only when
+/// the chip map actually contains the control peripheral.
+fn attach_boot_remap(regions: &mut [Region], control: u32, mask: u32, choices: &[(u32, &str)]) {
+    if !regions
+        .iter()
+        .any(|r| r.peripheral.is_some() && r.base == control)
+    {
+        return;
+    }
+    let Some(alias) = regions.iter_mut().find(|r| r.name == "flash_alias") else {
+        return;
+    };
+    let seq = choices
+        .iter()
+        .map(|(value, region)| {
+            Value::Mapping(serde_yaml::Mapping::from_iter([
+                (Value::String("value".into()), Value::from(*value)),
+                (Value::String("region".into()), Value::from(*region)),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut map = serde_yaml::Mapping::new();
+    map.insert(Value::String("control".into()), Value::from(control));
+    map.insert(Value::String("offset".into()), Value::from(0u32));
+    map.insert(Value::String("mask".into()), Value::from(mask));
+    map.insert(Value::String("shift".into()), Value::from(0u32));
+    map.insert(Value::String("reset".into()), Value::from(0u32));
+    map.insert(Value::String("choices".into()), Value::Sequence(seq));
+    alias
+        .config
+        .insert("boot_remap".into(), Value::Mapping(map));
+}
+
 fn flash_alias_region(base: u32, size: u32) -> Region {
     let mut region = plain("flash_alias", base, size, "rx");
     region.save = true;
+    region
+}
+
+fn flash_alias_region_ro_discard(base: u32, size: u32) -> Region {
+    let mut region = flash_alias_region(base, size);
+    region.ro_write = RoWritePolicy::Discard;
     region
 }
 
@@ -2239,6 +3128,7 @@ fn periph(
         config,
         read_default: 0,
         save: false,
+        ro_write: RoWritePolicy::Fault,
     }
 }
 
@@ -2275,7 +3165,8 @@ fn saved_rw_covers(memory: &[Region], addr: u32) -> bool {
 
 fn stack_window_below_sp(sp: u32, spans: &[(u32, u32)], memory: &[Region]) -> (u32, u32) {
     let slack = crate::firmware::sp_sram_slack();
-    let mut lo = sp.saturating_sub(slack).max(CORTEX_M_SRAM_LO);
+    let bank_floor = if sp >= SRAM { SRAM } else { CORTEX_M_SRAM_LO };
+    let mut lo = sp.saturating_sub(slack).max(bank_floor);
     if let Some(start) = spans
         .iter()
         .map(|(start, _)| *start)
@@ -2522,6 +3413,15 @@ fn parse_region(item: &Value, index: usize) -> Result<Region, String> {
     if save && !perms.contains('w') {
         return Err(format!("region {name} is marked save but is not writable"));
     }
+    let ro_write = match opt_str(&raw, "ro_write").as_deref() {
+        None | Some("fault") => RoWritePolicy::Fault,
+        Some("discard") => RoWritePolicy::Discard,
+        Some(other) => {
+            return Err(format!(
+                "region {name} ro_write must be 'fault' or 'discard' (got '{other}')"
+            ));
+        }
+    };
     let config = match raw.get("config") {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(item) => mapping(item, &format!("region {name} config"))?.clone(),
@@ -2535,6 +3435,7 @@ fn parse_region(item: &Value, index: usize) -> Result<Region, String> {
         config,
         read_default,
         save,
+        ro_write,
     })
 }
 
@@ -3488,9 +4389,9 @@ fn parse_exec(value: Option<&Value>, mode: &str) -> Result<ExecParts, String> {
     };
     let idle = match raw.get("idle_instructions") {
         Some(item) if !item.is_null() => {
-            if !matches!(mode, "uart" | "usb_cdc" | "i2c" | "spi") {
+            if !matches!(mode, "uart" | "usb_cdc" | "i2c" | "spi" | "mmio") {
                 return Err(
-                    "fuzz.exec.idle_instructions requires fuzz.mode uart, usb_cdc, i2c, or spi"
+                    "fuzz.exec.idle_instructions requires fuzz.mode uart, usb_cdc, i2c, spi, or mmio"
                         .into(),
                 );
             }
@@ -3548,8 +4449,7 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
                 "kind",
                 "peripheral",
                 "connect_after_us",
-                "out_ep",
-                "mux",
+                "out_ep",                "mux",
                 "ep0",
             ],
             "spi" => &[
@@ -3700,17 +4600,16 @@ fn parse_devices(value: Option<&Value>) -> Result<Vec<Device>, String> {
             responder: None,
         };
         if kind == "usb_cdc" {
-            let delay = match raw.get("connect_after_us") {
-                None | Some(Value::Null) => 100_000u64,
+            device.connect_after_us = match raw.get("connect_after_us") {
+                None | Some(Value::Null) => None,
                 Some(item) => {
                     let delay = parse_i64(item, &format!("devices[{index}].connect_after_us"))?;
                     if delay < 0 {
                         return Err(format!("devices[{index}].connect_after_us must be >= 0"));
                     }
-                    delay as u64
+                    Some(delay as u64)
                 }
             };
-            device.connect_after_us = Some(delay);
             device.usb_out_ep =
                 parse_usb_out_ep(raw.get("out_ep"), &format!("devices[{index}].out_ep"))?;
             device.usb_mux = match raw.get("mux") {
@@ -3859,7 +4758,12 @@ fn apply_devices(regions: &mut [Region], devices: &[Device]) -> Result<(), Strin
                         device.name, device.peripheral
                     ));
                 }
-                let delay = device.connect_after_us.unwrap_or(100_000);
+                let default_delay = if region.peripheral.as_deref() == Some("stm32_usb_fs") {
+                    jig_core::DEFAULT_USB_FS_CONNECT_US
+                } else {
+                    jig_core::DEFAULT_CONNECT_US
+                };
+                let delay = device.connect_after_us.unwrap_or(default_delay);
                 region.config.insert("usb_cdc".into(), Value::from(true));
                 region
                     .config
@@ -5409,5 +6313,113 @@ run:
             cfg.memory
         );
         assert!(!covers(&cfg, 0x4000_0FFC));
+    }
+
+    #[test]
+    fn parses_generic_register_and_descriptor_dma_channels() {
+        let yaml = r#"
+name: dma_test
+arch: cortex-m
+memory:
+  - name: flash
+    base: 0x08000000
+    size: 0x10000
+    perms: rx
+  - name: sram
+    base: 0x20000000
+    size: 0x10000
+    perms: rw
+dma_channels:
+  - periph_addr: 0x40020014
+    len_reg: 0x4002000c
+    ram_addr: 0x20001000
+    len: 64
+    dir: p2m
+  - periph_addr: 0x4002900c
+    ram_addr: 0x20002000
+    len: 1524
+    dir: p2m
+    kind: desc_chain
+    desc_base: 0x20001200
+    desc_stride: 16
+    desc_count: 4
+    buf_ptr_offset: 8
+    next_ptr_offset: 12
+    len_offset: 4
+    len_mask: 0x00001fff
+    len_shift: 0
+    status_offset: 0
+    own_mask: 0x80000000
+    rx_len_offset: 0
+    rx_len_mask: 0x3fff0000
+    rx_len_shift: 16
+    status_set_mask: 0x00000300
+    trigger_reg: 0x40029008
+    irq: 61
+"#;
+        let cfg = load_config_str(yaml).expect("parse dma_channels");
+        assert_eq!(cfg.dma_channels.len(), 2);
+        assert_eq!(cfg.dma_channels[0].kind, "reg");
+        assert_eq!(cfg.dma_channels[0].ram_addr, 0x2000_1000);
+        assert_eq!(cfg.dma_channels[0].len, 64);
+
+        let r2 = &cfg.dma_channels[1];
+        assert_eq!(r2.kind, "desc_chain");
+        assert_eq!(r2.desc_base, 0x2000_1200);
+        assert_eq!(r2.desc_stride, 16);
+        assert_eq!(r2.desc_count, 4);
+        assert_eq!(r2.buf_ptr_offset, 8);
+        assert_eq!(r2.next_ptr_offset, Some(12));
+        assert_eq!(r2.len_offset, Some(4));
+        assert_eq!(r2.len_mask, 0x1FFF);
+        assert_eq!(r2.status_offset, Some(0));
+        assert_eq!(r2.own_mask, 0x8000_0000);
+        assert_eq!(r2.trigger_reg, 0x4002_9008);
+        assert_eq!(r2.irq, Some(61));
+        assert_eq!(r2.rx_len_offset, Some(0));
+        assert_eq!(r2.rx_len_mask, 0x3FFF_0000);
+        assert_eq!(r2.rx_len_shift, 16);
+        assert_eq!(r2.status_set_mask, 0x0000_0300);
+    }
+
+    #[test]
+    fn rejects_invalid_dma_channel_irq_shifts_dir_and_kind() {
+        let base = "name: bad
+arch: cortex-m
+chip: cortex-m
+load:
+  base: 0x08000000
+boot:
+  mode: vector
+  vector_base: 0x08000000
+dma_channels:
+";
+        let cases = [
+            format!("{base}  - periph_addr: 0x40020014
+    irq: 240
+"),
+            format!("{base}  - periph_addr: 0x40020014
+    irq: 70000
+"),
+            format!("{base}  - periph_addr: 0x40020014
+    len_shift: 32
+"),
+            format!("{base}  - periph_addr: 0x40020014
+    rx_len_shift: 64
+"),
+            format!("{base}  - periph_addr: 0x40020014
+    dir: bogus
+"),
+            format!("{base}  - periph_addr: 0x40020014
+    kind: bogus
+"),
+        ];
+        for yaml in &cases {
+            assert!(
+                load_config_str(yaml).is_err(),
+                "expected error for invalid dma_channels config:
+{yaml}"
+            );
+        }
     }
 }

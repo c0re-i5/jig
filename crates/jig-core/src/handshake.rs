@@ -156,6 +156,27 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    pub fn classify_offset(&self, off: u32) -> crate::engine::MmioRegRole {
+        let word = off & !3;
+        match &self.body {
+            Body::Spi(_) => match word {
+                0x08 => crate::engine::MmioRegRole::ExternalStatus,
+                0x0C => crate::engine::MmioRegRole::ExternalData,
+                _ => crate::engine::MmioRegRole::HardwareState,
+            },
+            Body::I2c(_) => match word {
+                0x10 => crate::engine::MmioRegRole::ExternalData,
+                0x14 | 0x18 => crate::engine::MmioRegRole::ExternalStatus,
+                _ => crate::engine::MmioRegRole::HardwareState,
+            },
+            Body::Adc(_) => match word {
+                0x00 => crate::engine::MmioRegRole::ExternalStatus,
+                0x4C => crate::engine::MmioRegRole::ExternalData,
+                _ => crate::engine::MmioRegRole::HardwareState,
+            },
+        }
+    }
+
     pub fn spi(base: u32, size: u32, miso: u32) -> Self {
         let miso = (miso & 0xFF) as u8;
         let mut cells = BTreeMap::new();

@@ -18,6 +18,8 @@ pub const USB_FS_BASE_HI: u32 = 0x4000_6800;
 pub const USB_FS_PMA_HI: u32 = 0x4000_6C00;
 pub const USB_FS_WINDOW: u32 = 0x400;
 
+pub const DEFAULT_USB_FS_CONNECT_US: u64 = 1_000;
+
 const EP_COUNT: usize = 8;
 const PMA_BYTES: usize = 1024;
 const STRIDED_PMA_BYTES: usize = 512;
@@ -69,8 +71,6 @@ const SET_ADDRESS: u8 = 5;
 const SET_CONFIGURATION: u8 = 9;
 const SET_LINE_CODING: u8 = 0x20;
 const SET_CONTROL_LINE: u8 = 0x22;
-const DEV_DESC: u16 = 0x0100;
-const CFG_DESC: u16 = 0x0200;
 const CDC_CLASS: u8 = 0x02;
 const BULK: u8 = 0x02;
 const INTERRUPT: u8 = 0x03;
@@ -290,9 +290,17 @@ impl UsbFs {
     }
 
     pub fn tick(&mut self, us: u64) {
+        self.tick_with_handler(us, false);
+    }
+
+    /// Advance simulated USB time while respecting whether the CPU is currently
+    /// inside an interrupt handler. While in_handler is true, SETUP delivery
+    /// waits for firmware to explicitly re-arm STAT_RX == VALID rather than
+    /// preempting an in-progress control-transfer ISR while STAT_RX == NAK.
+    pub fn tick_with_handler(&mut self, us: u64, in_handler: bool) {
         self.now_us = self.now_us.saturating_add(us);
         self.fnr = self.fnr.wrapping_add((us / 1000) as u16) & 0x7FF;
-        self.poll(true);
+        self.poll(!in_handler);
     }
 
     pub fn advance_us(&mut self, us: u64) {
@@ -315,6 +323,33 @@ impl UsbFs {
                     .unwrap_or(self.connect_after_us == 0);
         }
         true
+    }
+
+    /// Microseconds until the virtual host connects to this controller.
+    pub fn connect_remaining_us(&self) -> Option<u64> {
+        if !matches!(self.link, Link::Wait) || !self.attached() {
+            return None;
+        }
+        let elapsed = self.connected_at.map(|t| self.now_us.saturating_sub(t)).unwrap_or(0);
+        Some(self.connect_after_us.saturating_sub(elapsed))
+    }
+
+    pub fn debug_state(&self) -> String {
+        format!("FS irq={} link={:?} ctrl={:?} current={:?} steps={:?} cntr={:#x} istr={:#x} daddr={:#x} bcdr={:#x} ep={:x?} now={} connected={:?} ready={}",
+        self.irq,self.link,self.ctrl,self.current,self.steps,self.cntr,self.istr,self.daddr,self.bcdr,self.ep,self.now_us,self.connected_at,self.ready)
+    }
+
+    /// Time until the virtual host can generate its next interrupt.
+    pub fn next_host_event_us(&self, in_handler: bool) -> Option<u64> {
+        if let Some(us) = self.connect_remaining_us() {
+            return Some(us);
+        }
+        if matches!(self.link, Link::Wait) || self.irq_asserted() {
+            return None;
+        }
+        let mut next = self.clone();
+        next.tick_with_handler(1, in_handler);
+        next.irq_asserted().then_some(0)
     }
 
     pub fn irq_asserted(&self) -> bool {
@@ -342,6 +377,19 @@ impl UsbFs {
     }
 
     pub fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *TRACE.get_or_init(|| std::env::var_os("JIG_USB_TRACE").is_some());
+        let before = if trace && offset < USB_FS_WINDOW {
+            Some(self.debug_state())
+        } else { None };
+        let result = self.write_inner(offset, size, value);
+        if let Some(before) = before {
+            eprintln!("[usb-write] off={offset:#x} size={size} val={value:#x}\n  before {before}\n  after  {}", self.debug_state());
+        }
+        result
+    }
+
+    fn write_inner(&mut self, offset: u32, size: u32, value: u32) -> bool {
         if offset >= USB_FS_WINDOW {
             let ok = self.pma_write(offset - USB_FS_WINDOW, size, value);
             if ok {
@@ -484,15 +532,13 @@ impl UsbFs {
     }
 
     fn deliver_setup(&mut self, allow_nak_setup: bool) -> bool {
-        // Register reads/writes only deliver SETUP after STAT_RX is VALID so
-        // firmware can finish re-arming COUNT_RX. A later tick may deliver
-        // SETUP while STAT_RX is still NAK.
-        let rx_ready = if allow_nak_setup {
-            (self.ep[0] & EP_STAT_RX) != EP_RX_DIS
-        } else {
-            self.ep_rx_valid(0)
-        };
-        if !rx_ready || (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0 {
+        if (self.ep[0] & (EP_CTR_RX | EP_CTR_TX)) != 0 {
+                return false;
+        }
+        let rx_ready = self.ep_rx_valid(0)
+            || (allow_nak_setup
+                && (self.ep[0] & EP_STAT_RX) != EP_RX_DIS);
+        if !rx_ready {
             return false;
         }
         let setup = self.setup;
@@ -531,6 +577,15 @@ impl UsbFs {
         match self.ctrl {
             Ctrl::DataIn { left } => {
                 self.in_data.extend_from_slice(&data);
+                // The first device descriptor packet already reports the
+                // control endpoint's packet size, which may be below 64.
+                if matches!(self.current, Some(Step::DevDesc(_)))
+                    && self.in_data.len() >= 8
+                    && self.in_data[1] == 1
+                    && matches!(self.in_data[7], 8 | 16 | 32 | 64)
+                {
+                    self.ep0_mps = usize::from(self.in_data[7]);
+                }
                 // A short packet, or enough bytes for the request, ends the
                 // control IN stage. COUNT_TX is the packet length, not the
                 // endpoint max packet size.
@@ -1108,21 +1163,16 @@ fn merge_ep(old: u16, written: u16) -> u16 {
 }
 
 fn packet_for(step: Step, config_value: u8, comm_if: u8) -> [u8; 8] {
-    let (bm, req, value, index, length) = match step {
-        Step::DevDesc(len) => (0x80, GET_DESCRIPTOR, DEV_DESC, 0, len),
-        Step::SetAddr => (0x00, SET_ADDRESS, 7, 0, 0),
-        Step::CfgDesc(len) => (0x80, GET_DESCRIPTOR, CFG_DESC, 0, len),
-        Step::SetCfg => (0x00, SET_CONFIGURATION, u16::from(config_value), 0, 0),
-        Step::LineCoding => (0x21, SET_LINE_CODING, 0, u16::from(comm_if), 7),
-        Step::LineState => (0x21, SET_CONTROL_LINE, 0x0003, u16::from(comm_if), 0),
-    };
-    let mut raw = [0u8; 8];
-    raw[0] = bm;
-    raw[1] = req;
-    raw[2..4].copy_from_slice(&value.to_le_bytes());
-    raw[4..6].copy_from_slice(&index.to_le_bytes());
-    raw[6..8].copy_from_slice(&length.to_le_bytes());
-    raw
+    use crate::usb_host::SetupPacket;
+    match step {
+        Step::DevDesc(len) => SetupPacket::get_device_descriptor(len),
+        Step::SetAddr => SetupPacket::set_address(7),
+        Step::CfgDesc(len) => SetupPacket::get_configuration_descriptor(len),
+        Step::SetCfg => SetupPacket::set_configuration(config_value),
+        Step::LineCoding => SetupPacket::set_line_coding(comm_if),
+        Step::LineState => SetupPacket::set_control_line_state(comm_if, 0x0003),
+    }
+    .to_bytes()
 }
 
 fn aligned(offset: u32, size: u32, limit: u32) -> Option<u32> {
@@ -1551,6 +1601,7 @@ mod tests {
         wr(&mut usb, 0, u32::from(value));
         clear_ctr_tx(&mut usb, 0);
         usb.tick(0);
+        usb.tick(1);
 
         assert_eq!(rd(&mut usb, DADDR) as u16, 0x87);
         assert_eq!((rd(&mut usb, 0) as u16 & EP_STAT_TX) >> 4, STAT_NAK);
@@ -1588,6 +1639,7 @@ mod tests {
             clear_ctr_tx(&mut usb, 0);
             set_stat_rx(&mut usb, 0, STAT_NAK);
             usb.tick(0);
+            usb.tick(1);
 
             let cfg = pma_read_bytes(&mut usb, 0x80, 8);
             assert_eq!(cfg[1], GET_DESCRIPTOR);
@@ -1783,6 +1835,7 @@ mod tests {
         clear_ctr_rx(&mut usb, 0);
         assert_eq!((usb.ep[0] & EP_STAT_RX) >> 12, STAT_NAK);
         usb.tick(0);
+        usb.tick(1);
 
         assert_ne!(usb.ep[0] & EP_CTR_RX, 0);
         let next = pma_read_bytes(&mut usb, 0x80, 8);

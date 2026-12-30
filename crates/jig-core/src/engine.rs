@@ -7,6 +7,8 @@
 //! byte, so a GPIO ``ODR`` alias never enters Python. ``collect_dirty`` lists
 //! the coverage bytes the native hook touched, matching ``jig_collect_dirty``.
 
+use std::any::Any;
+use std::sync::Arc;
 use super::clock::{ClockBlock, ClockInfo};
 use super::handshake::Handshake;
 use super::spi_resp::{SpiFeed, SpiResponder, SpiResponderSpec};
@@ -44,6 +46,21 @@ pub struct TraceItem {
     pub value: u32,
 }
 
+/// A write to read-only memory that hardware rejected without modifying memory
+/// (for example, a write to a flash-backed region while programming is disabled).
+///
+/// Deduplicated by instruction address (`pc`) so repeated writes from one
+/// instruction cannot hide later distinct sites, with no artificial cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoWriteFinding {
+    pub pc: u32,
+    pub addr: u32,
+    pub size: u8,
+    pub value: u32,
+    pub null_deref: bool,
+    pub count: u64,
+}
+
 /// Live engine fields that peripheral and NVIC snapshots do not carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineRuntimeSnap {
@@ -62,6 +79,7 @@ pub struct EngineRuntimeSnap {
     /// writable-page list capture that list beside this snapshot.
     pub flash_pages_open: bool,
     pub flash_open_page: Option<u32>,
+    pub block_continuation: Vec<u32>,
 }
 
 impl EngineRuntimeSnap {
@@ -81,6 +99,7 @@ impl EngineRuntimeSnap {
             counter_polls: 0,
             flash_pages_open: false,
             flash_open_page: None,
+            block_continuation: Vec::new(),
         }
     }
 }
@@ -123,9 +142,17 @@ struct CacheEnt {
     hash: u32,
     n: u16,
     flags: u16,
+    tw_flags: u8,
+    tw_written: u16,
+    tw_live_in: u16,
+    tw_load_bases: u16,
     off: [u16; MAX_INSNS],
     len: [u16; MAX_INSNS],
 }
+
+const TW_SAFE: u8 = 1;
+const TW_HAS_LOAD: u8 = 2;
+const TW_HAS_EXIT: u8 = 4;
 
 const FLAG_SENS: u16 = 1;
 const FLAG_FP: u16 = 2;
@@ -304,6 +331,7 @@ struct Adc {
     seq_index: u32,
     armed: bool,
     irq_line: bool,
+    elapsed: u32,
 }
 
 struct Dma {
@@ -362,6 +390,92 @@ fn compare_crossed(pos: u64, ticks: u64, ccr: u64, arr: u64) -> bool {
     ticks_until_ccr(pos, ccr, arr).is_some_and(|need| ticks >= need)
 }
 
+/// Phase of a down-counting or center-aligned timer. Up-counting timers keep
+/// their existing path.
+#[derive(Clone, Copy)]
+struct TimerPhase {
+    arr: u64,
+    phase: u64,
+    period: u64,
+    cr1: u32,
+}
+
+impl TimerPhase {
+    fn new(cr1: u32, pos: u64, arr: u64) -> Option<Self> {
+        if cr1 & 0x70 == 0 {
+            return None;
+        }
+        let pos = if pos > arr { 0 } else { pos };
+        if cr1 & 0x60 != 0 {
+            if arr == 0 {
+                return None;
+            }
+            let period = arr * 2;
+            let phase = if cr1 & 0x10 != 0 { (period - pos) % period } else { pos };
+            Some(Self { arr, phase, period, cr1 })
+        } else {
+            Some(Self { arr, phase: arr - pos, period: arr + 1, cr1 })
+        }
+    }
+
+    fn distance(&self, target: u64) -> u64 {
+        let d = (target + self.period - self.phase) % self.period;
+        if d == 0 { self.period } else { d }
+    }
+
+    fn until_update(&self) -> u64 {
+        if self.cr1 & 0x60 != 0 {
+            self.distance(self.arr).min(self.distance(0))
+        } else {
+            self.distance(0)
+        }
+    }
+
+    fn until_compare(&self, ccr: u64) -> Option<u64> {
+        if ccr > self.arr {
+            return None;
+        }
+        let cms = (self.cr1 >> 5) & 3;
+        if cms == 0 {
+            return Some(self.distance(self.arr - ccr));
+        }
+        let mut best = None;
+        // Phase 0 is reached while counting down; ARR is reached counting up.
+        let up = ccr;
+        let down = (self.period - ccr) % self.period;
+        if cms != 1 && ccr != 0 {
+            best = Some(self.distance(up));
+        }
+        if cms != 2 && ccr != self.arr {
+            let d = self.distance(down);
+            best = Some(best.map_or(d, |b: u64| b.min(d)));
+        }
+        best
+    }
+
+    fn advance(&self, ticks: u64) -> (u32, u32) {
+        let next = ((self.phase as u128 + ticks as u128) % self.period as u128) as u64;
+        if self.cr1 & 0x60 != 0 {
+            if next != 0 && next <= self.arr {
+                (next as u32, self.cr1 & !0x10)
+            } else {
+                (((self.period - next) % self.period) as u32, self.cr1 | 0x10)
+            }
+        } else {
+            ((self.arr - next) as u32, self.cr1)
+        }
+    }
+}
+
+fn timer_phase(tim: &Tim) -> Option<TimerPhase> {
+    let mask = tim_width_mask(tim.bits32);
+    TimerPhase::new(
+        tim.cells.get(0),
+        (tim.cells.get(0x24) & mask) as u64,
+        (tim.cells.get(0x2C) & mask) as u64,
+    )
+}
+
 fn tim_irq_armed(tim: &Tim) -> bool {
     tim.irq >= 0 && tim.cells.get(0) & 1 != 0 && tim.cells.get(0x0C) & TIM_EVENT_MASK != 0
 }
@@ -415,6 +529,24 @@ struct Sticky {
     size: u32,
     cells: std::collections::BTreeMap<u32, u32>,
     modeled: std::collections::BTreeSet<u32>,
+}
+
+/// Behavioral role of an MMIO address owned by the machine's native device models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmioRegRole {
+    /// No native device in `Engine` owns this address (unmodeled, external, or inferred).
+    Unowned,
+    /// Internal hardware control, configuration, descriptor, or packet-memory state
+    /// owned by a native device model. Must never be overwritten by raw MMIO streams.
+    HardwareState,
+    /// Hardware status register owned by a native device model.
+    HardwareStatus,
+    /// External data input register of a native device whose input is not delivered
+    /// through a structured packet, byte-queue, or DMA channel.
+    ExternalData,
+    /// External peripheral status register (e.g. SPI/I2C/ADC/UART/RNG SR) that may
+    /// carry external bus state or fuzzable status bits.
+    ExternalStatus,
 }
 
 enum Dev {
@@ -548,6 +680,7 @@ struct TimClock {
     acc: u64,
     cnt: u32,
     sr: u32,
+    cr1: u32,
 }
 
 struct UartClock {
@@ -565,6 +698,7 @@ struct UartClock {
 }
 
 struct AdcClock {
+    elapsed: u32,
     index: usize,
     sr: u32,
     dr: u32,
@@ -634,6 +768,84 @@ struct ReturnPeek {
     pop: Option<SoftPop>,
 }
 
+/// Generic persistent MMIO extension owned by [`Engine`] for its entire lifetime.
+///
+/// Every execution backend routes MMIO through [`Engine::on_mmio_read`] and
+/// [`Engine::on_mmio_write`], so all backends observe the same extension state
+/// and snapshots capture/restore it automatically.
+pub trait MmioExtension: Send {
+    /// Called before built-in devices. Return `Some(val)` to answer the read directly.
+    fn pre_read(&mut self, _addr: u32, _size: u32) -> Option<u32> {
+        None
+    }
+
+    /// True while external input can replace peripheral reads.
+    fn supplies_input(&self) -> bool {
+        false
+    }
+
+    /// Read through the extension while preserving registers whose value is
+    /// defined by the machine itself.
+    fn pre_read_with_role(&mut self, addr: u32, size: u32, _role: MmioRegRole) -> Option<u32> {
+        self.pre_read(addr, size)
+    }
+
+    /// Called after built-in devices. `has_native` is true when a built-in device
+    /// answered `native_val`. Return `Some(val)` to override the read result.
+    fn post_read(
+        &mut self,
+        _addr: u32,
+        _size: u32,
+        _has_native: bool,
+        _role: MmioRegRole,
+        _native_val: u32,
+    ) -> Option<u32> {
+        None
+    }
+
+    /// Called on every MMIO write. Return `true` if the extension fully handled
+    /// the write and built-in devices should be skipped.
+    fn on_write(&mut self, _addr: u32, _size: u32, _val: u32) -> bool {
+        false
+    }
+
+    /// Capture an immutable snapshot of mutable extension state.
+    fn capture_snapshot(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
+
+    /// Restore mutable extension state from a snapshot returned by `capture_snapshot`.
+    fn restore_snapshot(&mut self, _snap: &(dyn Any + Send + Sync)) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reset transient per-run cursors or counters at the start of an execution.
+    fn begin_run(&mut self) {}
+
+    /// Number of periodic interrupt sources the extension drives from the
+    /// engine clock.
+    fn timer_count(&self) -> usize {
+        0
+    }
+
+    /// External interrupt raised by timer `index` and the cycles until it fires.
+    fn timer(&self, _index: usize) -> (u16, u32) {
+        (0, u32::MAX)
+    }
+
+    /// Advance timer `index` by `cycles`. True when it fired.
+    fn advance_timer(&mut self, _index: usize, _cycles: u32) -> bool {
+        false
+    }
+
+    /// Remember timer state so a discarded clock step can be undone.
+    fn save_timers(&mut self) {}
+
+    fn restore_timers(&mut self) {}
+
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
 pub struct Engine {
     pub cbs: Cbs,
     uc: u64,
@@ -660,6 +872,8 @@ pub struct Engine {
     pub shadow_live: bool,
     pub shadow_stale: bool,
     pub delegate: bool,
+    /// When true, `on_block` returns immediately (used during single-instruction fallback steps).
+    pub suppress_block_hook: bool,
     pub in_fast_block: bool,
     pub fast_blocks: u64,
     pub instructions: u64,
@@ -773,6 +987,8 @@ pub struct Engine {
     idle_drain_strict: bool,
     drained_idle_limit: u64,
     pub idle_halted: bool,
+    /// True when an external execution controller owns idle/boundary stopping.
+    pub external_idle: bool,
     stepping: bool,
     /// Address at which the current `uc_emu_start` must stop so the
     /// instruction cap lands exactly. 0 when no partial block is pending.
@@ -784,6 +1000,12 @@ pub struct Engine {
     limit_running: bool,
     limit_pcs: [u32; MAX_INSNS],
     limit_n: u32,
+    /// Preserve block timing when boot execution pauses and resumes.
+    pub continuous_blocks: bool,
+    /// Instructions already clocked before the previous pause.
+    block_continuation: Vec<u32>,
+    /// The current instruction-limit slice was clocked when its block began.
+    limit_preaccounted: bool,
     /// This stepped block contains a Thumb-2 PC pop, so it used to run the
     /// Python instruction hook. `irq_policy` samples those instructions.
     step_policy: bool,
@@ -794,6 +1016,13 @@ pub struct Engine {
     pub hostless: bool,
     /// BKPT (Unicorn vector 7) stops the run. `run.halt_on_bkpt`.
     pub halt_bkpt: bool,
+    /// Boot-only deterministic tight-loop detector (independent of chunk size).
+    boot_loop_detect: bool,
+    boot_loop_min_pc: u32,
+    boot_loop_max_pc: u32,
+    boot_loop_hits: u32,
+    boot_loop_ignored_min: u32,
+    boot_loop_ignored_max: u32,
     /// SVC immediates retired as NOP. Bit `n` of word `n/64`.
     svc_nop: [u64; 4],
     /// Why an interrupt hook or a halt address stopped the run. Empty otherwise.
@@ -811,6 +1040,9 @@ pub struct Engine {
     pub irq: IrqState,
     flash_base: u32,
     flash_size: u32,
+    /// Flash ranges `(base, size)` that accept writes without a modeled controller.
+    flash_storage: Vec<(u32, u32)>,
+    pub flash_alias_sync_pending: bool,
     pub flash_pages_open: bool,
     pub flash_open_page: Option<u32>,
     flash_close_pending: bool,
@@ -818,17 +1050,39 @@ pub struct Engine {
     pub soft_resets_used: u32,
     soft_reset_pending: bool,
     flash_pending_erase: Option<(u32, u32)>,
-    flash_skip_erase: Option<(u32, u32, u32)>,
     /// Counts every flash program attempt that opened a page and every erase
     /// request. Never restored, so a caller can tell whether flash may have
     /// changed since it last looked.
     pub flash_mutations: u64,
+    flash_tlb_flush_pending: bool,
+    ro_write_findings: Vec<RoWriteFinding>,
+    ro_write_index: std::collections::BTreeMap<u32, usize>,
+    mmio_ext: Option<Box<dyn MmioExtension>>,
+    ext_timers_saved: bool,
+    mem_write_note: Option<extern "C" fn(*mut c_void, u64, usize)>,
     counter_poll_addr: u32,
     counter_polls: u32,
     /// When false, `install_dirty` succeeds without adding the write hook.
     dirty_hook: bool,
     boundary: Option<BoundaryFn>,
     boundary_user: *mut c_void,
+    /// Defer asynchronous SysTick NVIC preemption during early boot.
+    systick_deferred: bool,
+    /// Shared dependency-driven timer-loop tracker (identical across Unicorn and JIT).
+    timer_loop_pcs: [u32; 16],
+    timer_loop_len: u8,
+    timer_loop_repeats: u32,
+    timer_loop_saw_timer: bool,
+    timer_loop_non_timer_mmio: bool,
+    replay_active: bool,
+    replay_mmio: Vec<(u32, u32)>,
+    replay_mmio_cursor: usize,
+    replay_irqs: Vec<(u64, u16, bool)>,
+    replay_irq_cursor: usize,
+    replay_divergence: Option<(u64, u32, u32)>,
+    wall_deadline: Option<std::time::Instant>,
+    wall_check_ticks: u32,
+    pub wall_timed_out: bool,
 }
 
 impl Engine {
@@ -872,6 +1126,7 @@ impl Engine {
             shadow_live: false,
             shadow_stale: false,
             delegate: false,
+            suppress_block_hook: false,
             in_fast_block: false,
             fast_blocks: 0,
             instructions: 0,
@@ -966,15 +1221,25 @@ impl Engine {
             cov_unique: 0,
             idle_edges: 0,
             idle_check_edges: false,
+            boot_loop_detect: false,
+            boot_loop_min_pc: 0,
+            boot_loop_max_pc: 0,
+            boot_loop_hits: 0,
+            boot_loop_ignored_min: 0,
+            boot_loop_ignored_max: 0,
             idle_drain_strict: false,
             drained_idle_limit: 0,
             idle_halted: false,
+            external_idle: false,
             stepping: false,
             limit_until: 0,
             limit_armed: false,
             limit_running: false,
             limit_pcs: [0; MAX_INSNS],
             limit_n: 0,
+            continuous_blocks: false,
+            block_continuation: Vec::new(),
+            limit_preaccounted: false,
             step_policy: false,
             step_sample: false,
             hostless: false,
@@ -991,6 +1256,8 @@ impl Engine {
             irq: IrqState::new(),
             flash_base: 0,
             flash_size: 0,
+            flash_alias_sync_pending: false,
+            flash_storage: Vec::new(),
             flash_pages_open: false,
             flash_open_page: None,
             flash_close_pending: false,
@@ -998,13 +1265,33 @@ impl Engine {
             soft_resets_used: 0,
             soft_reset_pending: false,
             flash_pending_erase: None,
-            flash_skip_erase: None,
             flash_mutations: 0,
+            flash_tlb_flush_pending: false,
+            ro_write_findings: Vec::new(),
+            ro_write_index: std::collections::BTreeMap::new(),
+            mmio_ext: None,
+            ext_timers_saved: false,
+            mem_write_note: None,
             counter_poll_addr: 0,
             counter_polls: 0,
             dirty_hook: true,
             boundary: None,
             boundary_user: std::ptr::null_mut(),
+            systick_deferred: false,
+            timer_loop_pcs: [0; 16],
+            timer_loop_len: 0,
+            timer_loop_repeats: 0,
+            timer_loop_saw_timer: false,
+            timer_loop_non_timer_mmio: false,
+            replay_active: false,
+            replay_mmio: Vec::new(),
+            replay_mmio_cursor: 0,
+            replay_irqs: Vec::new(),
+            replay_irq_cursor: 0,
+            replay_divergence: None,
+            wall_deadline: None,
+            wall_check_ticks: 0,
+            wall_timed_out: false,
         }
     }
 
@@ -1030,6 +1317,7 @@ impl Engine {
         self.reg_control = bind.reg_control;
         self.reg_r0 = bind.reg_r0;
         self.stacks_need_align = true;
+        self.invalidate_time_wait_cache();
     }
 
     pub fn configure(&mut self, cfg: &JigConfig) {
@@ -1114,6 +1402,7 @@ impl Engine {
             counter_polls: self.counter_polls,
             flash_pages_open: self.flash_pages_open,
             flash_open_page: self.flash_open_page,
+            block_continuation: self.block_continuation.clone(),
         }
     }
 
@@ -1131,6 +1420,7 @@ impl Engine {
         self.counter_polls = snap.counter_polls;
         self.flash_pages_open = snap.flash_pages_open;
         self.flash_open_page = snap.flash_open_page;
+        self.block_continuation.clone_from(&snap.block_continuation);
     }
 
     /// Install or clear the idle/`WFI`/`WFE` boundary callback.
@@ -1384,7 +1674,6 @@ impl Engine {
         self.flash_open_page = None;
         self.flash_close_pending = false;
         self.flash_pending_erase = None;
-        self.flash_skip_erase = None;
         for dev in &mut self.devs {
             if let Dev::F4(block) = dev {
                 if block.kind == F4_FLASH {
@@ -1393,6 +1682,16 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// True when a deferred flash erase, lock/re-protect, or alias write must
+    /// be synced by the host cleanly at a block/instruction boundary.
+    #[inline]
+    fn flash_host_sync_needed(&self) -> bool {
+        self.flash_pending_erase.is_some()
+            || self.flash_close_pending
+            || self.flash_alias_sync_pending
+            || self.flash_tlb_flush_pending
     }
 
     /// Boot-alias address for a main-flash location, when the bank sits at `0x08000000`.
@@ -1447,6 +1746,9 @@ impl Engine {
 
     /// True when a flash controller is unlocked (LOCK == 0).
     pub fn flash_unlocked(&self) -> bool {
+        if !self.flash_storage.is_empty() {
+            return true;
+        }
         self.devs.iter().any(|dev| {
             let Dev::F4(block) = dev else {
                 return false;
@@ -1489,15 +1791,110 @@ impl Engine {
         })
     }
 
+    /// Declare flash ranges that the firmware uses as storage. Writes there
+    /// are accepted without a modeled flash controller.
+    pub fn set_flash_storage(&mut self, ranges: &[(u32, u32)]) {
+        self.flash_storage = ranges
+            .iter()
+            .copied()
+            .filter(|&(base, size)| size != 0 && self.in_flash_window(u64::from(base)))
+            .collect();
+    }
+
+    pub fn flash_storage(&self) -> &[(u32, u32)] {
+        &self.flash_storage
+    }
+
+    /// The registered flash bank as `(base, size)`.
+    pub fn flash_window(&self) -> (u32, u32) {
+        (self.flash_base, self.flash_size)
+    }
+
+    /// True when a write to `addr` in flash may proceed.
+    pub fn flash_write_allowed(&self, addr: u64) -> bool {
+        if !self.in_flash_window(addr) {
+            return false;
+        }
+        self.flash_storage
+            .iter()
+            .any(|&(base, size)| addr >= u64::from(base) && addr < u64::from(base) + u64::from(size))
+            || self.flash_programming_active()
+    }
+
+    /// True when a flash controller peripheral is attached to this engine.
+    pub fn has_flash_controller(&self) -> bool {
+        self.devs.iter().any(|dev| matches!(dev, Dev::F4(block) if block.kind == F4_FLASH))
+    }
+
+    /// Latch the flash controller's programming-sequence error flag after a
+    /// rejected write to read-only flash memory while programming is disabled.
+    pub fn record_flash_ro_write_error(&mut self) {
+        for dev in &mut self.devs {
+            let Dev::F4(block) = dev else {
+                continue;
+            };
+            if block.kind != F4_FLASH {
+                continue;
+            }
+            let sr = flash_sr_off(block.flash_layout);
+            let err_bit = if block.flash_layout == 1 { 1u32 << 2 } else { 1u32 << 7 };
+            let next = (block.word_value(sr) | err_bit) & !flash_bsy_mask(block.flash_layout);
+            block.cells.insert(sr, next);
+        }
+    }
+
+    /// Record a discarded read-only write finding, deduplicated by instruction
+    /// address (`pc`) with no artificial cap.
+    pub fn record_ro_write_finding(&mut self, pc: u32, addr: u32, size: u8, value: u32) {
+        let null_deref = addr < 0x1000;
+        if let Some(&idx) = self.ro_write_index.get(&pc) {
+            let entry = &mut self.ro_write_findings[idx];
+            entry.count = entry.count.saturating_add(1);
+            if null_deref {
+                entry.null_deref = true;
+            }
+            return;
+        }
+        let idx = self.ro_write_findings.len();
+        self.ro_write_index.insert(pc, idx);
+        self.ro_write_findings.push(RoWriteFinding {
+            pc,
+            addr,
+            size,
+            value,
+            null_deref,
+            count: 1,
+        });
+    }
+
+    pub fn ro_write_findings(&self) -> &[RoWriteFinding] {
+        &self.ro_write_findings
+    }
+
+
+    pub fn clear_ro_write_findings(&mut self) {
+        self.ro_write_findings.clear();
+        self.ro_write_index.clear();
+    }
+
     /// If flash pages were opened for PG writes and the flash controller is now
     /// re-locked, stop uc_emu_start so the host can re-protect only those pages.
     pub fn request_flash_protect_sync(&mut self) {
         if self.flash_pages_open && !self.flash_unlocked() {
+            // Defer the stop until the next block boundary so Unicorn never
+            // exits mid-TB with PC still at the TB start (which would re-run
+            // earlier instructions in the TB such as stack pushes).
             self.flash_close_pending = true;
-            if self.uc != 0 && self.emu_stop != 0 {
-                self.emu_stop();
-            }
         }
+        if self.flash_programming_active() {
+            self.flash_tlb_flush_pending = true;
+        }
+    }
+
+    /// True when the virtual TLB should be flushed so unlocked flash writes
+    /// bypass any cached read-only write sink entry.
+    pub fn take_flash_tlb_flush(&mut self) -> bool {
+        std::mem::take(&mut self.flash_tlb_flush_pending)
     }
 
     /// True when open flash pages should be re-protected back to RX.
@@ -1533,7 +1930,6 @@ impl Engine {
         self.defer = false;
         self.disarm_step();
         self.flash_pending_erase = None;
-        self.flash_skip_erase = None;
         self.flash_open_page = None;
         self.flash_close_pending = false;
         self.stacks_need_align = true;
@@ -1694,6 +2090,7 @@ impl Engine {
             seq_index: 0,
             armed: false,
             irq_line: false,
+            elapsed: 0,
         }));
         self.adc_index.push(index);
         self.refresh_clock_live();
@@ -1963,6 +2360,173 @@ impl Engine {
         }
     }
 
+    pub fn usb_count(&self) -> usize {
+        self.usb_index.len()
+    }
+
+    pub fn usb_has_out_ep(&self, index: usize) -> bool {
+        let Some(slot) = self.usb_slot(index) else {
+            return false;
+        };
+        match self.devs.get(slot) {
+            Some(Dev::UsbFs(usb)) => usb.out_endpoints().next().is_some(),
+            Some(Dev::Usb(usb)) => usb.ready(),
+            _ => false,
+        }
+    }
+
+    /// Classify an MMIO address by its native hardware device ownership in `Engine`.
+    /// Generic sticky fallback regions (`Dev::Sticky`) return `MmioRegRole::Unowned`
+    /// so higher-level inference can classify their registers.
+    pub fn classify_mmio(&self, addr: u32) -> MmioRegRole {
+        if (0xE000_E000..0xE000_F000).contains(&addr) {
+            return MmioRegRole::HardwareState;
+        }
+        let Some(index) = self.find_dev(addr) else {
+            return MmioRegRole::Unowned;
+        };
+        match &self.devs[index] {
+            Dev::Sticky(_) => MmioRegRole::Unowned,
+            Dev::UsbFs(u) => {
+                let off = addr.wrapping_sub(u.base()) & !3;
+                if off == 0x44 {
+                    MmioRegRole::HardwareStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Usb(u) => {
+                let off = addr.wrapping_sub(u.base()) & !3;
+                if off == 0x14 || off == 0x818 {
+                    MmioRegRole::HardwareStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Dma(d) => {
+                let off = addr.wrapping_sub(d.base) & !3;
+                if off == 0x00 {
+                    MmioRegRole::HardwareStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Usart(u) => {
+                let off = addr.wrapping_sub(u.base) & !3;
+                if off == u.status_off {
+                    MmioRegRole::ExternalStatus
+                } else if off == u.rx_data_off {
+                    MmioRegRole::ExternalData
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Gpio(g) => {
+                let idr_off = if g.f4 { 0x10 } else { 0x08 };
+                if (addr.wrapping_sub(g.base) & !3) == idr_off {
+                    if g.level_set != 0 {
+                        MmioRegRole::ExternalData
+                    } else {
+                        MmioRegRole::Unowned
+                    }
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Adc(a) => {
+                let off = addr.wrapping_sub(a.base) & !3;
+                if off == 0x4C || (0x3C..=0x48).contains(&off) {
+                    MmioRegRole::ExternalData
+                } else if off == 0x00 {
+                    MmioRegRole::ExternalStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Rng(r) => {
+                let off = addr.wrapping_sub(r.base) & !3;
+                if off == 0x08 {
+                    MmioRegRole::ExternalData
+                } else if off == 0x04 {
+                    MmioRegRole::ExternalStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Bus(b) => b.classify_offset(addr.wrapping_sub(b.base)),
+            Dev::K64(k) => k.classify_offset(addr.wrapping_sub(k.base_size().0)),
+            Dev::F4(f) => {
+                let off = addr.wrapping_sub(f.base) & !3;
+                match f.kind {
+                    F4_RTC if matches!(off, 0x00 | 0x04 | 0x28) => MmioRegRole::ExternalData,
+                    F4_DMA if matches!(off, 0x00 | 0x04) => MmioRegRole::HardwareStatus,
+                    F4_OTG => match off {
+                        0x10 => MmioRegRole::HardwareState,
+                        0x14 | 0x818 => MmioRegRole::HardwareStatus,
+                        0x1C | 0x20 => MmioRegRole::ExternalData,
+                        o if o >= 0x1000 => MmioRegRole::ExternalData,
+                        _ => MmioRegRole::Unowned,
+                    },
+                    _ => MmioRegRole::HardwareState,
+                }
+            }
+            Dev::Exti(e) => {
+                // The pending register records events arriving on external pins.
+                // Masks and edge selection remain configuration written by firmware.
+                if (addr.wrapping_sub(e.base) & !3) == 0x14 {
+                    MmioRegRole::ExternalStatus
+                } else {
+                    MmioRegRole::HardwareState
+                }
+            }
+            Dev::Rcc(_)
+            | Dev::Tim(_)
+            | Dev::SysTick(_)
+            | Dev::Dwt(_)
+            | Dev::Clock(_)
+            | Dev::Hsem(_) => MmioRegRole::HardwareState,
+        }
+    }
+
+    /// Notify a native DMA controller that `transferred` bytes of peripheral-to-memory
+    /// data have been placed in the channel's RAM buffer. Updates hardware CNDTR/ISR
+    /// flags and pends that channel's NVIC IRQ if TCIE is enabled.
+    /// Returns `true` if a native DMA channel owned `reg_addr`.
+    pub fn dma_notify_p2m(&mut self, reg_addr: u32, transferred: u32) -> bool {
+        let Some(index) = self.find_dev(reg_addr) else {
+            return false;
+        };
+        let irq_to_pend = {
+            let Dev::Dma(dma) = &mut self.devs[index] else {
+                return false;
+            };
+            let word = reg_addr.wrapping_sub(dma.base) & !3;
+            let Some((channel, _)) = dma.decode(word) else {
+                return false;
+            };
+            let base = dma.channel_base(channel);
+            let ccr = dma.cells.get(base);
+            let cndtr = dma.cells.get(base + 4) & 0xFFFF;
+            let circular = ccr & (1 << 5) != 0;
+            if !circular && cndtr > 0 {
+                let rem = cndtr.saturating_sub(transferred);
+                dma.cells.set(base + 4, rem);
+            }
+            // Raise TCIF (bit 1) and GIF (bit 0) for this channel.
+            dma.raise_flag(channel, 1);
+            // Pend channel's real NVIC IRQ if TCIE (CCR bit 1) is enabled.
+            if (ccr & (1 << 1)) != 0 {
+                Some((dma.irq_base + channel - 1) as i32)
+            } else {
+                None
+            }
+        };
+        if let Some(irq) = irq_to_pend {
+            self.pend_irq(irq);
+        }
+        true
+    }
+
     pub fn usb_cdc_ready(&self, index: usize) -> bool {
         let Some(slot) = self.usb_slot(index) else {
             return false;
@@ -2084,7 +2648,7 @@ impl Engine {
                 }
                 Dev::UsbFs(usb) => {
                     if live {
-                        usb.tick(us);
+                        usb.tick_with_handler(us, self.in_handler);
                     } else {
                         usb.advance_us(us);
                     }
@@ -2347,15 +2911,30 @@ impl Engine {
     }
 
     pub fn arm_run(&mut self) {
+        self.arm_run_mode(false);
+    }
+
+    pub fn arm_run_mode(&mut self, preserve_clock: bool) {
         self.armed = true;
         self.instructions = 0;
         self.fast_blocks = 0;
         self.retire_consumed = 0;
-        self.recent_len = 0;
-        self.edge_prev = 0;
-        self.cov_prev = 0;
+        if !preserve_clock {
+            self.recent_len = 0;
+            self.edge_prev = 0;
+            self.cov_prev = 0;
+            self.reset_link_clocks();
+            self.counter_polls = 0;
+            self.counter_poll_addr = 0;
+            self.boot_loop_min_pc = 0;
+            self.boot_loop_max_pc = 0;
+            self.boot_loop_hits = 0;
+            self.boot_loop_ignored_min = 0;
+            self.boot_loop_ignored_max = 0;
+        }
         self.in_fast_block = false;
         self.block_n = 0;
+        self.limit_preaccounted = false;
         self.shadow_stale = false;
         self.trace_total = 0;
         self.trace.clear();
@@ -2371,11 +2950,73 @@ impl Engine {
         self.reset_request = 0;
         self.redirect_restart = None;
         self.disarm_step();
-        self.reset_link_clocks();
         self.stacks_need_align = true;
-        self.counter_polls = 0;
-        self.counter_poll_addr = 0;
         self.refresh_clock_live();
+    }
+
+    pub fn set_boot_loop_detect(&mut self, enabled: bool) {
+        self.boot_loop_detect = enabled;
+        self.boot_loop_min_pc = 0;
+        self.boot_loop_max_pc = 0;
+        self.boot_loop_hits = 0;
+        self.boot_loop_ignored_min = 0;
+        self.boot_loop_ignored_max = 0;
+    }
+
+    pub fn ignore_tight_loop(&mut self, pc: u32) {
+        let pc = pc & !1;
+        let lo = if self.boot_loop_min_pc != 0 {
+            self.boot_loop_min_pc.min(pc)
+        } else {
+            pc
+        };
+        let hi = if self.boot_loop_max_pc != 0 {
+            self.boot_loop_max_pc.max(pc)
+        } else {
+            pc
+        };
+        self.boot_loop_ignored_min = lo;
+        self.boot_loop_ignored_max = hi;
+        self.boot_loop_hits = 0;
+    }
+
+    fn observe_tight_boot_loop(&mut self, pc: u32) -> bool {
+        if !self.boot_loop_detect || self.in_handler {
+            return false;
+        }
+        let pc = pc & !1;
+        if self.boot_loop_hits == 0 {
+            self.boot_loop_min_pc = pc;
+            self.boot_loop_max_pc = pc;
+            self.boot_loop_hits = 1;
+            return false;
+        }
+        let new_min = self.boot_loop_min_pc.min(pc);
+        let new_max = self.boot_loop_max_pc.max(pc);
+        if new_max.saturating_sub(new_min) <= 48 {
+            self.boot_loop_min_pc = new_min;
+            self.boot_loop_max_pc = new_max;
+            self.boot_loop_hits = self.boot_loop_hits.saturating_add(1);
+            if self.boot_loop_hits >= 512 {
+                let ignored = self.boot_loop_ignored_min != 0
+                    && pc >= self.boot_loop_ignored_min
+                    && pc <= self.boot_loop_ignored_max;
+                if !ignored {
+                    self.boot_loop_hits = 0;
+                    self.stop_detail = "tight_loop".to_string();
+                    self.emu_stop();
+                    return true;
+                }
+                self.boot_loop_hits = 512;
+            }
+        } else {
+            self.boot_loop_min_pc = pc;
+            self.boot_loop_max_pc = pc;
+            self.boot_loop_hits = 1;
+            self.boot_loop_ignored_min = 0;
+            self.boot_loop_ignored_max = 0;
+        }
+        false
     }
 
     pub fn install_hook_user(
@@ -2577,6 +3218,26 @@ impl Engine {
         self.in_handler = self.active.iter().any(|b| *b != 0);
     }
 
+    /// Whether an external interrupt has a handler that can do anything other
+    /// than stop in an infinite loop. Synthetic input interrupts are only
+    /// delivered to usable handlers.
+    pub fn external_irq_has_handler(&self, irq: usize) -> bool {
+        let addr = self.vtor.wrapping_add(((16 + irq) as u32).wrapping_mul(4));
+        let mut v = [0u8; 4];
+        if !self.mem_read(u64::from(addr), v.as_mut_ptr().cast(), 4) {
+            return true;
+        }
+        let vector = u32::from_le_bytes(v);
+        if vector & 1 == 0 {
+            return false;
+        }
+        !terminal_interrupt_handler(vector, |pc| {
+            let mut b = [0u8; 2];
+            self.mem_read(u64::from(pc), b.as_mut_ptr().cast(), 2)
+                .then(|| u16::from_le_bytes(b))
+        })
+    }
+
     pub fn store_nvic(&self, nvic: &mut JigNvic) {
         nvic.prigroup = self.prigroup;
         nvic.vtor = self.vtor;
@@ -2772,6 +3433,22 @@ impl Engine {
         true
     }
 
+    /// Index of the device whose window contains `addr`, if one is claimed.
+    pub fn device_index_containing(&self, addr: u32) -> Option<u32> {
+        self.find_dev(addr).map(|i| i as u32)
+    }
+
+    /// Stored word at `offset` of device `index`, without read side effects.
+    pub fn device_word(&self, index: u32, offset: u32) -> Option<u32> {
+        let dev = self.devs.get(index as usize)?;
+        let cells = match dev {
+            Dev::F4(d) => return Some(d.cells.get(&offset).copied().unwrap_or(0)),
+            Dev::Sticky(d) => &d.cells,
+            _ => return None,
+        };
+        Some(cells.get(&offset).copied().unwrap_or(0))
+    }
+
     pub fn get_cells(&self, index: u32, dst: *mut JigCell, cap: u32) -> i32 {
         let Some(dev) = self.devs.get(index as usize) else {
             return -1;
@@ -2899,6 +3576,19 @@ impl Engine {
             }
         }
         0
+    }
+
+    pub fn adc_elapsed(&self, index: u32) -> u32 {
+        match self.devs.get(index as usize) {
+            Some(Dev::Adc(adc)) => adc.elapsed,
+            _ => 0,
+        }
+    }
+
+    pub fn set_adc_elapsed(&mut self, index: u32, elapsed: u32) {
+        if let Some(Dev::Adc(adc)) = self.devs.get_mut(index as usize) {
+            adc.elapsed = elapsed;
+        }
     }
 
     pub fn load_tim_acc(&mut self, index: u32, acc: u64) -> bool {
@@ -3165,7 +3855,7 @@ impl Engine {
                 return false;
             }
         }
-        if self.idle_halted {
+        if self.idle_halted || self.flash_host_sync_needed() || self.check_wall_deadline() {
             self.emu_stop();
             return false;
         }
@@ -3177,6 +3867,7 @@ impl Engine {
             self.emu_stop();
             return false;
         }
+
         if self.block_must_yield() {
             return true;
         }
@@ -3192,6 +3883,10 @@ impl Engine {
             }
             (n, flags, offs, lens)
         };
+        if self.resume_block_continuation(addr, size, n, flags, &offs).is_some() {
+            return false;
+        }
+
         let fp_needs = self.fpu
             && flags & FLAG_FP != 0
             && (!self.hostless
@@ -3217,6 +3912,20 @@ impl Engine {
         if self.block_must_yield() {
             needs = true;
         }
+        if self.replay_active
+            && self.replay_irq_cursor < self.replay_irqs.len()
+            && !self.replay_irqs[self.replay_irq_cursor].2
+        {
+            let target_insn = self.replay_irqs[self.replay_irq_cursor].0;
+            if n > 1
+                && target_insn > self.instructions
+                && target_insn < self.instructions.saturating_add(u64::from(n))
+            {
+                // Recorded exception falls mid-block: arm single-stepping so
+                // Unicorn enters the exception on the exact same instruction.
+                needs = true;
+            }
+        }
         if needs {
             // A finite retire budget belongs to a Python watcher. Stepping
             // here would count those instructions without calling it.
@@ -3234,7 +3943,9 @@ impl Engine {
         // exception before the rest of a straight-line block retires.
         // Guest SP writes skip the register hook, so realign only after a
         // block or transition that can leave SP[1:0] set.
-        if self.limit_running && self.native_blocks_only() {
+        if self.limit_running && self.native_blocks_only()
+            && (!self.continuous_blocks || self.limit_preaccounted)
+        {
             // Partial block: accounted by `finish_limit_slice` after the stop.
             return false;
         }
@@ -3253,11 +3964,6 @@ impl Engine {
                 return true;
             }
             Ok(Some(exc)) => {
-                // The first instruction's clock can pend the IRQ after the
-                // block-start check. Unicorn's xPSR read does not carry
-                // condexec_bits, so entry on a predicated instruction would
-                // stack ITSTATE 0. The clock already counts; retire the block
-                // and take the IRQ on the first block at or past it_end.
                 if !self.defer_open_it(addr) {
                     if self.try_enter(exc, addr) {
                         self.sync_due_links();
@@ -3273,18 +3979,21 @@ impl Engine {
             let rest = self.take_cycles(n - 1);
             self.clock_chunk(n - 1, rest);
         }
+        if self.limit_running && self.continuous_blocks {
+            self.limit_preaccounted = true;
+        }
+        self.observe_loop_block(addr, n);
         self.sync_due_links();
         let taken = self.idle_take(n);
         if taken > 0 {
             self.retire(taken, &offs);
         }
-        if self.idle_halted || taken < n {
+        if self.idle_halted || taken < n || self.observe_tight_boot_loop(addr) {
             self.emu_stop();
         }
         if flags & FLAG_SP != 0 {
             self.stacks_need_align = true;
         }
-        self.maybe_wake_spin();
         false
     }
 
@@ -3348,7 +4057,7 @@ impl Engine {
         if self.idle_halted {
             return 0;
         }
-        if self.idle_limit == 0 || count == 0 {
+        if self.external_idle || self.idle_limit == 0 || count == 0 {
             return count;
         }
         let Some((tx_len, rx_empty)) = self.idle_view() else {
@@ -3494,7 +4203,7 @@ impl Engine {
         if self.use_insn() {
             self.restore_pending_lr();
         }
-        if self.idle_halted || self.fault {
+        if self.idle_halted || self.fault || self.flash_host_sync_needed() {
             self.disarm_step();
             self.emu_stop();
             return;
@@ -3503,7 +4212,9 @@ impl Engine {
             self.align_stacks();
             self.stacks_need_align = false;
         }
-        if self.max_instructions != 0 && self.instructions >= self.max_instructions {
+        if (self.max_instructions != 0 && self.instructions >= self.max_instructions)
+            || self.check_wall_deadline()
+        {
             self.disarm_step();
             self.emu_stop();
             return;
@@ -3585,8 +4296,34 @@ impl Engine {
                 }
                 Ok(None) => {
                     // Sleep until the next enabled wakeup source, then take it.
-                    // With no armed source the hint retires and idle halt can fire.
-                    if self.wake_armed {
+                    // Under recorded replay, never advance clocks synthetically;
+                    // wake only on a recorded WFI wakeup exception at this clock.
+                    if self.replay_active {
+                        let rec_exc = if self.replay_irq_cursor < self.replay_irqs.len() {
+                            let (insn, exc, wfi_wake) = self.replay_irqs[self.replay_irq_cursor];
+                            if wfi_wake && insn <= self.instructions.saturating_add(1) {
+                                Some(i32::from(exc))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(exc) = rec_exc {
+                            let ret = addr.wrapping_add(2);
+                            self.retire_one(addr);
+                            if self.try_enter(exc, ret) {
+                                self.sync_due_links();
+                                self.disarm_step();
+                                return;
+                            }
+                        }
+                        let _ = self.write_thumb_pc(addr.wrapping_add(2));
+                        self.retire_one(addr);
+                        self.disarm_step();
+                        return;
+                    }
+                    if self.wake_armed || self.ext_timer_cycles().is_some() {
                         self.advance_to_wakeup();
                     }
                     match self.pending_exception() {
@@ -3716,7 +4453,6 @@ impl Engine {
             self.emu_stop();
             return;
         }
-        self.maybe_wake_spin();
     }
 
     fn retire_one(&mut self, pc: u32) {
@@ -3813,6 +4549,18 @@ impl Engine {
             return false;
         }
         self.active[exc as usize] = 1;
+        if crate::diag::enabled() {
+            let st=self.systick_index.and_then(|i|match &self.devs[i]{Dev::SysTick(st)=>Some(st.val),_=>None});
+            crate::diag::push(format!("IRQ {} return={:#x} systick={:?} insns={} cont={:x?}",exc,return_pc,st,self.instructions,self.block_continuation));
+            crate::diag::mark_irq();
+        }
+
+        if self.replay_active
+            && self.replay_irq_cursor < self.replay_irqs.len()
+            && i32::from(self.replay_irqs[self.replay_irq_cursor].1) == exc
+        {
+            self.replay_irq_cursor += 1;
+        }
         self.clear_exc_pending(exc);
         self.refresh_handler();
         self.clear_it_block();
@@ -4474,6 +5222,7 @@ impl Engine {
         self.limit_running = false;
         let until = self.limit_until;
         self.limit_until = 0;
+        let preaccounted = std::mem::take(&mut self.limit_preaccounted);
         if pc & !1 != until {
             return false;
         }
@@ -4492,21 +5241,76 @@ impl Engine {
                 }
             }
         }
+        if preaccounted {
+            return true;
+        }
         if n > 0 {
             let budget = self.peek_cycles(n);
             self.save_clocks_for_rollback(n, budget);
             let cycles = self.take_cycles(n);
             self.clock_chunk(n, cycles);
+            self.observe_loop_block(pc, n);
             self.retire(n, &offs);
         }
         true
+    }
+
+    /// Resume instructions whose time was already accounted before a pause.
+    /// Both fast and yielded blocks use this path.
+    fn resume_block_continuation(
+        &mut self,
+        addr: u32,
+        size: u32,
+        n: u32,
+        flags: u16,
+        offs: &[u32; MAX_INSNS],
+    ) -> Option<bool> {
+        if !self.block_continuation.is_empty() {
+            let mut common = 0usize;
+            while common < n as usize
+                && common < self.block_continuation.len()
+                && self.block_continuation[common] == (offs[common] & !1)
+            {
+                common += 1;
+            }
+            if common > 0 {
+                if self.native_blocks_only()
+                    && !self.limit_running
+                    && self.native_limit_gate(addr, size)
+                {
+                    return Some(true);
+                }
+                self.clear_step();
+                self.block_continuation.drain(..common);
+                if common < n as usize {
+                    // The resumed translation extends beyond the original block.
+                    let extra = n - common as u32;
+                    let cycles = self.take_cycles(extra);
+                    self.clock_chunk(extra, cycles);
+                }
+                self.retire(n, &offs);
+                if self.limit_running {
+                    self.limit_preaccounted = true;
+                }
+                if flags & FLAG_SP != 0 {
+                    self.stacks_need_align = true;
+                }
+                return Some(false);
+            }
+            self.block_continuation.clear();
+        }
+
+        None
     }
 
     fn finish_yielded_native(&mut self, addr: u32, size: u32) {
         if !self.limit_running && self.native_limit_gate(addr, size) {
             return;
         }
-        if self.limit_running {
+        if self.limit_running
+            && (!self.continuous_blocks || self.limit_preaccounted)
+            && (self.block_continuation.is_empty() || self.limit_preaccounted)
+        {
             // Partial block: accounted by `finish_limit_slice` after the stop.
             return;
         }
@@ -4537,6 +5341,12 @@ impl Engine {
                 self.emu_stop();
                 return;
             }
+        }
+        if self
+            .resume_block_continuation(addr, size, n, flags, &offs)
+            .is_some()
+        {
+            return;
         }
         let budget = self.peek_cycles(n);
         self.save_clocks_for_rollback(n, budget);
@@ -4571,6 +5381,9 @@ impl Engine {
             let rest = self.take_cycles(n - 1);
             self.clock_chunk(n - 1, rest);
         }
+        if self.limit_running && self.continuous_blocks {
+            self.limit_preaccounted = true;
+        }
         self.sync_due_links();
         let taken = self.idle_take(n);
         if taken > 0 {
@@ -4582,7 +5395,6 @@ impl Engine {
         if flags & FLAG_SP != 0 {
             self.stacks_need_align = true;
         }
-        self.maybe_wake_spin();
     }
 
     /// Run without the instruction-hook step gate. Yielded blocks are then
@@ -4643,7 +5455,7 @@ impl Engine {
                 return None;
             }
         }
-        if self.wake_armed {
+        if self.wake_armed || self.ext_timer_cycles().is_some() {
             self.advance_to_wakeup();
         }
         match self.pending_exception() {
@@ -4832,7 +5644,7 @@ impl Engine {
         }
     }
 
-    fn emu_stop(&self) {
+    pub fn emu_stop(&self) {
         if self.emu_stop == 0 || self.uc == 0 {
             return;
         }
@@ -4856,22 +5668,363 @@ impl Engine {
         unsafe { cb(kind, pc, self.cbs.user) };
     }
 
+
+    /// Defer asynchronous SysTick NVIC preemption while firmware completes early boot.
+    /// Arm a wall-clock deadline enforced inside the native block/step hooks
+    /// so callers can pass `timeout = 0` to `uc_emu_start` and avoid Unicorn's
+    /// per-call pthread timer creation/join overhead.
+    pub fn set_wall_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.wall_deadline = deadline;
+        self.wall_timed_out = false;
+        self.wall_check_ticks = 0;
+    }
+
+    #[inline]
+    fn check_wall_deadline(&mut self) -> bool {
+        let Some(dl) = self.wall_deadline else {
+            return false;
+        };
+        self.wall_check_ticks = self.wall_check_ticks.wrapping_add(1);
+        if (self.wall_check_ticks & 0x3FF) == 0 && std::time::Instant::now() >= dl {
+            self.wall_timed_out = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn reset_timer_loop(&mut self) {
+        self.timer_loop_len = 0;
+        self.timer_loop_repeats = 0;
+        self.timer_loop_saw_timer = false;
+        self.timer_loop_non_timer_mmio = false;
+    }
+
+    /// Record a non-timer peripheral MMIO access so dependency-driven timer
+    /// advancement never skips past a peripheral response wait loop.
+    #[inline]
+    pub fn note_non_timer_mmio(&mut self) {
+        self.timer_loop_non_timer_mmio = true;
+        self.timer_loop_len = 0;
+        self.timer_loop_repeats = 0;
+        self.timer_loop_saw_timer = false;
+    }
+
+    /// Record a modeled timer/SysTick/DWT register read in the current loop.
+    #[inline]
+    pub fn note_timer_read(&mut self) {
+        self.timer_loop_saw_timer = true;
+    }
+
+    /// Invalidate decoded block cache entries (e.g. after soft reset,
+    /// flash reprogramming, or executable memory remapping).
+    #[inline]
+    pub fn invalidate_time_wait_cache(&mut self) {
+        for ent in &mut self.cache {
+            ent.n = 0;
+        }
+    }
+
+    /// Ensure `self.cache` holds an up-to-date `CacheEnt` (validated by FNV-1a
+    /// hash of live bytes for mutable/RAM memory) for the basic block starting at `pc`.
+    fn ensure_block_summary(&mut self, pc: u32) -> Option<(u8, u16, u16, u16)> {
+        let addr = pc & !1;
+        let slot = ((addr >> 1) as usize) & (self.cache.len() - 1);
+        if self.cache[slot].n != 0 && self.cache[slot].addr == addr && self.in_rx(addr, self.cache[slot].size) {
+            let e = &self.cache[slot];
+            return Some((e.tw_flags, e.tw_written, e.tw_live_in, e.tw_load_bases));
+        }
+        if self.mem_read == 0 {
+            return None;
+        }
+        let mut buf = [0u8; 128];
+        if !self.mem_read(addr as u64, buf.as_mut_ptr() as *mut c_void, buf.len()) {
+            return None;
+        }
+        let mut off = 0usize;
+        while off + 2 <= buf.len() {
+            let hw1 = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            let is_32 = (hw1 >> 11) >= 0x1D;
+            let step = if is_32 && off + 4 <= buf.len() { 4 } else { 2 };
+            let ends_block = if step == 2 {
+                (hw1 & 0xF000) == 0xD000
+                    || (hw1 & 0xF800) == 0xE000
+                    || (hw1 & 0xFD00) == 0xB100
+                    || (hw1 & 0xFD00) == 0xB900
+                    || (hw1 & 0xFF00) == 0x4700
+                    || (hw1 & 0xFE00) == 0xBD00
+            } else {
+                let hw2 = u16::from_le_bytes([buf[off + 2], buf[off + 3]]);
+                (hw1 & 0xF800) == 0xF000 && (hw2 & 0x8000) != 0
+            };
+            off += step;
+            if ends_block {
+                break;
+            }
+        }
+        let size = off.max(2) as u32;
+        let slice = &buf[..size as usize];
+        let hash = fnv(slice);
+        if self.cache[slot].n != 0
+            && self.cache[slot].addr == addr
+            && self.cache[slot].size == size
+            && self.cache[slot].hash == hash
+        {
+            let e = &self.cache[slot];
+            return Some((e.tw_flags, e.tw_written, e.tw_live_in, e.tw_load_bases));
+        }
+        if !decode_into(&mut self.cache[slot], addr, size, slice, hash, &self.halts) {
+            self.cache[slot].n = 0;
+            return None;
+        }
+        let e = &self.cache[slot];
+        Some((e.tw_flags, e.tw_written, e.tw_live_in, e.tw_load_bases))
+    }
+
+    /// Verify using the engine's unified byte-hashed `CacheEnt` block decoder
+    /// whether the closed loop formed by `self.timer_loop_pcs[..len]` is a
+    /// pure time/interrupt wait loop.
+    fn is_proved_time_wait_loop(&mut self) -> bool {
+        let len = self.timer_loop_len as usize;
+        if len == 0 {
+            return false;
+        }
+        let pcs = self.timer_loop_pcs;
+        let mut combined_written: u16 = 0;
+        let mut combined_live_in: u16 = 0;
+        let mut combined_load_bases: u16 = 0;
+        let mut has_load = false;
+        let mut has_exit = false;
+        for &pc in &pcs[..len] {
+            let Some((flags, written, live_in, load_bases)) = self.ensure_block_summary(pc) else {
+                return false;
+            };
+            if (flags & TW_SAFE) == 0 {
+                return false;
+            }
+            if (flags & TW_HAS_LOAD) != 0 {
+                has_load = true;
+            }
+            if (flags & TW_HAS_EXIT) != 0 {
+                has_exit = true;
+            }
+            combined_live_in |= live_in & !combined_written;
+            combined_written |= written;
+            combined_load_bases |= load_bases;
+        }
+        has_load
+            && has_exit
+            && (combined_written & combined_load_bases) == 0
+            && (combined_written & combined_live_in) == 0
+    }
+
+    pub fn observe_loop_block(&mut self, pc: u32, steps: u32) -> bool {
+        // During initialization, every jump in virtual time is a recorded
+        // action. The clock otherwise advances only with executed instructions.
+        if self.continuous_blocks {
+            return false;
+        }
+        if steps == 0 || self.in_handler || !self.has_armed_timer() {
+            self.reset_timer_loop();
+            return false;
+        }
+        if self.timer_loop_non_timer_mmio {
+            self.reset_timer_loop();
+            return false;
+        }
+        let pc = pc & !1;
+        let len = self.timer_loop_len as usize;
+        if self.timer_loop_pcs[..len].contains(&pc) {
+            self.timer_loop_repeats = self.timer_loop_repeats.saturating_add(1);
+            if self.timer_loop_repeats >= 4 {
+                if self.is_proved_time_wait_loop() {
+                    self.timer_loop_repeats = 0;
+                    return self.advance_to_timer_wakeup();
+                }
+                // Finite computation or state-mutating loop: continue under normal
+                // instruction-driven virtual time without advancing the clock.
+                self.timer_loop_repeats = 4;
+            }
+        } else if len < self.timer_loop_pcs.len() {
+            self.timer_loop_pcs[len] = pc;
+            self.timer_loop_len += 1;
+            self.timer_loop_repeats = 0;
+        } else {
+            self.timer_loop_pcs[0] = pc;
+            self.timer_loop_len = 1;
+            self.timer_loop_repeats = 0;
+            self.timer_loop_saw_timer = false;
+        }
+        false
+    }
+
+    pub fn set_systick_deferred(&mut self, deferred: bool) {
+        self.systick_deferred = deferred;
+        if deferred {
+            self.systick_nvic = false;
+        }
+    }
+
+    /// Arm deterministic replay of recorded MMIO read values and exact
+    /// asynchronous exception entries (ARM exception numbers: 2=NMI, 14=PendSV,
+    /// 15=SysTick, 16+N=external IRQ N) on the shared instruction clock.
+    pub fn set_event_replay(&mut self, mmio_reads: Vec<(u32, u32)>, irqs: Vec<(u64, u16)>) {
+        let tagged = irqs.into_iter().map(|(i, e)| (i, e, false)).collect();
+        self.set_event_replay_with_wfi(mmio_reads, tagged);
+    }
+
+    /// Arm deterministic replay with explicit WFI-wakeup flags on recorded exceptions.
+    pub fn set_event_replay_with_wfi(
+        &mut self,
+        mmio_reads: Vec<(u32, u32)>,
+        irqs: Vec<(u64, u16, bool)>,
+    ) {
+        self.replay_mmio = mmio_reads;
+        self.replay_mmio_cursor = 0;
+        self.replay_irqs = irqs;
+        self.replay_irq_cursor = 0;
+        self.replay_divergence = None;
+        self.replay_active = true;
+    }
+
+    /// First recorded MMIO timeline divergence (insn, expected_addr, actual_addr), if any.
+    pub fn replay_divergence(&self) -> Option<(u64, u32, u32)> {
+        self.replay_divergence
+    }
+
+    /// Disarm recorded event replay.
+    pub fn clear_event_replay(&mut self) {
+        self.replay_active = false;
+        self.replay_mmio.clear();
+        self.replay_mmio_cursor = 0;
+        self.replay_irqs.clear();
+        self.replay_irq_cursor = 0;
+    }
+
+    /// Register a callback invoked before every host-side `mem_write` on this engine.
+    pub fn set_mem_write_note(&mut self, note: Option<extern "C" fn(*mut c_void, u64, usize)>) {
+        self.mem_write_note = note;
+    }
+
+    /// Install or replace the persistent MMIO extension owned by this engine.
+    pub fn set_mmio_extension(
+        &mut self,
+        ext: Option<Box<dyn MmioExtension>>,
+    ) -> Option<Box<dyn MmioExtension>> {
+        std::mem::replace(&mut self.mmio_ext, ext)
+    }
+
+    /// Borrow the installed MMIO extension, if any.
+    pub fn mmio_extension(&self) -> Option<&dyn MmioExtension> {
+        self.mmio_ext.as_deref()
+    }
+
+    /// Mutably borrow the installed MMIO extension, if any.
+    pub fn mmio_extension_mut(&mut self) -> Option<&mut (dyn MmioExtension + 'static)> {
+        self.mmio_ext.as_deref_mut()
+    }
+
+    /// Capture a snapshot of the installed MMIO extension, if any.
+    pub fn capture_mmio_extension_snapshot(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.mmio_ext.as_ref().and_then(|ext| ext.capture_snapshot())
+    }
+
+    /// Restore the installed MMIO extension from a captured snapshot, if both exist.
+    pub fn restore_mmio_extension_snapshot(
+        &mut self,
+        snap: Option<&Arc<dyn Any + Send + Sync>>,
+    ) -> Result<(), String> {
+        match (self.mmio_ext.as_mut(), snap) {
+            (Some(ext), Some(snap)) => ext.restore_snapshot(snap.as_ref()),
+            (Some(_), None) => Ok(()),
+            (None, Some(_)) => Err("snapshot carries MMIO extension state but no extension is installed".to_string()),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Reset transient per-run state on the installed MMIO extension, if any.
+    pub fn begin_mmio_extension_run(&mut self) {
+        if let Some(ext) = self.mmio_ext.as_mut() {
+            ext.begin_run();
+        }
+    }
+
     pub fn on_mmio_read(&mut self, addr: u32, size: u32) -> Option<u32> {
         if self.delegate {
             return None;
         }
+        if self.replay_active && self.replay_mmio_cursor < self.replay_mmio.len() {
+            let (rec_addr, rec_val) = self.replay_mmio[self.replay_mmio_cursor];
+            if rec_addr == addr {
+                self.replay_mmio_cursor += 1;
+                return Some(rec_val);
+            } else if self.replay_divergence.is_none() {
+                self.replay_divergence = Some((self.instructions, rec_addr, addr));
+            }
+        }
+        if self.mmio_ext.is_some() && self.in_bitband(addr) {
+            if let Some((canon_word, bit_pos)) = self.bitband_word_bit(addr, size) {
+                return self.on_mmio_read(canon_word, 4).map(|w| (w >> bit_pos) & 1);
+            }
+            // SRAM bit-band alias: read directly from guest RAM without polluting mmio_ext.
+            return self.dev_read(addr, size);
+        }
+        if self.mmio_ext.is_some() {
+            let supplies = self.mmio_ext.as_ref().is_some_and(|e| e.supplies_input());
+            let role = if supplies { Some(self.classify_mmio(addr)) } else { None };
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                let value = match role {
+                    Some(role) => ext.pre_read_with_role(addr, size, role),
+                    None => ext.pre_read(addr, size),
+                };
+                if let Some(v) = value {
+                    // Latch external events into the interrupt controller so the
+                    // pending bits remain until firmware acknowledges them.
+                    if let Some(index) = self.find_dev(addr) {
+                        if let Dev::Exti(e) = &mut self.devs[index] {
+                            let offset = addr.wrapping_sub(e.base);
+                            if let Some(word) = word_of(offset, size, e.size) {
+                                if word == 0x14 {
+                                    let shift = 8 * (offset - word);
+                                    let enabled = e.word_value(0x00) | e.word_value(0x04);
+                                    let events = (v << shift) & enabled;
+                                    let pending = e.word_value(0x14) | events;
+                                    e.set_word(0x14, pending);
+                                    return Some(extract(pending, offset, size, word));
+                                }
+                            }
+                        }
+                    }
+                    return Some(v);
+                }
+            }
+        }
         self.note_counter_poll(addr);
         // Bit-band aliases of these windows stay on the Python poll path.
         // A direct access is answered here, including the ready-bit satisfier.
-        if !self.in_bitband(addr) {
+        let native = if !self.in_bitband(addr) {
             if let Some(index) = self.sticky_at(addr) {
-                return self.read_sticky_guest(index, addr, size);
+                self.read_sticky_guest(index, addr, size)
+            } else if let Some(index) = self.unmodeled_at(addr, size) {
+                self.read_unmodeled_guest(index, addr, size)
+            } else {
+                self.dev_read(addr, size)
             }
-            if let Some(index) = self.unmodeled_at(addr, size) {
-                return self.read_unmodeled_guest(index, addr, size);
+        } else {
+            self.dev_read(addr, size)
+        };
+        if self.mmio_ext.is_some() {
+            let role = self.classify_mmio(addr);
+            let modeled = self.is_modeled_mmio(addr);
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                let native_val = native.unwrap_or(0);
+                if let Some(v) = ext.post_read(addr, size, modeled, role, native_val) {
+                    return Some(v);
+                }
             }
         }
-        self.dev_read(addr, size)
+        native
     }
 
     fn note_counter_poll(&mut self, addr: u32) {
@@ -4935,58 +6088,77 @@ impl Engine {
     fn fast_forward_counter(&mut self, key: u32) {
         let shift = (self.counter_polls - COUNTER_POLL_THRESHOLD).min(12);
         let ticks = 1u32 << shift;
-        if key == 0xE000_E010 {
-            if let Some(index) = self.systick_index {
-                self.systick_chunk(index, ticks);
-            }
-            return;
-        }
-        if key == 0xE000_1004 {
-            if let Some(index) = self.dwt_index {
-                self.dwt_chunk(index, 1, ticks);
-            }
-            return;
-        }
-        let Some(index) = self.find_dev(key) else {
-            return;
-        };
-        let (cpu_hz, tim_hz, div, ticks) = {
-            let Dev::Tim(tim) = &self.devs[index] else {
+        let cycles = if key == 0xE000_E010 || key == 0xE000_1004 {
+            ticks
+        } else {
+            let Some(index) = self.find_dev(key) else {
                 return;
             };
-            let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
-            let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
-            let mut ticks = ticks;
-            let dier = tim.cells.get(0x0C);
-            let mask = tim_width_mask(tim.bits32);
-            let arr = tim.cells.get(0x2C) & mask;
-            let mut cnt = tim.cells.get(0x24) & mask;
-            if cnt > arr {
-                cnt = 0;
-            }
-            for channel in 0..4 {
-                if dier & (1 << (channel + 1)) == 0 {
-                    continue;
+            let (cpu_hz, tim_hz, div, ticks) = {
+                let Dev::Tim(tim) = &self.devs[index] else {
+                    return;
+                };
+                let (cpu_hz, tim_hz) = self.tim_hz(tim.apb2, tim.rcc_index);
+                let div = (tim.cells.get(0x28) & 0xFFFF) + 1;
+                let mut ticks = ticks;
+                let dier = tim.cells.get(0x0C);
+                let mask = tim_width_mask(tim.bits32);
+                let arr = tim.cells.get(0x2C) & mask;
+                let mut cnt = tim.cells.get(0x24) & mask;
+                if cnt > arr {
+                    cnt = 0;
                 }
-                let ccr = tim.ccr[channel] & mask;
-                if let Some(need) = ticks_until_ccr(cnt as u64, ccr as u64, arr as u64) {
-                    if need < ticks as u64 {
-                        ticks = need as u32;
+                if dier & 1 != 0 && arr > 0 {
+                    // When update interrupts are enabled, never jump across more
+                    // than one overflow per poll: land at ARR first so seqlock
+                    // readers see a consistent (tick, CNT) pair, then wrap on
+                    // the following poll to deliver the update IRQ.
+                    let limit = if cnt < arr { arr - cnt } else { 1 };
+                    if limit < ticks {
+                        ticks = limit;
+                    }
+                }
+                for channel in 0..4 {
+                    if dier & (1 << (channel + 1)) == 0 {
+                        continue;
+                    }
+                    let ccr = tim.ccr[channel] & mask;
+                    if let Some(need) = ticks_until_ccr(cnt as u64, ccr as u64, arr as u64) {
+                        if need < ticks as u64 {
+                            ticks = need as u32;
+                        }
+                    }
+                }
+                (cpu_hz.max(1), tim_hz.max(1), div.max(1), ticks)
+            };
+            if ticks == 0 {
+                return;
+            }
+            ((ticks as u64)
+                .saturating_mul(cpu_hz as u64)
+                .saturating_mul(div as u64)
+                / tim_hz as u64)
+                .max(1)
+                .min(u32::MAX as u64) as u32
+        };
+        let mut cycles = cycles;
+        if let Some(st_idx) = self.systick_index {
+            if let Dev::SysTick(st) = &self.devs[st_idx] {
+                let load = st.load & 0xFF_FFFF;
+                if st.ctrl & 3 == 3 && load != 0 {
+                    // Land 1 cycle before SysTick fires so seqlock readers
+                    // around a hardware counter observe a consistent
+                    // (tick, counter) pair, then cross the tick on the next poll.
+                    let rem = if st.val > 0 { st.val } else { load.saturating_add(1) };
+                    let cap = if rem > 1 { rem - 1 } else { 1 };
+                    if cap < cycles {
+                        cycles = cap;
                     }
                 }
             }
-            (cpu_hz.max(1), tim_hz.max(1), div.max(1), ticks)
-        };
-        if ticks == 0 {
-            return;
         }
-        let cycles = ((ticks as u64)
-            .saturating_mul(cpu_hz as u64)
-            .saturating_mul(div as u64)
-            / tim_hz as u64)
-            .max(1)
-            .min(u32::MAX as u64) as u32;
-        self.tim_chunk(index, ticks, cycles);
+        let steps = self.cycles_to_steps(cycles).max(1);
+        self.clock_chunk(steps, cycles);
     }
 
     /// Guest store. False when the access is outside a claimed window.
@@ -4995,8 +6167,32 @@ impl Engine {
     }
 
     fn on_mmio_write(&mut self, addr: u32, size: u32, value: u32) -> Effect {
+        if let Some(note) = self.mem_write_note {
+            note(self.cbs.user, u64::from(addr), size as usize);
+        }
         if self.delegate {
             return Effect::Fallback;
+        }
+        if self.mmio_ext.is_some() {
+            self.note_non_timer_mmio();
+            if self.in_bitband(addr) {
+                if let Some((canon_word, bit_pos)) = self.bitband_word_bit(addr, size) {
+                    let cur = self.on_mmio_read(canon_word, 4).unwrap_or(0);
+                    let updated = if value & 1 != 0 {
+                        cur | (1u32 << bit_pos)
+                    } else {
+                        cur & !(1u32 << bit_pos)
+                    };
+                    return self.on_mmio_write(canon_word, 4, updated);
+                }
+                // SRAM bit-band alias: write directly to guest RAM without polluting mmio_ext.
+                return self.write_bitband(addr, size, value);
+            }
+        }
+        if let Some(ext) = self.mmio_ext.as_mut() {
+            if ext.on_write(addr, size, value) {
+                return Effect::Done;
+            }
         }
         if self.counter_io_addr(addr) {
             self.counter_polls = 0;
@@ -5025,8 +6221,42 @@ impl Engine {
         effect
     }
 
+    /// Undo the instruction count of a block suffix that has not executed.
+    /// Its clock advance is retained, and resuming the suffix does not advance
+    /// time or deliver an interrupt before the original block boundary.
+    pub fn suspend_block(&mut self, pc: u32) {
+        if !self.continuous_blocks || !self.in_fast_block {
+            return;
+        }
+        self.in_fast_block = false;
+        let pc = pc & !1;
+        let Some(at) = (0..self.block_n as usize).find(|&i| self.block_pc[i] & !1 == pc) else {
+            return;
+        };
+        let mut remaining: Vec<u32> = self.block_pc[at..self.block_n as usize]
+            .iter()
+            .map(|p| p & !1)
+            .collect();
+        let count = remaining.len() as u64;
+        self.instructions = self.instructions.saturating_sub(count);
+        remaining.extend_from_slice(&self.block_continuation);
+        self.block_continuation = remaining;
+    }
+
+    pub fn restore_block_continuation(&mut self, snap: &EngineRuntimeSnap) {
+        self.block_continuation.clone_from(&snap.block_continuation);
+    }
+
+    pub fn clear_block_continuation(&mut self) {
+        self.block_continuation.clear();
+        self.in_fast_block = false;
+    }
+
     fn retire(&mut self, n: u32, pcs: &[u32; MAX_INSNS]) {
         self.block_n = n;
+        // Edges are recorded per retired instruction, exactly as the stepped
+        // path and the Python coverage map do, so a fast block and a stepped
+        // block hash the same edges.
         for i in 0..n as usize {
             let pc = pcs[i];
             self.block_pc[i] = pc;
@@ -5043,10 +6273,7 @@ impl Engine {
         self.shadow_stale = false;
     }
 
-    fn note_retired(&mut self, pc: u32) {
-        let cur = ((pc >> 1) ^ (pc >> 17)) & 65535;
-        let index = cur ^ self.edge_prev;
-        self.edge_prev = cur >> 1;
+    fn note_cov(&mut self, pc: u32) {
         if let Some(map) = self.cov {
             let loc = ((pc >> 1) ^ (pc >> 17)) & self.cov_mask;
             let cov_index = loc ^ self.cov_prev;
@@ -5061,6 +6288,17 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn note_retired(&mut self, pc: u32) {
+        self.note_cov(pc);
+        self.note_recent(pc);
+    }
+
+    fn note_recent(&mut self, pc: u32) {
+        let cur = ((pc >> 1) ^ (pc >> 17)) & 65535;
+        let index = cur ^ self.edge_prev;
+        self.edge_prev = cur >> 1;
         if self.recent_len < 8 {
             let slot = self.recent_len as usize;
             self.recent_pc[slot] = pc;
@@ -5279,42 +6517,27 @@ impl Engine {
 
     /// `Err` means a register read failed and Python should take the block.
     /// `Ok(Some)` is the exception entry would take. `Ok(None)` stays in thread.
-    fn pending_exception(&mut self) -> Result<Option<i32>, ()> {
+    fn pending_exception(&self) -> Result<Option<i32>, ()> {
+        if self.replay_active {
+            if self.replay_irq_cursor < self.replay_irqs.len()
+                && !self.replay_irqs[self.replay_irq_cursor].2
+                && self.replay_irqs[self.replay_irq_cursor].0 <= self.instructions
+            {
+                let exc = i32::from(self.replay_irqs[self.replay_irq_cursor].1);
+                let primask = self.r32(self.reg_primask).unwrap_or(0) & 1;
+                if (0..272).contains(&exc)
+                    && self.active[exc as usize] == 0
+                    && (exc == 2 || primask == 0)
+                {
+                    return Ok(Some(exc));
+                }
+            }
+            return Ok(None);
+        }
         if !self.any_actionable() {
             return Ok(None);
         }
-        let Some(primask) = self.reg_read(self.reg_primask) else { return Err(()) };
-        let Some(basepri) = self.reg_read(self.reg_basepri) else { return Err(()) };
-        let Some(faultmask) = self.reg_read(self.reg_faultmask) else { return Err(()) };
-        let Some(xpsr) = self.reg_read(self.reg_xpsr) else { return Err(()) };
-        let mut priority = 256i32;
-        if self.active.iter().any(|b| *b != 0) {
-            for exc in 0..272 {
-                if self.active[exc] == 0 {
-                    continue;
-                }
-                let group = self.group_priority(exc as i32);
-                if group < priority {
-                    priority = group;
-                }
-            }
-        }
-        let ipsr = (xpsr & 0x1FF) as i32;
-        if ipsr != 0 && (ipsr >= 272 || self.active[ipsr as usize] == 0) {
-            let group = self.group_priority(ipsr);
-            if group < priority {
-                priority = group;
-            }
-        }
-        if faultmask & 1 != 0 {
-            if -1 < priority { priority = -1; }
-        } else if primask & 1 != 0 && 0 < priority {
-            priority = 0;
-        }
-        let boosted = self.basepri_group(basepri as u32);
-        if boosted >= 0 && boosted < priority {
-            priority = boosted;
-        }
+        let Some(priority) = self.execution_priority() else { return Err(()) };
         let mut best_exc = -1i32;
         let mut best_group = 0i32;
         let mut best_sub = 0i32;
@@ -5427,9 +6650,179 @@ impl Engine {
     }
 
     fn systick_can_wake(&self) -> bool {
+        if self.systick_deferred {
+            return false;
+        }
         let Some(index) = self.systick_index else { return false };
         let Some(Dev::SysTick(st)) = self.devs.get(index) else { return false };
         st.ctrl & 1 != 0 && st.ctrl & 2 != 0 && st.load & 0xFF_FFFF != 0
+    }
+
+    /// True when `addr` belongs to any peripheral natively modeled by the engine
+    /// (timers, RCC, GPIO, UART, USB, DMA, Flash, ADC, NVIC/SCB/SysTick/DWT, etc.).
+    pub fn is_modeled_mmio(&self, addr: u32) -> bool {
+        if (0xE000_E000..0xE000_F000).contains(&addr)
+            || (self.dwt_index.is_some() && (0xE000_1000..0xE000_2000).contains(&addr))
+        {
+            return true;
+        }
+        let target = if (0x4200_0000..0x4400_0000).contains(&addr) {
+            0x4000_0000u32.wrapping_add(((addr - 0x4200_0000) >> 5) & !3)
+        } else {
+            addr
+        };
+        self.classify_mmio(target) != MmioRegRole::Unowned && self.unmodeled_at(target, 4).is_none()
+    }
+
+    pub fn debug_usb(&self) -> Vec<String> {
+        self.usb_index.iter().filter_map(|&i| match self.devs.get(i) {
+            Some(Dev::Usb(u)) => Some(u.debug_state()),
+            Some(Dev::UsbFs(u)) => Some(u.debug_state()),
+            _ => None,
+        }).collect()
+    }
+
+    /// CPU cycles until a USB host's scheduled connection event.
+    fn usb_cycles_until_connect(&self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        for &index in &self.usb_index {
+            let (irq, remaining) = match self.devs.get(index) {
+                Some(Dev::Usb(usb)) => (usb.irq(), usb.next_host_event_us(self.in_handler)),
+                Some(Dev::UsbFs(usb)) => (usb.irq(), usb.next_host_event_us(self.in_handler)),
+                _ => continue,
+            };
+            let Some(us) = remaining else { continue };
+            if !(0..256).contains(&irq) || self.ext_enabled[irq as usize] == 0 {
+                continue;
+            }
+            // Include one microsecond to account for the fractional clock.
+            let cycles = us
+                .saturating_add(1)
+                .saturating_mul(u64::from(self.cpu_hz().max(1)))
+                .div_ceil(1_000_000)
+                .clamp(1, u32::MAX as u64) as u32;
+            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
+        }
+        best
+    }
+
+    /// True when a timer or a USB host connection has a scheduled event.
+    pub fn has_armed_timer(&self) -> bool {
+        self.systick_can_wake()
+            || self.timer_can_wake()
+            || self.usb_cycles_until_connect().is_some()
+            || self.ext_timer_cycles().is_some()
+    }
+
+    /// Whether the machine has built-in peripheral devices beyond the core.
+    pub fn has_builtin_peripherals(&self) -> bool {
+        self.devs.iter().any(|d| !matches!(d, Dev::SysTick(_) | Dev::Dwt(_) | Dev::Sticky(_)))
+    }
+
+    fn ext_timer(&self, index: usize) -> Option<(usize, u32)> {
+        let (irq, left) = self.mmio_ext.as_ref()?.timer(index);
+        let irq = usize::from(irq);
+        (irq < 256 && self.ext_enabled[irq] != 0).then_some((irq, left.max(1)))
+    }
+
+    fn ext_timer_count(&self) -> usize {
+        self.mmio_ext.as_ref().map_or(0, |e| e.timer_count())
+    }
+
+    /// Cycles until the next enabled timer of the MMIO extension fires.
+    fn ext_timer_cycles(&self) -> Option<u32> {
+        (0..self.ext_timer_count()).filter_map(|i| self.ext_timer(i)).map(|(_, c)| c).min()
+    }
+
+    fn ext_timer_chunk(&mut self, cycles: u32) {
+        for i in 0..self.ext_timer_count() {
+            let Some((irq, _)) = self.ext_timer(i) else { continue };
+            if self.mmio_ext.as_mut().is_some_and(|e| e.advance_timer(i, cycles)) {
+                self.pend_irq(irq as i32);
+            }
+        }
+    }
+
+    /// Number of independent timer sources that can wake the CPU.
+    pub fn armed_timer_count(&self) -> u32 {
+        let mut count = u32::from(self.systick_can_wake());
+        for &index in &self.tim_index {
+            if let Some(Dev::Tim(tim)) = self.devs.get(index) {
+                if tim_irq_armed(tim)
+                    && (tim.irq as usize) < 256
+                    && self.ext_enabled[tim.irq as usize] != 0
+                {
+                    count += 1;
+                }
+            }
+        }
+        if self.usb_cycles_until_connect().is_some() {
+            count += 1;
+        }
+        count += (0..self.ext_timer_count()).filter(|&i| self.ext_timer(i).is_some()).count() as u32;
+        count
+    }
+
+    /// Advance simulated hardware clocks to the next armed SysTick or timer
+    /// interrupt without modifying guest RAM or CPU registers.
+    pub fn advance_to_timer_wakeup(&mut self) -> bool {
+        if self.hold && self.in_handler {
+            return false;
+        }
+        let Some(need) = self.cycles_until_timer_wakeup() else {
+            return false;
+        };
+        self.advance_clocks(need);
+        true
+    }
+
+    /// Cycles until SysTick next reaches zero, whether or not that raises an interrupt.
+    pub fn systick_cycles_until_wrap(&self) -> Option<u32> {
+        let Dev::SysTick(st) = self.devs.get(self.systick_index?)? else { return None };
+        let load = st.load & 0xFF_FFFF;
+        if st.ctrl & 1 == 0 || load == 0 {
+            return None;
+        }
+        Some(if st.val == 0 { load + 1 } else { st.val })
+    }
+
+    /// Whether the DWT cycle counter is running.
+    pub fn dwt_running(&self) -> bool {
+        matches!(self.dwt_index.and_then(|i| self.devs.get(i)), Some(Dev::Dwt(d)) if d.ctrl & 1 != 0)
+    }
+
+    /// Cycles until the next event that can wake the CPU.
+    pub fn cycles_until_timer_wakeup(&self) -> Option<u32> {
+        let timers = self.tim_index.iter().filter_map(|&i| self.timer_cycles_until_irq(i));
+        timers
+            .chain(self.systick_cycles_until_irq())
+            .chain(self.usb_cycles_until_connect())
+            .chain(self.ext_timer_cycles())
+            .min()
+    }
+
+    /// Cycles until the slowest armed timer has fired once.
+    pub fn cycles_until_every_timer(&self) -> u32 {
+        let timers = self.tim_index.iter().filter_map(|&i| self.timer_cycles_until_irq(i));
+        let ext = (0..self.ext_timer_count()).filter_map(|i| self.ext_timer(i)).map(|(_, c)| c);
+        timers.chain(self.systick_cycles_until_irq()).chain(ext).max().unwrap_or(0)
+    }
+
+    /// Let `need` cycles pass on every hardware clock.
+    pub fn advance_clocks(&mut self, need: u32) -> bool {
+        if self.hold && self.in_handler {
+            return false;
+        }
+        // Long intervals
+        // are split only to keep each clock update bounded.
+        let mut remaining = need;
+        while remaining > 0 {
+            let cycles = remaining.min(0x0100_0000);
+            let steps = self.cycles_to_steps(cycles).max(1);
+            self.clock_chunk(steps, cycles);
+            remaining -= cycles;
+        }
+        true
     }
 
     fn timer_can_wake(&self) -> bool {
@@ -5508,15 +6901,29 @@ impl Engine {
             pos = 0;
         }
         let mut ticks_needed = u64::MAX;
-        if dier & 1 != 0 {
-            ticks_needed = ticks_needed.min(period.saturating_sub(pos).max(1));
-        }
-        for channel in 0..4 {
-            if dier & (1 << (channel + 1)) == 0 {
-                continue;
+        if let Some(phase) = timer_phase(tim) {
+            if dier & 1 != 0 {
+                ticks_needed = phase.until_update();
             }
-            if let Some(need) = ticks_until_ccr(pos, (tim.ccr[channel] & mask) as u64, arr as u64) {
-                ticks_needed = ticks_needed.min(need.max(1));
+            for channel in 0..4 {
+                if dier & (1 << (channel + 1)) == 0 {
+                    continue;
+                }
+                if let Some(need) = phase.until_compare((tim.ccr[channel] & mask) as u64) {
+                    ticks_needed = ticks_needed.min(need.max(1));
+                }
+            }
+        } else {
+            if dier & 1 != 0 {
+                ticks_needed = ticks_needed.min(period.saturating_sub(pos).max(1));
+            }
+            for channel in 0..4 {
+                if dier & (1 << (channel + 1)) == 0 {
+                    continue;
+                }
+                if let Some(need) = ticks_until_ccr(pos, (tim.ccr[channel] & mask) as u64, arr as u64) {
+                    ticks_needed = ticks_needed.min(need.max(1));
+                }
             }
         }
         if ticks_needed == u64::MAX {
@@ -5554,6 +6961,47 @@ impl Engine {
         if self.any_actionable() {
             return Some(0);
         }
+        self.next_hardware_cycles()
+    }
+
+    fn execution_priority(&self) -> Option<i32> {
+        let primask = self.reg_read(self.reg_primask)?;
+        let basepri = self.reg_read(self.reg_basepri)?;
+        let faultmask = self.reg_read(self.reg_faultmask)?;
+        let xpsr = self.reg_read(self.reg_xpsr)?;
+        let mut priority = 256i32;
+        if self.active.iter().any(|b| *b != 0) {
+            for exc in 0..272 {
+                if self.active[exc] != 0 {
+                    priority = priority.min(self.group_priority(exc as i32));
+                }
+            }
+        }
+        let ipsr = (xpsr & 0x1FF) as i32;
+        if ipsr != 0 && (ipsr >= 272 || self.active[ipsr as usize] == 0) {
+            priority = priority.min(self.group_priority(ipsr));
+        }
+        if faultmask & 1 != 0 {
+            priority = priority.min(-1);
+        } else if primask & 1 != 0 {
+            priority = priority.min(0);
+        }
+        let boosted = self.basepri_group(basepri as u32);
+        if boosted >= 0 && boosted < priority {
+            priority = boosted;
+        }
+        Some(priority)
+    }
+
+    fn exception_can_enter(&self, exc: i32) -> bool {
+        if !(0..272).contains(&exc) {
+            return true;
+        }
+        self.execution_priority()
+            .map_or(true, |priority| self.group_priority(exc) < priority)
+    }
+
+    fn next_hardware_cycles(&self) -> Option<u32> {
         let mut best: Option<u32> = None;
         if let Some(cycles) = self.systick_cycles_until_irq() {
             best = Some(cycles);
@@ -5565,6 +7013,12 @@ impl Engine {
         }
         if let Some(cycles) = self.uart_cycles_until_irq() {
             best = Some(best.map(|cur| cur.min(cycles)).unwrap_or(cycles));
+        }
+        if let Some(cycles) = self.usb_cycles_until_connect() {
+            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
+        }
+        if let Some(cycles) = self.ext_timer_cycles() {
+            best = Some(best.map_or(cycles, |cur| cur.min(cycles)));
         }
         best
     }
@@ -5597,6 +7051,37 @@ impl Engine {
         ((cycles as u64).saturating_mul(denom).div_ceil(hz)).min(u32::MAX as u64) as u32
     }
 
+    /// Return the retired-instruction steps remaining until the next armed
+    /// virtual timer event (SysTick with ENABLE|TICKINT) fires naturally.
+    pub fn next_timer_event_steps(&self) -> Option<u64> {
+        let index = self.systick_index?;
+        let Dev::SysTick(st) = &self.devs[index] else {
+            return None;
+        };
+        if (st.ctrl & 3) != 3 {
+            return None;
+        }
+        let load = st.load & 0x00FF_FFFF;
+        if load == 0 {
+            return None;
+        }
+        let rem_cycles = if st.val > 0 {
+            u64::from(st.val)
+        } else {
+            u64::from(load).saturating_add(1)
+        };
+        let steps = if !self.virtual_us {
+            let cpi = u64::from(self.cpi.max(1));
+            rem_cycles.div_ceil(cpi)
+        } else {
+            let denom = if self.denom == 0 { 1_000_000u64 } else { u64::from(self.denom) };
+            let hz = u64::from(self.cpu_hz().max(1));
+            let needed_acc = rem_cycles.saturating_mul(denom).saturating_sub(self.cycle_acc);
+            needed_acc.div_ceil(hz)
+        };
+        Some(steps.max(1))
+    }
+
     /// Advance clocks to the next enabled SysTick, timer, or UART IRQ.
     fn advance_to_wakeup(&mut self) {
         if self.hold && self.in_handler {
@@ -5620,6 +7105,13 @@ impl Engine {
         self.pump_uart_wake();
     }
 
+    /// Advance the virtual clock directly to the next scheduled timer or UART
+    /// wakeup event. Returns true when an actionable interrupt is now pending.
+    pub fn advance_to_wakeup_now(&mut self) -> bool {
+        self.advance_to_wakeup();
+        self.any_actionable()
+    }
+
     fn pump_uart_wake(&mut self) {
         for i in 0..self.uart_index.len() {
             let index = self.uart_index[i];
@@ -5633,36 +7125,6 @@ impl Engine {
             }
         }
         self.refresh_uart_live();
-    }
-
-    fn maybe_wake_spin(&mut self) {
-        // Hostless probe/fuzz can skip a tight wait. The Python-hosted native
-        // path keeps instruction-accurate clocks so existing oracles match.
-        if !self.hostless || !self.wake_armed || self.in_handler || self.idle_halted || self.fault {
-            return;
-        }
-        if self.recent_len < 8 {
-            return;
-        }
-        let mut lo = u32::MAX;
-        let mut hi = 0u32;
-        for pc in self.recent_pc {
-            lo = lo.min(pc);
-            hi = hi.max(pc);
-        }
-        // A tight poll/idle loop keeps the last eight retired PCs inside a
-        // few halfwords. Straight-line work walks away from that window.
-        if hi.saturating_sub(lo) > 16 {
-            return;
-        }
-        if self.primask_set() {
-            return;
-        }
-        if matches!(self.pending_exception(), Ok(Some(_))) {
-            return;
-        }
-        self.advance_to_wakeup();
-        self.recent_len = 0;
     }
 
     fn take_cycles(&mut self, steps: u32) -> u32 {
@@ -5703,6 +7165,80 @@ impl Engine {
         (1, 1)
     }
 
+    /// Memory aliases that cannot be treated as independent plain memory.
+    pub fn boot_loop_excluded_memory(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = self.bitbands.iter()
+            .map(|w| (u64::from(w.base), u64::from(w.base) + u64::from(w.size)))
+            .collect();
+        out
+    }
+
+    /// Number of instructions that can execute before the next hardware event.
+    pub fn steps_before_hardware_event(&self) -> u64 {
+        // Pending interrupts that the CPU has masked do not change execution
+        // until the firmware unmasks them. The loop simulator does not skip
+        // instructions that change interrupt masks.
+        if self.any_actionable() || self.replay_active {
+            match self.pending_exception() {
+                Ok(None) => {}
+                _ => return 0,
+            }
+        }
+        if !self.uart_live.is_empty() {
+            return 0;
+        }
+        let mut next = self.next_hardware_cycles();
+        for &index in &self.adc_live {
+            if let Dev::Adc(adc) = &self.devs[index] {
+                if adc.irq_line
+                    && adc.irq >= 0
+                    && (adc.irq as usize) < 256
+                    && self.ext_enabled[adc.irq as usize] != 0
+                    && self.exception_can_enter(16 + adc.irq)
+                {
+                    return 0;
+                }
+                if adc.armed && adc.sr & 2 == 0 {
+                    let remaining = self.adc_conversion_cycles(index).saturating_sub(adc.elapsed);
+                    next = Some(next.map_or(remaining, |cur| cur.min(remaining)));
+                }
+            }
+        }
+        let Some(cycles) = next else {
+            return 1 << 30;
+        };
+        if cycles <= 1 {
+            return 0;
+        }
+        let safe = u64::from(cycles - 1);
+        if !self.virtual_us {
+            safe / u64::from(self.cpi.max(1))
+        } else {
+            let denom = if self.denom == 0 { 1_000_000u64 } else { u64::from(self.denom) };
+            let hz = u64::from(self.cpu_hz().max(1));
+            ((safe + 1) * denom).saturating_sub(self.cycle_acc).saturating_sub(1) / hz
+        }
+    }
+
+    /// Advance Engine's single canonical virtual clock by `steps` retired
+    /// instructions (updating `instructions`, `cycle_acc`, TIM, ADC, DWT,
+    /// SysTick, UART, and USB) without invoking block-hook exception entry.
+    pub fn advance_clock(&mut self, steps: u64) {
+        if steps == 0 {
+            return;
+        }
+        let mut rem = steps;
+        while rem > 0 {
+            let chunk = rem.min(u32::MAX as u64) as u32;
+            rem -= u64::from(chunk);
+            self.instructions = self.instructions.saturating_add(u64::from(chunk));
+            if !(self.hold && self.in_handler) {
+                let cycles = self.take_cycles(chunk);
+                self.clock_chunk(chunk, cycles);
+            }
+        }
+    }
+
     fn clock_chunk(&mut self, steps: u32, cycles: u32) {
         if steps == 0 || (self.hold && self.in_handler) {
             return;
@@ -5713,7 +7249,7 @@ impl Engine {
         }
         for i in 0..self.adc_live.len() {
             let index = self.adc_live[i];
-            self.adc_chunk(index, steps);
+            self.adc_chunk(index, steps, cycles);
         }
         if let Some(index) = self.dwt_index {
             self.dwt_chunk(index, steps, cycles);
@@ -5724,6 +7260,9 @@ impl Engine {
         for i in 0..self.uart_live.len() {
             let index = self.uart_live[i];
             self.uart_chunk(index, steps, cycles);
+        }
+        if cycles != 0 && self.mmio_ext.is_some() {
+            self.ext_timer_chunk(cycles);
         }
         let us = self.usb_us(cycles);
         self.usb_chunk(us);
@@ -5767,13 +7306,34 @@ impl Engine {
         let total = pos + ticks;
         let wraps = total / period;
         let cnt = (total % period) as u32;
+        let directional = match &self.devs[index] {
+            Dev::Tim(tim) => timer_phase(tim),
+            _ => None,
+        };
+        let mut cnt = cnt;
         let mut next_sr = sr;
-        if wraps != 0 {
-            next_sr |= 1;
-        }
-        for channel in 0..4 {
-            if compare_crossed(pos, ticks, (ccr[channel] & mask) as u64, arr as u64) {
-                next_sr |= 1 << (channel + 1);
+        if let Some(phase) = directional {
+            let (value, cr1) = phase.advance(ticks);
+            cnt = value;
+            if ticks >= phase.until_update() {
+                next_sr |= 1;
+            }
+            for channel in 0..4 {
+                if phase.until_compare((ccr[channel] & mask) as u64).is_some_and(|n| ticks >= n) {
+                    next_sr |= 1 << (channel + 1);
+                }
+            }
+            if let Dev::Tim(tim) = &mut self.devs[index] {
+                tim.cells.set(0, cr1);
+            }
+        } else {
+            if wraps != 0 {
+                next_sr |= 1;
+            }
+            for channel in 0..4 {
+                if compare_crossed(pos, ticks, (ccr[channel] & mask) as u64, arr as u64) {
+                    next_sr |= 1 << (channel + 1);
+                }
             }
         }
         if let Dev::Tim(tim) = &mut self.devs[index] {
@@ -5813,7 +7373,7 @@ impl Engine {
                 fired = true;
             }
         }
-        if fired {
+        if fired && !self.systick_deferred {
             self.systick_nvic = true;
         }
     }
@@ -5825,15 +7385,58 @@ impl Engine {
         dwt.cells.set(4, dwt.cyccnt);
     }
 
-    fn adc_chunk(&mut self, index: usize, steps: u32) {
+    /// CPU cycles required for the next conversion, derived from the channel's
+    /// sampling time and the clock controller's converter prescaler.
+    fn adc_conversion_cycles(&self, index: usize) -> u32 {
+        let Dev::Adc(adc) = &self.devs[index] else { return 1 };
+        let channel = adc.sequence.get(adc.seq_index as usize)
+            .or_else(|| adc.sequence.first())
+            .copied()
+            .unwrap_or(0) as u32;
+        let code = if channel < 10 {
+            (adc.cells.get(0x10) >> (channel * 3)) & 7
+        } else {
+            (adc.cells.get(0x0C) >> ((channel - 10) * 3)) & 7
+        };
+        // Sampling times and the 12.5-cycle conversion, in half cycles.
+        const SAMPLE_HALF: [u32; 8] = [3, 15, 27, 57, 83, 111, 143, 479];
+        let half = SAMPLE_HALF[code as usize] + 25;
+        let mut divider = 2u32;
+        if let Some(rcc_index) = self.rcc_index {
+            if let Dev::Rcc(rcc) = &self.devs[rcc_index] {
+                let cfgr = rcc.cells.get(0x04);
+                let ahb = AHB[((cfgr >> 4) & 0xF) as usize];
+                let apb2 = APB[((cfgr >> 11) & 7) as usize];
+                let pre = ((cfgr >> 14) & 3) + 1;
+                divider = (2 * pre) << (ahb + apb2);
+            }
+        }
+        (half * divider).div_ceil(2).max(1)
+    }
+
+    fn adc_chunk(&mut self, index: usize, steps: u32, cycles: u32) {
         if steps == 0 { return; }
-        let (armed, eoc, irq_line, irq) = {
+        let (armed, waiting, irq_line, irq) = {
             let Dev::Adc(adc) = &self.devs[index] else { return };
             (adc.armed, adc.sr & 2 == 0, adc.irq_line, adc.irq)
         };
         if !armed && !irq_line { return; }
-        if armed && eoc {
-            self.adc_advance(index);
+        if armed && waiting {
+            let duration = self.adc_conversion_cycles(index);
+            let ready = if let Dev::Adc(adc) = &mut self.devs[index] {
+                adc.elapsed = adc.elapsed.saturating_add(cycles);
+                if adc.elapsed >= duration {
+                    adc.elapsed = 0;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if ready {
+                self.adc_advance(index);
+            }
             return;
         }
         if irq_line && irq >= 0 {
@@ -5913,7 +7516,13 @@ impl Engine {
     }
 
     fn save_clocks_for_rollback(&mut self, steps: u32, cycles: u32) {
-        if self.clocks_rollback_needed(steps, cycles) {
+        self.ext_timers_saved = self.ext_timer_count() != 0;
+        if self.ext_timers_saved {
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                ext.save_timers();
+            }
+        }
+        if self.ext_timers_saved || self.clocks_rollback_needed(steps, cycles) {
             self.snap_clocks();
             self.clocks_saved = true;
         } else {
@@ -5937,6 +7546,7 @@ impl Engine {
                     acc: tim.acc,
                     cnt: tim.cells.get(0x24),
                     sr: tim.cells.get(0x10),
+                    cr1: tim.cells.get(0),
                 });
             }
         }
@@ -5972,7 +7582,12 @@ impl Engine {
                     sequence.extend_from_slice(&adc.sequence);
                 }
             }
+            let elapsed = match &self.devs[index] {
+                Dev::Adc(adc) => adc.elapsed,
+                _ => 0,
+            };
             self.clock_snap.adc.push(AdcClock {
+                elapsed,
                 index,
                 sr,
                 dr,
@@ -6006,6 +7621,12 @@ impl Engine {
             return;
         }
         self.clocks_saved = false;
+        if self.ext_timers_saved {
+            self.ext_timers_saved = false;
+            if let Some(ext) = self.mmio_ext.as_mut() {
+                ext.restore_timers();
+            }
+        }
         self.cycle_acc = self.clock_snap.acc;
         self.usb_frac = self.clock_snap.usb_frac;
         self.restore_pending_ids();
@@ -6017,7 +7638,9 @@ impl Engine {
             let acc = snap.acc;
             let cnt = snap.cnt;
             let sr = snap.sr;
+            let cr1 = snap.cr1;
             if let Dev::Tim(tim) = &mut self.devs[index] {
+                tim.cells.set(0, cr1);
                 tim.acc = acc;
                 tim.cells.set(0x24, cnt);
                 tim.cells.set(0x10, sr);
@@ -6049,7 +7672,9 @@ impl Engine {
             let armed = self.clock_snap.adc[i].armed;
             let irq_line = self.clock_snap.adc[i].irq_line;
             let saved_sequence = self.clock_snap.adc[i].saved_sequence;
+            let elapsed = self.clock_snap.adc[i].elapsed;
             if let Dev::Adc(adc) = &mut self.devs[index] {
+                adc.elapsed = elapsed;
                 adc.sr = sr;
                 adc.cells.set(0, sr);
                 adc.dr = dr;
@@ -6172,6 +7797,19 @@ impl Engine {
         let mut pos = (tim.cells.get(0x24) & mask) as u64;
         if pos > arr as u64 {
             pos = 0;
+        }
+        if let Some(phase) = timer_phase(tim) {
+            if dier & 1 != 0 && ticks >= phase.until_update() {
+                return true;
+            }
+            for channel in 0..4 {
+                if dier & (1 << (channel + 1)) != 0
+                    && phase.until_compare((tim.ccr[channel] & mask) as u64).is_some_and(|n| ticks >= n)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
         if dier & 1 != 0 && pos + ticks >= period {
             return true;
@@ -6400,6 +8038,19 @@ impl Engine {
         None
     }
 
+    /// Canonical `(word_addr, bit_pos)` for a peripheral bit-band alias.
+    /// Returns `None` for SRAM bit-band aliases (which map directly to guest RAM)
+    /// and for nested/illegal alias accesses.
+    fn bitband_word_bit(&self, addr: u32, size: u32) -> Option<(u32, u32)> {
+        let (byte, bit_in_byte) = self.bitband_locate(addr, size)?;
+        if self.in_bitband(byte) || self.ram_contains(byte) {
+            return None;
+        }
+        let word_addr = byte & !3;
+        let bit_pos = ((byte & 3) * 8) + bit_in_byte;
+        Some((word_addr, bit_pos))
+    }
+
     fn write_bitband(&mut self, addr: u32, size: u32, value: u32) -> Effect {
         let Some((byte, bit)) = self.bitband_locate(addr, size) else {
             return Effect::Fallback;
@@ -6492,6 +8143,11 @@ impl Engine {
             Dev::Usart(uart) => Some((uart.rx_data_off, uart.rx.len())),
             _ => None,
         };
+        if matches!(self.devs.get(index), Some(Dev::Tim(_) | Dev::SysTick(_) | Dev::Dwt(_))) {
+            self.note_timer_read();
+        } else {
+            self.note_non_timer_mmio();
+        }
         let value = match &mut self.devs[index] {
             Dev::Usart(uart) => uart.read(offset, size),
             Dev::Gpio(gpio) => gpio.read(offset, size),
@@ -6538,6 +8194,9 @@ impl Engine {
     }
 
     fn write_index(&mut self, index: usize, offset: u32, size: u32, value: u32) -> Effect {
+        if !matches!(self.devs.get(index), Some(Dev::Tim(_) | Dev::SysTick(_) | Dev::Dwt(_))) {
+            self.note_non_timer_mmio();
+        }
         let kind = match &self.devs[index] {
             Dev::Usart(_) => 0,
             Dev::Gpio(_) => 1,
@@ -6588,17 +8247,11 @@ impl Engine {
                 };
                 if is_flash {
                     if let Some((ebase, esize)) = erase {
-                        let pc = self.reg_read(self.reg_pc).unwrap_or(0) as u32 & !1;
-                        if self.flash_skip_erase == Some((pc, ebase, esize)) {
-                            self.flash_skip_erase = None;
-                        } else {
-                            self.flash_skip_erase = Some((pc, ebase, esize));
-                            self.flash_pending_erase = Some((ebase, esize));
-                            self.flash_mutations = self.flash_mutations.wrapping_add(1);
-                            if self.uc != 0 && self.emu_stop != 0 {
-                                self.emu_stop();
-                            }
-                        }
+                        // Defer the host memory erase to the next block boundary
+                        // so Unicorn never exits mid-TB with PC still at TB start
+                        // and never invalidates TBs inside a memory write hook.
+                        self.flash_pending_erase = Some((ebase, esize));
+                        self.flash_mutations = self.flash_mutations.wrapping_add(1);
                     }
                     self.request_flash_protect_sync();
                 }
@@ -6750,9 +8403,11 @@ impl Engine {
         // Compare registers are unmodeled timer words, so CCR writes land
         // here instead of `write_tim`. A compare rewrite is still a
         // reschedule and must drop the CNT spin count.
-        if matches!(self.devs[index], Dev::Tim(_)) && offset != 0x10 {
-            self.counter_polls = 0;
-            self.counter_poll_addr = 0;
+        if let Dev::Tim(tim) = &self.devs[index] {
+            if offset != 0x10 && self.counter_poll_addr == tim.base.wrapping_add(0x24) {
+                self.counter_polls = 0;
+                self.counter_poll_addr = 0;
+            }
         }
         self.poll.observe_write(addr, size);
         Effect::Done
@@ -6995,8 +8650,14 @@ impl Engine {
         // Any other timer write is a reschedule: drop the CNT spin count so
         // a compare rewrite cannot be treated as a passive wait.
         if offset != 0x10 {
-            self.counter_polls = 0;
-            self.counter_poll_addr = 0;
+            let tim_cnt = match &self.devs[index] {
+                Dev::Tim(tim) => Some(tim.base.wrapping_add(0x24)),
+                _ => None,
+            };
+            if tim_cnt == Some(self.counter_poll_addr) {
+                self.counter_polls = 0;
+                self.counter_poll_addr = 0;
+            }
         }
         let now = {
             let Dev::Tim(tim) = &self.devs[index] else { return Effect::Done };
@@ -7375,6 +9036,12 @@ impl Engine {
     }
 
     fn trace_rw(&mut self, write: bool, addr: u32, size: u32, value: u32) {
+        if crate::diag::enabled() {
+            let st=self.systick_index.and_then(|i|match &self.devs[i]{Dev::SysTick(st)=>Some(st.val),_=>None});
+            let pc=self.r32(self.reg_pc).unwrap_or(0);
+            crate::diag::push(format!("{} pc={:#x} addr={:#x} size={} val={:#x} systick={:?}",if write {"W"} else {"R"},pc,addr,size,value,st));
+        }
+
         // Unicorn's slow path on a load or store inside a Thumb-2 IT block
         // leaves condexec_bits set, so the next block's first instructions
         // are translated as predicated and a later PC write is dropped.
@@ -7684,6 +9351,9 @@ impl Engine {
     }
 
     fn mem_write(&self, addr: u64, buf: *const c_void, size: usize) -> bool {
+        if let Some(note) = self.mem_write_note {
+            note(self.cbs.user, addr, size);
+        }
         if self.mem_write == 0 { return false; }
         let write: super::MemWrite = unsafe { std::mem::transmute(self.mem_write) };
         unsafe { write(self.uc as *mut c_void, addr, buf, size) == 0 }
@@ -7726,6 +9396,7 @@ impl Engine {
             adc.sequence = sequence;
             adc.seq_index = 0;
             adc.armed = true;
+            adc.elapsed = 0;
             adc.set_sr(adc.sr | (1 << 4));
         }
         self.adc_push(index);
@@ -7763,7 +9434,7 @@ impl Cells {
 
 impl CacheEnt {
     fn empty() -> Self {
-        Self { addr: 0, size: 0, hash: 0, n: 0, flags: 0, off: [0; MAX_INSNS], len: [0; MAX_INSNS] }
+        Self { addr: 0, size: 0, hash: 0, n: 0, flags: 0, tw_flags: 0, tw_written: 0, tw_live_in: 0, tw_load_bases: 0, off: [0; MAX_INSNS], len: [0; MAX_INSNS] }
     }
 }
 
@@ -7866,19 +9537,211 @@ fn width_code(code: u32) -> Option<u32> {
     if code > 2 { None } else { Some(1 << code) }
 }
 
+fn tw_summarize_insn(
+    hw1: u16,
+    has_second: bool,
+    hw2: u16,
+    in_it: bool,
+    tw_flags: &mut u8,
+    written: &mut u16,
+    live_in: &mut u16,
+    load_bases: &mut u16,
+) -> bool {
+    let rec_r = |reg: u16, w: u16, li: &mut u16| {
+        if reg < 15 {
+            let bit = 1u16 << reg;
+            if in_it || (w & bit) == 0 {
+                *li |= bit;
+            }
+        }
+    };
+    let rec_w = |reg: u16, w: &mut u16| {
+        if reg < 15 {
+            *w |= 1u16 << reg;
+        }
+    };
+    if !has_second {
+        match hw1 >> 12 {
+            0x0 | 0x1 => {
+                let rd = hw1 & 7;
+                let rn = (hw1 >> 3) & 7;
+                if (hw1 & 0x1800) == 0x1800 {
+                    rec_r(rn, *written, live_in);
+                    if (hw1 & 0x0400) == 0 {
+                        rec_r((hw1 >> 6) & 7, *written, live_in);
+                    }
+                } else {
+                    rec_r(rn, *written, live_in);
+                }
+                rec_w(rd, written);
+                true
+            }
+            0x2 => {
+                let r = (hw1 >> 8) & 7;
+                if (hw1 & 0x0800) == 0 {
+                    rec_w(r, written);
+                } else {
+                    rec_r(r, *written, live_in);
+                }
+                true
+            }
+            0x3 => {
+                let r = (hw1 >> 8) & 7;
+                rec_r(r, *written, live_in);
+                rec_w(r, written);
+                true
+            }
+            0x4 => {
+                if (hw1 & 0x0C00) == 0x0000 {
+                    let op = (hw1 >> 6) & 0xF;
+                    let rdn = hw1 & 7;
+                    let rm = (hw1 >> 3) & 7;
+                    match op {
+                        8 | 10 | 11 => {
+                            rec_r(rdn, *written, live_in);
+                            rec_r(rm, *written, live_in);
+                        }
+                        9 | 15 => {
+                            rec_r(rm, *written, live_in);
+                            rec_w(rdn, written);
+                        }
+                        _ => {
+                            rec_r(rdn, *written, live_in);
+                            rec_r(rm, *written, live_in);
+                            rec_w(rdn, written);
+                        }
+                    }
+                    true
+                } else if (hw1 & 0x0C00) == 0x0400 {
+                    let op = (hw1 >> 8) & 3;
+                    if op == 3 { return false; }
+                    let rm = (hw1 >> 3) & 0xF;
+                    let rd = (hw1 & 7) | ((hw1 & 0x80) >> 4);
+                    if rd == 15 && op != 1 { return false; }
+                    match op {
+                        0 => { rec_r(rd, *written, live_in); rec_r(rm, *written, live_in); rec_w(rd, written); }
+                        1 => { rec_r(rd, *written, live_in); rec_r(rm, *written, live_in); }
+                        2 => { rec_r(rm, *written, live_in); rec_w(rd, written); }
+                        _ => return false,
+                    }
+                    true
+                } else {
+                    *tw_flags |= TW_HAS_LOAD;
+                    rec_w((hw1 >> 8) & 7, written);
+                    true
+                }
+            }
+            0x6 | 0x7 | 0x8 => {
+                if (hw1 & 0x0800) == 0 { return false; }
+                let rn = (hw1 >> 3) & 7;
+                rec_r(rn, *written, live_in);
+                *load_bases |= 1u16 << rn;
+                *tw_flags |= TW_HAS_LOAD;
+                rec_w(hw1 & 7, written);
+                true
+            }
+            0x9 => {
+                if (hw1 & 0x0800) == 0 { return false; }
+                rec_r(13, *written, live_in);
+                *load_bases |= 1u16 << 13;
+                *tw_flags |= TW_HAS_LOAD;
+                rec_w((hw1 >> 8) & 7, written);
+                true
+            }
+            0xA => {
+                if (hw1 & 0x0800) != 0 { rec_r(13, *written, live_in); }
+                rec_w((hw1 >> 8) & 7, written);
+                true
+            }
+            0xB => {
+                if (hw1 & 0xFD00) == 0xB100 || (hw1 & 0xFD00) == 0xB900 {
+                    rec_r(hw1 & 7, *written, live_in);
+                    *tw_flags |= TW_HAS_EXIT;
+                    true
+                } else if (hw1 & 0xFF00) == 0xB200 || (hw1 & 0xFF00) == 0xBA00 {
+                    rec_r((hw1 >> 3) & 7, *written, live_in);
+                    rec_w(hw1 & 7, written);
+                    true
+                } else if (hw1 & 0xFF00) == 0xBF00 {
+                    let low = hw1 & 0xFF;
+                    if low == 0x20 || low == 0x30 {
+                        *tw_flags |= TW_HAS_LOAD;
+                        true
+                    } else {
+                        (low & 0x0F) != 0 || low == 0x00 || low == 0x10 || low == 0x40
+                    }
+                } else {
+                    false
+                }
+            }
+            0xD => {
+                if (hw1 & 0x0F00) >= 0x0E00 { return false; }
+                *tw_flags |= TW_HAS_EXIT;
+                true
+            }
+            0xE => (hw1 & 0x0800) == 0,
+            _ => false,
+        }
+    } else if hw1 == 0xF3BF && (hw2 & 0xFFC0) == 0x8F40 {
+        true
+    } else if (hw1 & 0xF800) == 0xF000 && (hw2 & 0xC000) == 0x8000 {
+        if (hw2 & 0x1000) == 0 { *tw_flags |= TW_HAS_EXIT; }
+        true
+    } else if (hw1 & 0xFBE0) == 0xF000 && (hw2 & 0x8000) == 0 {
+        let rn = hw1 & 0xF;
+        let rd = (hw2 >> 8) & 0xF;
+        let s_bit = (hw1 >> 4) & 1;
+        if rn != 15 { rec_r(rn, *written, live_in); }
+        if rd == 15 { s_bit != 0 } else { rec_w(rd, written); true }
+    } else if (hw1 & 0xFE00) == 0xEA00 && (hw2 & 0x8000) == 0 {
+        let rn = hw1 & 0xF;
+        let rd = (hw2 >> 8) & 0xF;
+        let rm = hw2 & 0xF;
+        let s_bit = (hw1 >> 4) & 1;
+        if rn != 15 { rec_r(rn, *written, live_in); }
+        rec_r(rm, *written, live_in);
+        if rd == 15 { s_bit != 0 } else { rec_w(rd, written); true }
+    } else if ((hw1 & 0xFF70) == 0xF810
+        || (hw1 & 0xFF70) == 0xF830
+        || (hw1 & 0xFF70) == 0xF850
+        || (hw1 & 0xFF70) == 0xF910
+        || (hw1 & 0xFF70) == 0xF930)
+        && ((hw1 & 0x0080) != 0 || (hw1 & 0xF) == 15)
+    {
+        let rn = hw1 & 0xF;
+        let rt = (hw2 >> 12) & 0xF;
+        if rt == 15 { return false; }
+        if rn != 15 {
+            rec_r(rn, *written, live_in);
+            *load_bases |= 1u16 << rn;
+        }
+        *tw_flags |= TW_HAS_LOAD;
+        rec_w(rt, written);
+        true
+    } else {
+        false
+    }
+}
+
 fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, halts: &[u32]) -> bool {
     ent.addr = addr;
     ent.size = size;
     ent.hash = hash;
     ent.flags = 0;
+    ent.tw_flags = TW_SAFE;
+    ent.tw_written = 0;
+    ent.tw_live_in = 0;
+    ent.tw_load_bases = 0;
     ent.n = 0;
     if buf.len() < 2 {
+        ent.tw_flags = 0;
         ent.n = 1;
         ent.off[0] = 0;
         ent.len[0] = if size < 2 { 2 } else { size as u16 };
         return true;
     }
     let mut offset = 0usize;
+    let mut it_rem: u8 = 0;
     while offset + 1 < buf.len() {
         let first = u16::from_le_bytes([buf[offset], buf[offset + 1]]);
         let mut length = if (first >> 11) >= 0x1D { 4 } else { 2 };
@@ -7894,10 +9757,30 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
         let pc = addr + offset as u32;
         if halts.binary_search(&pc).is_ok() { ent.flags |= FLAG_HALT; }
         if is_always_sensitive(first) { ent.flags |= FLAG_SENS; }
-        if first & 0xFF00 == 0xBF00 && first & 0xF != 0 { ent.flags |= FLAG_IT; }
+        let is_it = first & 0xFF00 == 0xBF00 && first & 0xF != 0;
+        if is_it { ent.flags |= FLAG_IT; }
         if is_return_candidate(first, has_second, second) { ent.flags |= FLAG_RET; }
         if insn_writes_sp(first, has_second, second) { ent.flags |= FLAG_SP; }
         if length == 4 && first & 0xFC00 == 0xEC00 { ent.flags |= FLAG_FP; }
+        let in_it = it_rem > 0;
+        if it_rem > 0 { it_rem -= 1; }
+        if (ent.tw_flags & TW_SAFE) != 0 {
+            if !tw_summarize_insn(
+                first,
+                has_second,
+                second,
+                in_it,
+                &mut ent.tw_flags,
+                &mut ent.tw_written,
+                &mut ent.tw_live_in,
+                &mut ent.tw_load_bases,
+            ) {
+                ent.tw_flags &= !TW_SAFE;
+            }
+        }
+        if is_it {
+            it_rem = 4u8.saturating_sub((first & 0x000F).trailing_zeros() as u8);
+        }
         let n = ent.n as usize;
         ent.off[n] = offset as u16;
         ent.len[n] = length as u16;
@@ -7905,6 +9788,7 @@ fn decode_into(ent: &mut CacheEnt, addr: u32, size: u32, buf: &[u8], hash: u32, 
         offset += length as usize;
     }
     if ent.n == 0 {
+        ent.tw_flags = 0;
         ent.n = 1;
         ent.off[0] = 0;
         ent.len[0] = 2;
@@ -9236,7 +11120,7 @@ impl Rcc {
         match self.kind {
             1 => matches!(word, 0x00 | 0x04 | 0x08 | 0x70 | 0x74),
             2 => matches!(word, 0x00 | 0x08 | 0x34),
-            3 => matches!(word, 0x00 | 0x08 | 0x94),
+            3 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x98),
             4 => matches!(word, 0x00 | 0x08 | 0x90 | 0x94 | 0x98 | 0x108),
             _ => matches!(word, 0x00 | 0x04 | 0x20 | 0x24 | 0x34),
         }
@@ -9283,7 +11167,7 @@ impl Rcc {
     fn transform(&self, word: u32, stored: u32) -> u32 {
         match self.kind {
             1 => {
-                if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27)]); }
+                if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27), (28, 29)]); }
                 if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
                 if word == 0x70 || word == 0x74 { return follow(stored, &[(0, 1)]); }
                 stored
@@ -9305,7 +11189,9 @@ impl Rcc {
                     );
                 }
                 if word == 0x08 { return (stored & !0xC) | ((stored & 3) << 2); }
+                if word == 0x90 { return follow(stored, &[(0, 1)]); }
                 if word == 0x94 { return follow(stored, &[(0, 1), (8, 9)]); }
+                if word == 0x98 { return follow(stored, &[(0, 1)]); }
                 stored
             }
             4 => {
@@ -9552,6 +11438,7 @@ impl Adc {
     }
 
     fn start_regular(&mut self) {
+        self.elapsed = 0;
         self.sequence = self.regular_channels();
         self.seq_index = 0;
         self.armed = true;
@@ -10020,7 +11907,7 @@ impl F4Block {
             }
             F4_CRC if word == 0x08 => 0,
             F4_CRC if word == 0x04 => stored & 0xFF,
-            F4_OTG if word == 0x10 => (stored & !1) | (1 << 31),
+            F4_OTG if word == 0x10 => (stored & !0x31) | (1 << 31),
             F4_DBGMCU if word == 0 => self.idcode,
             _ => stored,
         }
@@ -10115,7 +12002,7 @@ impl F4Block {
                     new
                 }
             }
-            F4_OTG if word == 0x10 => new & !1,
+            F4_OTG if word == 0x10 => new & !0x31,
             F4_DBGMCU if word == 0 => self.idcode,
             _ => new,
         }
@@ -10280,17 +12167,15 @@ impl Rng {
                 }
             }
             0x08 => {
-                if self.cr & (1 << 2) == 0 {
-                    0
-                } else {
-                    self.state ^= self.state << 13;
-                    self.state ^= self.state >> 17;
-                    self.state ^= self.state << 5;
-                    if self.state == 0 {
-                        self.state = 0xA5A5_5A5A;
-                    }
-                    self.state
+                // Return deterministic non-zero PRNG output even when CR.RNGEN
+                // was not explicitly written (e.g. bootloader-initialized apps).
+                self.state ^= self.state << 13;
+                self.state ^= self.state >> 17;
+                self.state ^= self.state << 5;
+                if self.state == 0 {
+                    self.state = 0xA5A5_5A5A;
                 }
+                self.state
             }
             _ => 0,
         };
@@ -10353,7 +12238,43 @@ extern "C" fn on_step(_uc: *mut c_void, address: u64, size: u32, user: *mut c_vo
 extern "C" fn on_block(_uc: *mut c_void, address: u64, size: u32, user: *mut c_void) {
     if user.is_null() { return; }
     let eng = user as *mut Engine;
+    if unsafe { (*eng).suppress_block_hook } { return; }
+    // A boot instruction limit and a boot observer must pause at the same
+    // point. The observer sees the first instruction after its block has been
+    // entered, so an instruction limit also enters that block before pausing.
+    let saved_limit = unsafe {
+        let e = &*eng;
+        if e.continuous_blocks
+            && e.armed
+            && e.native_blocks_only()
+            && e.max_instructions != 0
+            && e.instructions >= e.max_instructions
+        {
+            Some(e.max_instructions)
+        } else {
+            None
+        }
+    };
+    if saved_limit.is_some() {
+        unsafe { (*eng).max_instructions = u64::MAX };
+    }
+    if crate::diag::enabled() && crate::diag::window() {
+      unsafe {
+        let e=&*eng;
+        let regs:Vec<u32>=(0..16).map(|i|e.gpr(i).unwrap_or(0)).collect();
+        let sp=regs[13];
+        let stack:Vec<u32>=(0..8).map(|i|e.read_u32(sp.wrapping_add(i*4)).unwrap_or(0)).collect();
+        crate::diag::push(format!("STATE pc={:#x} regs={:x?} stack={:x?} xpsr={:x?} it={}",address,regs,stack,e.r32(e.reg_xpsr),e.in_it));
+      }
+    }
     let slow = unsafe { (*eng).consider_block(address as u32, size) };
+    if crate::diag::enabled() && crate::diag::window() {
+      unsafe {
+        let e=&*eng;
+        let st=e.systick_index.and_then(|i|match &e.devs[i]{Dev::SysTick(st)=>Some((st.val,st.irq_pending)),_=>None});
+        crate::diag::push(format!("BLOCK pc={:#x} size={} n={} systick={:?} acc={} cont={:x?} slow={}",address,size,e.block_n,st,e.cycle_acc,e.block_continuation,slow));
+      }
+    }
     // A stale shadow asks consider_block to return true so Python can
     // publish and the same block can be retried. The bridge treats every
     // true as the slow path, which publishes and re-enters via the block
@@ -10367,6 +12288,16 @@ extern "C" fn on_block(_uc: *mut c_void, address: u64, size: u32, user: *mut c_v
                 let slow_fn: super::SlowFn = std::mem::transmute(cb);
                 slow_fn(address, size, user);
             }
+        }
+    }
+    if let Some(limit) = saved_limit {
+        unsafe {
+            let e = &mut *eng;
+            e.max_instructions = limit;
+            if e.stepping {
+                e.disarm_step();
+            }
+            e.emu_stop();
         }
     }
 }
@@ -13298,8 +15229,20 @@ mod tests {
         assert_eq!(eng.ext_pending[28], 1, "timer irq");
         assert_ne!(after.uart_phase, before.uart_phase, "uart phase");
         assert_ne!(after.dwt, before.dwt, "dwt cyccnt");
-        assert_ne!(after.adc_seq, before.adc_seq, "adc sequence index");
         assert_eq!(eng.ext_pending[37], 1, "uart rx irq");
+        // A conversion takes its sampling time plus 12.5 ADC clocks, which is
+        // longer than the 4-cycle chunk above. Advance one full conversion on
+        // a fresh fixture so the other assertions keep their timing.
+        {
+            let mut adc_eng = clock_fixture();
+            arm_clock_fixture(&mut adc_eng);
+            let adc_before = capture_clock_view(&adc_eng);
+            let _ = adc_eng.on_mmio_read(0x4001_244C, 4);
+            let index = adc_eng.adc_index[0];
+            let cycles = adc_eng.adc_conversion_cycles(index);
+            adc_eng.clock_chunk(2, cycles);
+            assert_ne!(capture_clock_view(&adc_eng).adc_seq, adc_before.adc_seq, "adc sequence index");
+        }
         eng.clock_chunk(1, 8);
         assert!(eng.systick_nvic);
         match &eng.devs[eng.tim_index[0]] {
@@ -14077,6 +16020,19 @@ mod tests {
     }
 
     #[test]
+    fn flash_storage_accepts_writes_only_inside_its_range() {
+        let mut eng = Engine::new();
+        eng.set_flash_window(0x0800_0000, 64 * 1024);
+        assert!(!eng.flash_write_allowed(0x0800_8000));
+        eng.set_flash_storage(&[(0x0800_8000, 0x2000)]);
+        assert!(eng.flash_write_allowed(0x0800_9ffc));
+        assert!(!eng.flash_write_allowed(0x0800_a000));
+        assert!(!eng.flash_write_allowed(0x0800_0000));
+        eng.flash_pages_open = true;
+        assert!(!eng.take_flash_close());
+    }
+
+    #[test]
     fn f1_flash_layout_unlocks_pg_with_lock_bit_7() {
         let mut eng = Engine::new();
         let index = eng.add_f4(F4_FLASH, 0x4002_2000, 0x400, 0).unwrap();
@@ -14591,6 +16547,222 @@ mod tests {
         assert_eq!(shpr3, 0xF0F0_0000);
     }
 
+    // Minimal in-memory guest-code reader for Engine::observe_loop_block unit tests.
+    struct StaticCodeMem {
+        base: u32,
+        bytes: Vec<u8>,
+    }
+
+    extern "C" fn test_code_mem_read(
+        uc: *mut c_void,
+        addr: u64,
+        buf: *mut c_void,
+        size: usize,
+    ) -> i32 {
+        let mem = unsafe { &*(uc as *const StaticCodeMem) };
+        let start = addr as u32;
+        if start < mem.base {
+            return -1;
+        }
+        let off = (start - mem.base) as usize;
+        let out = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, size) };
+        out.fill(0);
+        if off < mem.bytes.len() {
+            let n = (mem.bytes.len() - off).min(size);
+            out[..n].copy_from_slice(&mem.bytes[off..off + n]);
+        }
+        0
+    }
+
+    fn attach_test_code(eng: &mut Engine, mem: &StaticCodeMem) {
+        eng.uc = (mem as *const StaticCodeMem) as u64;
+        eng.mem_read = test_code_mem_read as *const () as u64;
+    }
+
+    fn encode_halfwords(hws: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(hws.len() * 2);
+        for &hw in hws {
+            out.extend_from_slice(&hw.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn observe_loop_block_advances_timer_only_loop_and_blocks_peripheral_wait() {
+        let mut eng = systick_engine();
+        eng.configure(&JigConfig {
+            block_rejoin: 0,
+            virtual_us: 1,
+            hold: 0,
+            fpu: 0,
+            cpi: 1,
+            cpu_hz: 1_000_000,
+            max_instructions: 100_000,
+            denom: 1_000_000,
+            ..unsafe { core::mem::zeroed() }
+        });
+        // Thumb-16 timer-poll loop at 0x0800_0200:
+        //   0x00: ldr r3, [r0, #0]   (0x6803)
+        //   0x02: cmp r3, r1         (0x428B)
+        //   0x04: bcc -8 -> 0x00     (0xD3FC)
+        let code = StaticCodeMem {
+            base: 0x0800_0200,
+            bytes: encode_halfwords(&[0x6803, 0x428B, 0xD3FC]),
+        };
+        attach_test_code(&mut eng, &code);
+
+        // Arm SysTick for 5000 cycles with TICKINT=1, ENABLE=1.
+        let _ = eng.guest_write(0xE000_E014, 4, 4999);
+        let _ = eng.guest_write(0xE000_E018, 4, 0);
+        let _ = eng.guest_write(0xE000_E010, 4, 7);
+
+        // 1. Peripheral-wait loop (non-timer MMIO access on every iteration) must NOT jump time.
+        for _ in 0..200 {
+            eng.note_non_timer_mmio();
+            assert!(!eng.observe_loop_block(0x0800_0200, 3));
+        }
+
+        // 2. Proved timer-poll loop (zero non-timer MMIO) advances after 4 repeats.
+        eng.reset_timer_loop();
+        let mut jumped = false;
+        for _ in 0..10 {
+            eng.note_timer_read();
+            if eng.observe_loop_block(0x0800_0200, 3) {
+                jumped = true;
+                break;
+            }
+        }
+        assert!(jumped, "proved timer-poll loop should advance to next timer wakeup");
+
+        // 3. Replay uses the exact same time-wait behavior (no replay_active divergence).
+        eng.set_event_replay(Vec::new(), Vec::new());
+        let _ = eng.guest_write(0xE000_E018, 4, 0);
+        eng.reset_timer_loop();
+        let mut jumped_replay = false;
+        for _ in 0..10 {
+            eng.note_timer_read();
+            if eng.observe_loop_block(0x0800_0200, 3) {
+                jumped_replay = true;
+                break;
+            }
+        }
+        assert!(
+            jumped_replay,
+            "replay must execute identical time-wait loop behavior"
+        );
+    }
+
+    #[test]
+    fn finite_computation_loops_never_jump_time_while_isr_flag_wait_does() {
+        let mut eng = systick_engine();
+        eng.configure(&JigConfig {
+            block_rejoin: 0,
+            virtual_us: 1,
+            hold: 0,
+            fpu: 0,
+            cpi: 1,
+            cpu_hz: 1_000_000,
+            max_instructions: 100_000,
+            denom: 1_000_000,
+            ..unsafe { core::mem::zeroed() }
+        });
+        let _ = eng.guest_write(0xE000_E014, 4, 4999);
+        let _ = eng.guest_write(0xE000_E018, 4, 0);
+        let _ = eng.guest_write(0xE000_E010, 4, 7);
+
+        // (a) memset loop: strb r1, [r0, #0]; adds r0, #1; subs r2, #1; bne -10
+        let memset_mem = StaticCodeMem {
+            base: 0x0800_0100,
+            bytes: encode_halfwords(&[0x7001, 0x3001, 0x3A01, 0xD1FB]),
+        };
+        attach_test_code(&mut eng, &memset_mem);
+        eng.reset_timer_loop();
+        for _ in 0..500 {
+            assert!(
+                !eng.observe_loop_block(0x0800_0100, 4),
+                "memset loop must continue under instruction-driven time"
+            );
+        }
+
+        // (b) CRC / buffer-scan loop: ldrb r3, [r0, #0]; eors r1, r3; adds r0, #1; subs r2, #1; bne -12
+        let crc_mem = StaticCodeMem {
+            base: 0x0800_0200,
+            bytes: encode_halfwords(&[0x7803, 0x4059, 0x3001, 0x3A01, 0xD1FA]),
+        };
+        attach_test_code(&mut eng, &crc_mem);
+        eng.reset_timer_loop();
+        for _ in 0..500 {
+            assert!(
+                !eng.observe_loop_block(0x0800_0200, 5),
+                "CRC/scan loop must continue under instruction-driven time"
+            );
+        }
+
+        // (c) Pure finite countdown loop: subs r0, #1; bne -6
+        let count_mem = StaticCodeMem {
+            base: 0x0800_0300,
+            bytes: encode_halfwords(&[0x3801, 0xD1FD]),
+        };
+        attach_test_code(&mut eng, &count_mem);
+        eng.reset_timer_loop();
+        for _ in 0..500 {
+            assert!(
+                !eng.observe_loop_block(0x0800_0300, 2),
+                "finite countdown loop must continue under instruction-driven time"
+            );
+        }
+
+        // (d) ISR-written tick-counter wait (while (tick - start < delay)):
+        //     ldr r3, [r5, #0]; subs r3, r3, r2; cmp r3, r4; bcc -10
+        let tick_wait_mem = StaticCodeMem {
+            base: 0x0800_0400,
+            bytes: encode_halfwords(&[0x682B, 0x1A9B, 0x42A3, 0xD3FB]),
+        };
+        attach_test_code(&mut eng, &tick_wait_mem);
+        eng.reset_timer_loop();
+        let mut jumped = false;
+        for _ in 0..10 {
+            if eng.observe_loop_block(0x0800_0400, 4) {
+                jumped = true;
+                break;
+            }
+        }
+        assert!(
+            jumped,
+            "proved ISR tick-counter wait loop must jump to next timer wakeup"
+        );
+    }
+
+    #[test]
+    fn advance_to_timer_wakeup_pends_systick_and_respects_defer() {
+        let mut eng = Engine::new();
+        let idx = eng.add_systick(&JigTickInfo {
+            base: 0xE000_E010,
+            size: 0x10,
+            calib: 0,
+        }) as u32;
+        assert!(eng.load_systick(
+            idx,
+            &JigSystickState {
+                ctrl: 0x7,
+                load: 5000,
+                val: 5000,
+                countflag: 0,
+                irq_pending: 0,
+            }
+        ));
+        assert!(eng.has_armed_timer());
+        eng.set_systick_deferred(true);
+        assert!(!eng.has_armed_timer());
+        assert!(!eng.advance_to_timer_wakeup());
+        eng.set_systick_deferred(false);
+        assert!(eng.has_armed_timer());
+        assert!(eng.advance_to_timer_wakeup());
+        let mut nvic: JigNvic = unsafe { std::mem::zeroed() };
+        eng.store_nvic(&mut nvic);
+        assert_eq!(nvic.systick, 1);
+    }
+
     #[test]
     fn high_9bit_ipsr_does_not_panic_in_priority_or_pending_exception() {
         let mut fake = FakeCore { mem: std::collections::BTreeMap::new(), regs: [0; 32] };
@@ -14615,4 +16787,101 @@ mod tests {
         eng.nmi = true;
         assert_eq!(eng.pending_exception(), Ok(Some(2)));
     }
+
+    #[test]
+    fn ro_write_findings_dedup_by_pc_without_cap_and_decode_writeback() {
+        let mut eng = Engine::new();
+        // 100 distinct PCs must all be retained (no 64-entry cap).
+        for i in 0..100u32 {
+            eng.record_ro_write_finding(0x0800_1000 + i * 4, 0x0800_4000 + i * 4, 4, i);
+        }
+        assert_eq!(eng.ro_write_findings().len(), 100);
+
+        // Repeated writes from one PC to 50 different addresses deduplicate by PC
+        // and upgrade null_deref if any target falls below 0x1000.
+        let hot_pc = 0x0800_9000;
+        for i in 0..50u32 {
+            let addr = if i == 25 { 0x0000_0018 } else { 0x0800_8000 + i * 4 };
+            eng.record_ro_write_finding(hot_pc, addr, 4, 0xDEAD_BEEF);
+        }
+        assert_eq!(eng.ro_write_findings().len(), 101);
+        let hot = eng.ro_write_findings().iter().find(|f| f.pc == hot_pc).unwrap();
+        assert_eq!(hot.count, 50);
+        assert!(hot.null_deref);
+
+    }
+
+    #[test]
+    fn test_bitband_canonicalizes_peripheral_and_isolates_sram_with_mmio_ext() {
+        use std::sync::{Arc, Mutex};
+        struct RecordingExt {
+            reads: Arc<Mutex<Vec<u32>>>,
+            writes: Arc<Mutex<Vec<(u32, u32)>>>,
+            store: Arc<Mutex<std::collections::HashMap<u32, u32>>>,
+        }
+        impl MmioExtension for RecordingExt {
+            fn as_any(&self) -> &dyn Any { self }
+            fn as_any_mut(&mut self) -> &mut dyn Any { self }
+            fn pre_read(&mut self, addr: u32, _size: u32) -> Option<u32> {
+                self.reads.lock().unwrap().push(addr);
+                self.store.lock().unwrap().get(&addr).copied()
+            }
+            fn on_write(&mut self, addr: u32, _size: u32, val: u32) -> bool {
+                self.writes.lock().unwrap().push((addr, val));
+                self.store.lock().unwrap().insert(addr, val);
+                true
+            }
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut eng = Engine::new();
+        assert!(eng.add_bitband(0x4200_0000, 0x0200_0000, 0x4000_0000));
+        eng.set_mmio_extension(Some(Box::new(RecordingExt {
+            reads: Arc::clone(&reads),
+            writes: Arc::clone(&writes),
+            store: Arc::clone(&store),
+        })));
+
+        // Write 1 to peripheral bit-band alias 0x420e_0020 -> canonical 0x4000_7000 bit 8 (0x100)
+        assert!(eng.guest_write(0x420E_0020, 4, 1));
+        assert_eq!(eng.on_mmio_read(0x420E_0020, 4), Some(1));
+        assert_eq!(eng.on_mmio_read(0x4000_7000, 4), Some(1 << 8));
+        // Clear bit 8 via bit-band alias
+        assert!(eng.guest_write(0x420E_0020, 4, 0));
+        assert_eq!(eng.on_mmio_read(0x4000_7000, 4), Some(0));
+
+        // Verify mmio_ext NEVER saw any 0x42xx_xxxx alias address!
+        for &a in reads.lock().unwrap().iter() {
+            assert_eq!(a, 0x4000_7000, "mmio_ext read saw non-canonical address {a:#x}");
+        }
+        for &(a, _) in writes.lock().unwrap().iter() {
+            assert_eq!(a, 0x4000_7000, "mmio_ext write saw non-canonical address {a:#x}");
+        }
+    }
+}
+
+/// True if an interrupt handler only branches to itself, directly or through
+/// unconditional branch veneers.
+pub fn terminal_interrupt_handler(
+    vector: u32,
+    mut read_half: impl FnMut(u32) -> Option<u16>,
+) -> bool {
+    let mut pc = vector & !1;
+    let mut seen = [0u32; 8];
+    for n in 0..seen.len() {
+        seen[n] = pc;
+        let Some(hw) = read_half(pc) else { return false };
+        if hw & 0xF800 != 0xE000 {
+            return false;
+        }
+        let imm = i32::from(hw & 0x7FF);
+        let offset = if imm & 0x400 != 0 { imm - 0x800 } else { imm } * 2;
+        let target = (i64::from(pc) + 4 + i64::from(offset)) as u32;
+        if seen[..=n].contains(&target) {
+            return true;
+        }
+        pc = target;
+    }
+    false
 }

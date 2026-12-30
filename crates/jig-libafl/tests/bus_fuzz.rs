@@ -288,3 +288,42 @@ fn spi_idle_does_not_fire_before_the_stream_drains() {
     assert_eq!(sram_u32(&campaign, 4), 0x22);
     assert_eq!(sram_u32(&campaign, 8), 2);
 }
+
+#[test]
+fn buffer_mode_delivers_input_and_length() {
+    let _guard = lock();
+    let image = assemble(
+        r#"
+    .thumb_word 0x20020000
+    .thumb_word reset
+reset:
+    movw r5, #0
+    movt r5, #0x2000
+    ldr r0, [r5, #0x40]
+    str r0, [r5]
+    ldr r0, [r5, #0x44]
+    str r0, [r5, #4]
+    ldr r0, [r5, #0x20]
+    str r0, [r5, #8]
+    bkpt #0
+"#,
+    );
+    let yaml = r#"
+name: buffer-feed
+arch: cortex-m
+chip: stm32f407
+run: {execution: block, timeout_ms: 2000, max_instructions: 2000, halt_on_bkpt: true}
+fuzz:
+  mode: buffer
+  buffer: {address: 0x20000040, max_size: 8, length_address: 0x20000020}
+"#;
+    let cfg = parse_config(serde_yaml::from_str(yaml).unwrap()).expect("yaml");
+    let mut campaign = Campaign::boot(&cfg, &image).expect("boot");
+    campaign.exec_one(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("full");
+    assert_eq!(sram_u32(&campaign, 4), 0x0807_0605);
+    assert_eq!(sram_u32(&campaign, 8), 8);
+    campaign.exec_one(&[9, 0, 0, 0]).expect("short");
+    assert_eq!(sram_u32(&campaign, 0), 9);
+    assert_eq!(sram_u32(&campaign, 4), 0);
+    assert_eq!(sram_u32(&campaign, 8), 4);
+}

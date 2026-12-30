@@ -56,6 +56,15 @@ pub struct K64Block {
 }
 
 impl K64Block {
+    pub fn classify_offset(&self, off: u32) -> crate::engine::MmioRegRole {
+        let word = off & !3;
+        if self.kind == K64_GPIO && word == 0x10 {
+            crate::engine::MmioRegRole::ExternalData
+        } else {
+            crate::engine::MmioRegRole::HardwareState
+        }
+    }
+
     pub fn new(info: &K64Info) -> Option<Self> {
         if info.size == 0 || info.base.checked_add(info.size).is_none() {
             return None;
