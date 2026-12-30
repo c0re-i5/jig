@@ -145,7 +145,8 @@ fn gd32_usart_and_tim_windows_boot_with_no_fallbacks() {
         (20, 0x66),
         (24, 0x77),
         (28, 0x88),
-        (32, 1),
+        // TIM5.EGR = UG: the event bits clear themselves, so it reads 0.
+        (32, 0),
         (36, 0x99),
         (40, 0xAA),
     ];

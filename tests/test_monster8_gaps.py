@@ -168,13 +168,25 @@ def test_gap03_flash_interface_reads_back_latency_and_unlocks_with_the_key_pair(
     assert not _rd(machine, FLASH_IF + 0x0C) & (1 << 16), "SR.BSY never sticks"
 
 
-def test_gap04_pwr_vosrdy_follows_vos():
+def test_gap04_pwr_regulator_is_ready_at_every_scale():
     machine = _board()
-    assert not _rd(machine, PWR + 4) & (1 << 14)
-    _wr(machine, PWR, 3 << 14)
-    assert _rd(machine, PWR + 4) & (1 << 14)
+    assert _rd(machine, PWR) == 1 << 14, "VOS selects scale 1 out of reset"
+    assert _rd(machine, PWR + 4) & (1 << 14), "VOSRDY"
+    _wr(machine, PWR, 0)
+    assert _rd(machine, PWR + 4) & (1 << 14), "VOSRDY at the lowest scale"
     _wr(machine, PWR, _rd(machine, PWR) | (1 << 8))
     assert _rd(machine, PWR) & (1 << 8), "DBP reads back"
+
+
+def test_gap04_pwr_overdrive_and_backup_regulator_ready():
+    machine = _board()
+    assert not _rd(machine, PWR + 4) & ((1 << 16) | (1 << 17) | (1 << 3))
+    _wr(machine, PWR, (3 << 14) | (1 << 16) | (1 << 17))
+    csr = _rd(machine, PWR + 4)
+    assert csr & (1 << 16), "ODRDY"
+    assert csr & (1 << 17), "ODSWRDY"
+    _wr(machine, PWR + 4, 1 << 9)
+    assert _rd(machine, PWR + 4) & (1 << 3), "BRR"
 
 
 def test_gap05_syscfg_compensation_cell_and_exti_registers():
@@ -804,3 +816,18 @@ def test_gap23_poll_loop_on_an_unmodeled_ready_bit_is_satisfied_and_named(caplog
     caplog.set_level(logging.INFO, logger="rehost.poll")
     _run_asm(source)
     assert "spinning on DAC.CR bit 0, satisfied after 8 reads" in caplog.text
+
+
+def test_gap24_tim_ug_is_an_update_event():
+    machine = _board()
+    _wr(machine, TIM2 + 0x2C, 999)  # ARR
+    _wr(machine, TIM2 + 0x24, 123)  # CNT
+    _wr(machine, TIM2 + 0x14, 1)  # EGR.UG
+    assert _rd(machine, TIM2 + 0x24) == 0, "UG clears the up-counter"
+    assert _rd(machine, TIM2 + 0x10) & 1, "UG sets UIF"
+    assert _rd(machine, TIM2 + 0x14) == 0, "EGR bits clear themselves"
+    _wr(machine, TIM2 + 0x10, 0)
+    _wr(machine, TIM2, (1 << 4) | (1 << 2))  # DIR down, URS
+    _wr(machine, TIM2 + 0x14, 1)
+    assert _rd(machine, TIM2 + 0x24) == 999, "UG reloads the down-counter"
+    assert not _rd(machine, TIM2 + 0x10) & 1, "URS blocks UIF from UG"
