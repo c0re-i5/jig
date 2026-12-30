@@ -1000,6 +1000,8 @@ pub struct Engine {
     limit_running: bool,
     limit_pcs: [u32; MAX_INSNS],
     limit_n: u32,
+    /// Instructions in the whole block `limit_pcs` came from.
+    limit_full_n: u32,
     /// Preserve block timing when boot execution pauses and resumes.
     pub continuous_blocks: bool,
     /// Instructions already clocked before the previous pause.
@@ -1237,6 +1239,7 @@ impl Engine {
             limit_running: false,
             limit_pcs: [0; MAX_INSNS],
             limit_n: 0,
+            limit_full_n: 0,
             continuous_blocks: false,
             block_continuation: Vec::new(),
             limit_preaccounted: false,
@@ -3818,6 +3821,17 @@ impl Engine {
             // Second entry: this block now runs up to `limit_until`.
             self.limit_armed = false;
             self.limit_running = true;
+        } else if self.limit_running && self.native_blocks_only() {
+            let pc = addr & !1;
+            let n = (self.limit_n as usize).min(MAX_INSNS);
+            if !self.limit_pcs[..n].iter().any(|&p| p & !1 == pc) {
+                // A pending exception entered before the partial block ran, so
+                // the slice is over. The handler counts against the same
+                // instruction cap and must be gated like any other block.
+                self.limit_running = false;
+                self.limit_preaccounted = false;
+                self.limit_until = 0;
+            }
         }
         self.restore_pending_lr();
         self.in_fast_block = false;
@@ -3949,6 +3963,7 @@ impl Engine {
             // Partial block: accounted by `finish_limit_slice` after the stop.
             return false;
         }
+        let (n, offs) = self.continuous_slice_block(addr).unwrap_or((n, offs));
         if self.stacks_need_align {
             self.align_stacks();
             self.stacks_need_align = false;
@@ -5202,9 +5217,27 @@ impl Engine {
         self.limit_until = offs[remain as usize];
         self.limit_pcs = offs;
         self.limit_n = remain as u32;
+        self.limit_full_n = n;
         self.limit_armed = true;
         self.emu_stop();
         true
+    }
+
+    /// With continuous blocks, a slice cut short by the instruction cap is
+    /// charged and retired as the whole block it came from. The stop then
+    /// suspends the rest, exactly like any other pause inside a block, so an
+    /// interrupt that comes due inside the block is still delivered at the
+    /// block's end and not at the cap.
+    fn continuous_slice_block(&self, addr: u32) -> Option<(u32, [u32; MAX_INSNS])> {
+        if !self.limit_running
+            || !self.continuous_blocks
+            || self.limit_preaccounted
+            || self.limit_full_n <= self.limit_n
+            || addr & !1 != self.limit_pcs[0] & !1
+        {
+            return None;
+        }
+        Some((self.limit_full_n, self.limit_pcs))
     }
 
     /// True once when a partial block stopped before running.
@@ -5348,6 +5381,7 @@ impl Engine {
         {
             return;
         }
+        let (n, offs) = self.continuous_slice_block(addr).unwrap_or((n, offs));
         let budget = self.peek_cycles(n);
         self.save_clocks_for_rollback(n, budget);
         let cycles1 = self.take_cycles(1);
@@ -7207,17 +7241,22 @@ impl Engine {
         let Some(cycles) = next else {
             return 1 << 30;
         };
+        // Instructions suspended at a pause already advanced the clocks, so
+        // the count from the last retired instruction includes them. Without
+        // this, the reading would depend on where execution paused.
+        let prepaid = self.block_continuation.len() as u64;
         if cycles <= 1 {
-            return 0;
+            return prepaid;
         }
         let safe = u64::from(cycles - 1);
-        if !self.virtual_us {
+        let steps = if !self.virtual_us {
             safe / u64::from(self.cpi.max(1))
         } else {
             let denom = if self.denom == 0 { 1_000_000u64 } else { u64::from(self.denom) };
             let hz = u64::from(self.cpu_hz().max(1));
             ((safe + 1) * denom).saturating_sub(self.cycle_acc).saturating_sub(1) / hz
-        }
+        };
+        steps + prepaid
     }
 
     /// Advance Engine's single canonical virtual clock by `steps` retired
@@ -8701,23 +8740,29 @@ impl Engine {
         }
     }
 
-    fn catch_up_tim(&mut self, index: usize) {
-        let Some(pc) = self.reg_read(self.reg_pc) else { return };
+    /// Instructions after the one at `pc` whose time was charged before they
+    /// run: the rest of the current block, plus a suspended suffix from an
+    /// earlier pause. A counter started at `pc` must see that time, whether or
+    /// not execution paused inside the block.
+    fn prepaid_after_current(&self) -> u32 {
+        let Some(pc) = self.reg_read(self.reg_pc) else { return 0 };
         let pc = (pc as u32) & !1;
-        let Some(at) = (0..self.block_n as usize).find(|i| self.block_pc[*i] == pc) else { return };
-        let remaining = self.block_n as usize - at - 1;
+        let Some(at) = (0..self.block_n as usize).find(|i| self.block_pc[*i] & !1 == pc) else { return 0 };
+        let in_block = self.block_n as usize - at - 1;
+        (in_block + self.block_continuation.len()) as u32
+    }
+
+    fn catch_up_tim(&mut self, index: usize) {
+        let remaining = self.prepaid_after_current();
         if remaining == 0 { return; }
-        let cycles = self.peek_cycles(remaining as u32);
-        self.tim_chunk(index, remaining as u32, cycles);
+        let cycles = self.peek_cycles(remaining);
+        self.tim_chunk(index, remaining, cycles);
     }
 
     fn catch_up_systick(&mut self, index: usize) {
-        let Some(pc) = self.reg_read(self.reg_pc) else { return };
-        let pc = (pc as u32) & !1;
-        let Some(at) = (0..self.block_n as usize).find(|i| self.block_pc[*i] == pc) else { return };
-        let remaining = self.block_n as usize - at - 1;
+        let remaining = self.prepaid_after_current();
         if remaining == 0 { return; }
-        let cycles = self.peek_cycles(remaining as u32);
+        let cycles = self.peek_cycles(remaining);
         self.systick_chunk(index, cycles);
     }
 
