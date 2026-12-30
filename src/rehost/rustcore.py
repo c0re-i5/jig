@@ -210,6 +210,7 @@ class _UsartState(ctypes.Structure):
         ("tc_line", ctypes.c_uint32),
         ("quiet", ctypes.c_uint32),
         ("nctrl", ctypes.c_uint32),
+        ("rx_flags", ctypes.c_uint32),
     ]
 
 
@@ -1613,6 +1614,7 @@ class RustEngine:
         state.txe_line = 1 if plugin._txe_line else 0
         state.tc_line = 1 if plugin._tc_line else 0
         state.quiet = 1 if plugin._tx_quiet else 0
+        state.rx_flags = int(plugin._rtof) | int(plugin._idle) << 1 | int(plugin._idle_seen) << 2
         controls = sorted((int(off), int(val) & 0xFFFFFFFF) for off, val in plugin._controls.items())
         state.nctrl = len(controls)
         ctrl = (_Cell * len(controls))() if controls else None
@@ -1648,6 +1650,9 @@ class RustEngine:
         plugin._txe_line = bool(state.txe_line)
         plugin._tc_line = bool(state.tc_line)
         plugin._tx_quiet = bool(state.quiet)
+        plugin._rtof = bool(state.rx_flags & 1)
+        plugin._idle = bool(state.rx_flags & 2)
+        plugin._idle_seen = bool(state.rx_flags & 4)
         nctrl = int(state.nctrl)
         if nctrl:
             ctrl = (_Cell * nctrl)()

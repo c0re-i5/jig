@@ -109,6 +109,10 @@ class Uart(Peripheral):
         self._require_offset(self.rx_data_offset, what="rx data")
         self._require_offset(self.status_offset, what="status")
         self._rtof = False
+        # STM32 IDLE: the line went quiet after received data. A status read
+        # followed by a data read clears it on v1, ICR.IDLECF on v2.
+        self._idle = False
+        self._idle_seen = False
         self.rx_irq = _parse_rx_irq(self.name, self.config)
         rx_level = self.config.get("rx_level", False)
         if not isinstance(rx_level, bool):
@@ -259,10 +263,31 @@ class Uart(Peripheral):
             if self._tx_quiet:
                 return
 
+    def _v2(self) -> bool:
+        return self.status_offset == 0x1C and self.cr1_offset == 0
+
+    def _stm32(self) -> bool:
+        return self._v2() or (self.status_offset == 0 and self.cr1_offset == 0x0C)
+
+    def _latch_idle(self) -> None:
+        """The receive line went quiet after data: IDLE sets once per burst and
+        IDLEIE pends ``rx_irq``."""
+        if not self._stm32() or self._idle:
+            return
+        self._idle = True
+        self._idle_seen = False
+        if self._cr1() & (1 << 4) and self.rx_irq is not None and self._inject is not None:
+            self._inject(self.rx_irq)
+
     def read(self, offset: int, size: int) -> int:
         if offset == self.rx_data_offset:
+            if self._idle and self._idle_seen and not self._v2():
+                self._idle = False
+                self._idle_seen = False
             if self.rx:
                 byte = self.rx.pop(0)
+                if not self.rx:
+                    self._latch_idle()
                 # Edge mode re-arms only when the queue drains, so one burst is
                 # one IRQ and the handler is expected to empty RX. Level mode
                 # matches a ready bit that stays set: another IRQ is pended
@@ -274,6 +299,8 @@ class Uart(Peripheral):
         if offset == self.data_offset and self.rx_data_offset != self.data_offset:
             return 0
         if offset == self.status_offset:
+            if self._idle:
+                self._idle_seen = True
             return self._status_flags() & access_mask(size)
         if self._ie_read(offset):
             return self._cr1() & access_mask(size)
@@ -308,6 +335,9 @@ class Uart(Peripheral):
         if self.status_offset == 0x1C and self.cr1_offset == 0 and offset == 0x20:
             if value & (1 << 11):
                 self._rtof = False
+            if value & (1 << 4):
+                self._idle = False
+                self._idle_seen = False
             word = self._control_word(offset, size)
             if word is not None:
                 self._controls[word] = insert_field(self._controls[word], offset, size, word, value) & 0xFFFFFFFF
@@ -369,6 +399,9 @@ class Uart(Peripheral):
             "tc": self._tc,
             "txe_line": self._txe_line,
             "tc_line": self._tc_line,
+            "rtof": self._rtof,
+            "idle": self._idle,
+            "idle_seen": self._idle_seen,
             "controls": {f"{offset:#x}": value for offset, value in sorted(self._controls.items())},
         }
 
@@ -386,6 +419,9 @@ class Uart(Peripheral):
         self._tc = bool(state.get("tc", True))
         self._txe_line = bool(state.get("txe_line", False))
         self._tc_line = bool(state.get("tc_line", False))
+        self._rtof = bool(state.get("rtof", False))
+        self._idle = bool(state.get("idle", False))
+        self._idle_seen = bool(state.get("idle_seen", False))
         raw = state.get("controls", {})
         if not isinstance(raw, dict):
             raise ConfigError(f"{self.name} snapshot controls must be a mapping")
@@ -427,6 +463,8 @@ class Uart(Peripheral):
             flags |= self.rx_ready_mask
         if self._rtof:
             flags |= 1 << 11
+        if self._idle:
+            flags |= 1 << 4
         return flags
 
     def _write_status(self, size: int, value: int) -> None:

@@ -464,6 +464,7 @@ fn usart_state() -> JigUsartState {
         tc_line: 0,
         quiet: 1,
         nctrl: 0,
+        rx_flags: 0,
     }
 }
 
