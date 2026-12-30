@@ -2065,6 +2065,57 @@ impl Campaign {
         res
     }
 
+    /// Whether the configured input channel can carry input right now.
+    pub fn input_deliverable(&self) -> bool {
+        self.uart.is_some() || self.usb_cdc_ready() || self.bus.is_some() || self.buffer.is_some()
+    }
+
+    /// UARTs that could replace a USB CDC device that is not ready, best
+    /// first, when the config allows that. Ranked only from state a replay
+    /// reproduces.
+    pub fn usb_fallback_candidates(&self, config: &MachineConfig) -> Vec<u32> {
+        if self.usb.is_none()
+            || self.usb_cdc_ready()
+            || !config.fuzz.as_ref().is_some_and(|f| f.usb_fallback_uart)
+        {
+            return Vec::new();
+        }
+        let mut found: Vec<_> = self
+            .all_uarts
+            .iter()
+            .filter_map(|(_, idx)| {
+                let (receiver, rx_irq, _) = self.eng.usart_rx_active(*idx);
+                let sent = copy_queue(&self.eng, *idx, true)
+                    .iter()
+                    .filter(|b| (0x20..=0x7e).contains(*b))
+                    .count();
+                (receiver && (rx_irq || sent > 0)).then_some((std::cmp::Reverse((rx_irq, sent)), *idx))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    /// Run `f` with the USB CDC input channel detached.
+    pub fn without_usb_input<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let usb = self.usb.take();
+        let out = f(self);
+        self.usb = usb;
+        out
+    }
+
+    /// Replace the USB CDC input channel with UART `idx`. Returns its name.
+    pub fn switch_to_uart(&mut self, idx: u32, config: &MachineConfig) -> Result<String, String> {
+        let name = self
+            .all_uarts
+            .iter()
+            .find(|(_, i)| *i == idx)
+            .map(|(n, _)| n.clone())
+            .ok_or("fallback uart is not mapped")?;
+        self.fallback_to_uart(&name, config)?;
+        Ok(name)
+    }
+
     /// RAM window selected for fuzz input.
     pub fn fuzz_buffer(&self) -> Option<BufferFeed> {
         self.buffer
