@@ -6254,13 +6254,13 @@ impl Engine {
 
     fn retire(&mut self, n: u32, pcs: &[u32; MAX_INSNS]) {
         self.block_n = n;
-        if n > 0 {
-            self.note_cov(pcs[0]);
-        }
+        // Edges are recorded per retired instruction, exactly as the stepped
+        // path and the Python coverage map do, so a fast block and a stepped
+        // block hash the same edges.
         for i in 0..n as usize {
             let pc = pcs[i];
             self.block_pc[i] = pc;
-            self.note_recent(pc);
+            self.note_retired(pc);
         }
         self.instructions += n as u64;
         if self.retire_budget != UNLIM {
