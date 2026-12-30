@@ -77,7 +77,7 @@ def compute_clocks_f1(cr: int, cfgr: int, *, hse_hz: int, hsi_hz: int = 8_000_00
 class RccF1(Rcc):
     """F1 RCC: ready bits follow the enables, SWS follows SW, clock tree from CFGR."""
 
-    modeled_offsets = frozenset({0x00, 0x04, 0x20, 0x24})
+    modeled_offsets = frozenset({0x00, 0x04, 0x20, 0x24, 0x34})
     reset_values: ClassVar[dict[int, int]] = {0x00: 0x00000083, 0x04: 0x00000000}
     register_names: ClassVar[dict[int, str]] = {
         0x00: "CR",
@@ -90,9 +90,11 @@ class RccF1(Rcc):
         0x1C: "APB1ENR",
         0x20: "BDCR",
         0x24: "CSR",
+        0x34: "CR2",
     }
     register_fields: ClassVar[dict[int, dict[int, str]]] = {
         0x00: {0: "HSION", 1: "HSIRDY", 16: "HSEON", 17: "HSERDY", 24: "PLLON", 25: "PLLRDY"},
+        0x34: {0: "HSI14ON", 1: "HSI14RDY", 16: "HSI48ON", 17: "HSI48RDY"},
         0x04: {0: "SW", 2: "SWS", 16: "PLLSRC", 18: "PLLMUL"},
         0x20: {0: "LSEON", 1: "LSERDY"},
         0x24: {0: "LSION", 1: "LSIRDY"},
@@ -114,6 +116,9 @@ class RccF1(Rcc):
             return (stored & ~0xC) | ((stored & 3) << 2)
         if offset in (0x20, 0x24):
             return _follow_bits(stored, ((0, 1),))
+        if offset == 0x34:
+            # F0 RCC_CR2: HSI14RDY and HSI48RDY follow their enables.
+            return _follow_bits(stored, ((0, 1), (16, 17)))
         return stored
 
     def _recompute(self) -> dict[str, int]:
