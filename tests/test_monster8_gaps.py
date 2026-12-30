@@ -968,3 +968,58 @@ def test_parity_i2c_ack_set_just_after_addr_clears_still_receives_more_bytes():
     assert sr1 & (1 << 6) and not sr1 & 4
     i2c.read(0x10, 4)
     assert not i2c.read(0x14, 4) & (1 << 6)
+
+
+def test_parity_f1_rcc_pll2_and_pll3_ready_follow_their_enables():
+    from rehost.peripherals.stm32f1 import RccF1
+
+    rcc = RccF1(name="rcc", base=0x40021000, size=0x400, config={})
+    rcc.write(0x00, 4, 1 | (1 << 26) | (1 << 28))
+    cr = rcc.read(0x00, 4)
+    assert cr & (1 << 27) and cr & (1 << 29), "PLL2RDY/PLL3RDY follow their enables (F105/F107)"
+    rcc.write(0x00, 4, 1)
+    assert rcc.read(0x00, 4) & ((1 << 27) | (1 << 29)) == 0
+
+
+def test_parity_rtc_write_flags_drop_while_the_wakeup_timer_or_alarm_runs():
+    machine = _board()
+    rtc = 0x40002800
+    assert _rd(machine, rtc + 0x0C) & 0x27 == 0x27
+    _wr(machine, rtc + 0x08, 1 << 10)  # WUTE
+    assert _rd(machine, rtc + 0x0C) & 0x7 == 0b011, "WUTWF drops while WUTE is set"
+    _wr(machine, rtc + 0x08, 1 << 8)  # ALRAE
+    assert _rd(machine, rtc + 0x0C) & 0x7 == 0b110
+    _wr(machine, rtc + 0x08, 0)
+    assert _rd(machine, rtc + 0x0C) & 0x7 == 0x7
+
+
+def test_parity_adc_strt_ovr_and_awd_latch_until_software_clears_them():
+    from rehost.peripherals.stm32f4 import Adc
+
+    adc = Adc(name="adc", base=0x40012000, size=0x400, config={"channels": {12: 3000}})
+    sr, cr1, cr2, sqr3, htr, dr = 0x00, 0x04, 0x08, 0x34, 0x24, 0x4C
+    swstart, eocs = 1 << 30, 1 << 10
+    adc.write(sqr3, 4, 12)
+    adc.write(cr2, 4, 1 | swstart)
+    assert adc.read(sr, 4) & (1 << 4), "STRT once a conversion starts"
+    assert adc.read(sr, 4) & (1 << 4), "reading SR keeps STRT"
+    adc.write(sr, 4, ~(1 << 4) & 0xFFFFFFFF)
+    assert not adc.read(sr, 4) & (1 << 4)
+    adc.write(cr2, 4, 1 | eocs | swstart)
+    assert adc.read(sr, 4) & (1 << 5), "overrun: a second conversion before DR was read"
+    adc.write(sr, 4, 0)
+    adc.read(dr, 4)
+    adc.write(cr2, 4, 1 | eocs | swstart)
+    assert not adc.read(sr, 4) & (1 << 5)
+    adc.write(sr, 4, 0)
+    adc.read(dr, 4)
+    adc.write(cr1, 4, (1 << 23) | (1 << 9) | 12)
+    adc.write(cr2, 4, 1 | swstart)
+    assert not adc.read(sr, 4) & 1, "HTR resets to 0xFFF"
+    adc.write(htr, 4, 2000)
+    adc.write(cr2, 4, 1 | swstart)
+    assert adc.read(sr, 4) & 1, "3000 is above HTR"
+    adc.write(sr, 4, 0)
+    adc.write(cr1, 4, (1 << 23) | (1 << 9) | 7)
+    adc.write(cr2, 4, 1 | swstart)
+    assert not adc.read(sr, 4) & 1, "AWDSGL watches channel 7 only"

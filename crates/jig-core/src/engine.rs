@@ -11337,7 +11337,11 @@ impl Rcc {
                 stored
             }
             _ => {
-                if word == 0 { return follow(stored, &[(0, 1), (16, 17), (24, 25)]); }
+                // F1 CR: HSIRDY, HSERDY, PLLRDY, and on F105/F107 PLL2RDY and
+                // PLL3RDY (reserved, so never enabled, on the other F1 parts).
+                if word == 0 {
+                    return follow(stored, &[(0, 1), (16, 17), (24, 25), (26, 27), (28, 29)]);
+                }
                 if word == 0x04 { return (stored & !0xC) | ((stored & 3) << 2); }
                 if word == 0x20 || word == 0x24 { return follow(stored, &[(0, 1)]); }
                 if word == 0x34 { return follow(stored, &[(0, 1), (16, 17)]); }
@@ -11971,7 +11975,7 @@ impl F4Block {
             F4_SYSCFG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C | 0x10 | 0x14 | 0x20),
             F4_IWDG => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C),
             F4_WWDG => matches!(word, 0x00 | 0x04 | 0x08),
-            F4_RTC => word == 0x0C || (0x50..=0x9C).contains(&word),
+            F4_RTC => word == 0x08 || word == 0x0C || (0x50..=0x9C).contains(&word),
             F4_CRC => matches!(word, 0x00 | 0x04 | 0x08),
             F4_DMA => matches!(word, 0x00 | 0x04 | 0x08 | 0x0C) || dma_stream_cr(word),
             F4_OTG => matches!(word, 0x10 | 0x14),
@@ -12040,7 +12044,12 @@ impl F4Block {
             F4_SYSCFG if word == 0x20 => follow(stored, &[(0, 8)]),
             F4_IWDG if word == 0x00 || word == 0x0C => 0,
             F4_RTC if word == 0x0C => {
-                let mut value = stored | 0x27;
+                // ALRAWF, ALRBWF and WUTWF: the alarm or wakeup timer can be
+                // configured while it is disabled (ALRAE, ALRBE, WUTE in CR).
+                // RSF reads synchronized.
+                let cr = self.word_value(0x08);
+                let writable = (!(cr >> 8)) & 0x7;
+                let mut value = (stored & !0x7) | writable | 0x20;
                 if stored & (1 << 7) != 0 {
                     value |= 1 << 6;
                 } else {
@@ -13964,6 +13973,9 @@ mod tests {
     const I2C_TRA: u32 = 1 << 2;
     const ADC_EOC: u32 = 1 << 1;
     const ADC_SWSTART: u32 = 1 << 30;
+    const ADC_AWD: u32 = 1 << 0;
+    const ADC_STRT: u32 = 1 << 4;
+    const ADC_OVR: u32 = 1 << 5;
 
     fn bus_engine() -> Engine {
         let mut eng = Engine::new();
@@ -14222,6 +14234,41 @@ mod tests {
         assert_eq!(spi.rx_pending, 1);
         assert!(eng.load_spi(0, &again_spi(&again)));
         assert_eq!(eng.on_mmio_read(0x1008, 4).unwrap() & SPI_RXNE, 0);
+    }
+
+    #[test]
+    fn adc_strt_ovr_and_awd_latch_until_software_clears_them() {
+        let mut eng = bus_engine();
+        let (sr, cr1, cr2, sqr3, htr, dr) = (0x3000u32, 0x3004, 0x3008, 0x3034, 0x3024, 0x304C);
+        assert!(matches!(eng.on_mmio_write(sqr3, 4, 12), Effect::Done)); // sample 3000
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | ADC_SWSTART), Effect::Done));
+        assert_ne!(eng.on_mmio_read(sr, 4).unwrap() & ADC_STRT, 0, "STRT once a conversion starts");
+        assert_eq!(eng.on_mmio_read(sr, 4).unwrap() & ADC_STRT, ADC_STRT, "reading SR keeps STRT");
+        assert!(matches!(eng.on_mmio_write(sr, 4, !ADC_STRT), Effect::Done));
+        assert_eq!(eng.on_mmio_read(sr, 4).unwrap() & ADC_STRT, 0, "rc_w0 clears STRT");
+
+        // EOCS with DMA off: a second conversion before DR is read overruns.
+        let eocs = 1 << 10;
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | eocs | ADC_SWSTART), Effect::Done));
+        assert_ne!(eng.on_mmio_read(sr, 4).unwrap() & ADC_OVR, 0);
+        assert!(matches!(eng.on_mmio_write(sr, 4, 0), Effect::Done));
+        eng.on_mmio_read(dr, 4);
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | eocs | ADC_SWSTART), Effect::Done));
+        assert_eq!(eng.on_mmio_read(sr, 4).unwrap() & ADC_OVR, 0, "no overrun once DR was read");
+
+        // Analog watchdog: AWDEN, single channel 12, HTR below the sample.
+        assert!(matches!(eng.on_mmio_write(sr, 4, 0), Effect::Done));
+        eng.on_mmio_read(dr, 4);
+        assert!(matches!(eng.on_mmio_write(cr1, 4, (1 << 23) | (1 << 9) | 12), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | ADC_SWSTART), Effect::Done));
+        assert_eq!(eng.on_mmio_read(sr, 4).unwrap() & ADC_AWD, 0, "HTR resets to 0xFFF");
+        assert!(matches!(eng.on_mmio_write(htr, 4, 2000), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | ADC_SWSTART), Effect::Done));
+        assert_ne!(eng.on_mmio_read(sr, 4).unwrap() & ADC_AWD, 0, "3000 is above HTR");
+        assert!(matches!(eng.on_mmio_write(sr, 4, 0), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(cr1, 4, (1 << 23) | (1 << 9) | 7), Effect::Done));
+        assert!(matches!(eng.on_mmio_write(cr2, 4, 1 | ADC_SWSTART), Effect::Done));
+        assert_eq!(eng.on_mmio_read(sr, 4).unwrap() & ADC_AWD, 0, "AWDSGL watches channel 7 only");
     }
 
     fn again_spi(snaps: &[BusSnap]) -> JigSpiState {
@@ -14774,6 +14821,32 @@ mod tests {
         eng.redirect_pc = 0x2000;
         assert!(!eng.consider_block(0x1004, 2));
         assert_eq!(eng.take_redirect_restart(), None);
+    }
+
+    #[test]
+    fn f1_rcc_pll2_and_pll3_ready_follow_their_enables() {
+        let mut eng = Engine::new();
+        eng.add_rcc(&JigRccInfo { base: 0x4002_1000, size: 0x400, kind: 0, hse: 8_000_000, hsi: 8_000_000 });
+        assert!(matches!(eng.on_mmio_write(0x4002_1000, 4, (1 << 26) | (1 << 28) | 1), Effect::Done));
+        let cr = eng.on_mmio_read(0x4002_1000, 4).unwrap();
+        assert_ne!(cr & (1 << 27), 0, "PLL2RDY follows PLL2ON (F105/F107)");
+        assert_ne!(cr & (1 << 29), 0, "PLL3RDY follows PLL3ON");
+        assert!(matches!(eng.on_mmio_write(0x4002_1000, 4, 1), Effect::Done));
+        assert_eq!(eng.on_mmio_read(0x4002_1000, 4).unwrap() & (0b101 << 27), 0);
+    }
+
+    #[test]
+    fn rtc_write_flags_drop_while_the_wakeup_timer_or_alarm_runs() {
+        let mut eng = Engine::new();
+        eng.add_f4(F4_RTC, 0x4000_2800, 0x400, 0).unwrap();
+        let (cr, isr) = (0x4000_2808u32, 0x4000_280Cu32);
+        assert_eq!(eng.on_mmio_read(isr, 4).unwrap() & 0x27, 0x27, "reset: ALRAWF ALRBWF WUTWF RSF");
+        assert!(matches!(eng.on_mmio_write(cr, 4, 1 << 10), Effect::Done)); // WUTE
+        assert_eq!(eng.on_mmio_read(isr, 4).unwrap() & 0x7, 0b011, "WUTWF drops while WUTE is set");
+        assert!(matches!(eng.on_mmio_write(cr, 4, 1 << 8), Effect::Done)); // ALRAE
+        assert_eq!(eng.on_mmio_read(isr, 4).unwrap() & 0x7, 0b110, "ALRAWF drops while ALRAE is set");
+        assert!(matches!(eng.on_mmio_write(cr, 4, 0), Effect::Done));
+        assert_eq!(eng.on_mmio_read(isr, 4).unwrap() & 0x7, 0x7);
     }
 
     #[test]

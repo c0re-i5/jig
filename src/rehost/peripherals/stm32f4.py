@@ -971,15 +971,21 @@ class Wwdg(RegFile):
 class Rtc(RegFile):
     """RTC. INIT sets INITF. RSF and the write-flag bits read as ready."""
 
-    modeled_offsets = frozenset({0x0C})
+    modeled_offsets = frozenset({0x08, 0x0C})
     reset_values: ClassVar[dict[int, int]] = {0x0C: 0x00000027}
     register_names: ClassVar[dict[int, str]] = {0x00: "TR", 0x04: "DR", 0x08: "CR", 0x0C: "ISR", 0x10: "PRER"}
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x0C: {5: "RSF", 6: "INITF", 7: "INIT"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x08: {8: "ALRAE", 9: "ALRBE", 10: "WUTE"},
+        0x0C: {0: "ALRAWF", 1: "ALRBWF", 2: "WUTWF", 5: "RSF", 6: "INITF", 7: "INIT"},
+    }
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset != 0x0C:
             return stored
-        value = stored | 0x27  # ALRAWF, ALRBWF, WUTWF, RSF
+        # ALRAWF, ALRBWF, WUTWF: the alarm or wakeup timer can be configured
+        # while it is disabled (ALRAE, ALRBE, WUTE). RSF reads synchronized.
+        writable = ~(self.cells.get(0x08, 0) >> 8) & 0x7
+        value = (stored & ~0x7) | writable | 0x20
         if stored & (1 << 7):
             value |= 1 << 6
         else:
@@ -1641,8 +1647,9 @@ class Adc(RegFile):
         0x3C: "JDR1", 0x40: "JDR2", 0x44: "JDR3", 0x48: "JDR4", 0x4C: "DR",
     }
     register_fields: ClassVar[dict[int, dict[int, str]]] = {
-        0x00: {1: "EOC", 2: "JEOC", 3: "JSTRT", 4: "STRT"},
-        0x08: {0: "ADON", 22: "JSWSTART", 30: "SWSTART"},
+        0x00: {0: "AWD", 1: "EOC", 2: "JEOC", 3: "JSTRT", 4: "STRT", 5: "OVR"},
+        0x04: {9: "AWDSGL", 23: "AWDEN"},
+        0x08: {0: "ADON", 8: "DMA", 10: "EOCS", 22: "JSWSTART", 30: "SWSTART"},
     }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -1668,7 +1675,8 @@ class Adc(RegFile):
         if bank is None:
             return stored
         if local == 0x00:
-            value = stored & ~0x12
+            # EOC comes from the conversion flag; STRT, OVR and AWD are stored (rc_w0).
+            value = stored & ~0x2
             if self._eoc[bank]:
                 value |= 1 << 1
             return value
@@ -1695,9 +1703,18 @@ class Adc(RegFile):
             return new
         if local == 0x08 and (new & ((1 << 30) | (1 << 22))):
             if new & (1 << 30):
+                base = bank * 0x100
+                # Overrun detection runs with EOCS set; with DMA set the DMA reads DR.
+                overrun = self._eoc[bank] and new & (1 << 10) and not new & (1 << 8)
                 self._eoc[bank] = True
                 channel = self.cells.get(self._sqr3(bank), 0) & 0x1F
                 self._sample[bank] = self.channels.get(channel, self.default_sample)
+                sr = self.cells.get(base, 0) | (1 << 4)  # STRT
+                if overrun:
+                    sr |= 1 << 5
+                if self._watchdog_trips(base, channel, self._sample[bank]):
+                    sr |= 1
+                self.cells[base] = sr
             if new & (1 << 22):
                 # An injected conversion completes at once. JEOC and JSTRT
                 # stay set in SR until software clears them.
@@ -1707,6 +1724,18 @@ class Adc(RegFile):
         if local == 0x00:
             return old & new
         return new
+
+    def _watchdog_trips(self, base: int, channel: int, sample: int) -> bool:
+        """AWDEN, optionally one channel (AWDSGL with AWDCH), and the sample
+        outside LTR..=HTR. HTR resets to 0xFFF."""
+        cr1 = self.cells.get(base + 0x04, 0)
+        if not cr1 & (1 << 23):
+            return False
+        if cr1 & (1 << 9) and cr1 & 0x1F != channel:
+            return False
+        high = self.cells.get(base + 0x24, 0xFFF) & 0xFFF
+        low = self.cells.get(base + 0x28, 0) & 0xFFF
+        return sample > high or sample < low
 
     def _bank(self, offset: int) -> tuple[int | None, int]:
         if offset >= 0x300:

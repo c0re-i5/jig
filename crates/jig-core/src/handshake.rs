@@ -38,8 +38,12 @@ const ADC_JEOC: u32 = 1 << 2;
 const ADC_JSTRT: u32 = 1 << 3;
 const ADC_SWSTART: u32 = 1 << 30;
 const ADC_JSWSTART: u32 = 1 << 22;
-/// EOC and STRT are not stored in SR. EOC comes from the conversion flag.
-const ADC_SR_STATUS: u32 = (1 << 1) | (1 << 4);
+const ADC_AWD: u32 = 1 << 0;
+const ADC_STRT: u32 = 1 << 4;
+const ADC_OVR: u32 = 1 << 5;
+/// EOC is not stored in SR: it comes from the conversion flag. STRT, OVR and
+/// AWD are stored and stay set until software clears them (rc_w0).
+const ADC_SR_STATUS: u32 = 1 << 1;
 
 #[derive(Clone)]
 pub enum BusSnap {
@@ -797,6 +801,29 @@ fn adc_read(cells: &BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, stored: u3
     stored
 }
 
+/// A conversion finished while the last one was still unread. Overrun
+/// detection runs with EOCS set; with DMA set the DMA reads DR instead.
+fn adc_overrun_detected(cr2: u32) -> bool {
+    const DMA: u32 = 1 << 8;
+    const EOCS: u32 = 1 << 10;
+    cr2 & EOCS != 0 && cr2 & DMA == 0
+}
+
+/// Analog watchdog on a regular conversion: AWDEN, optionally one channel
+/// (AWDSGL with AWDCH), and the sample outside LTR..=HTR (HTR resets to 0xFFF).
+fn adc_watchdog_trips(cells: &BTreeMap<u32, u32>, base: u32, channel: u32, sample: u32) -> bool {
+    let cr1 = cells.get(&(base + 0x04)).copied().unwrap_or(0);
+    if cr1 & (1 << 23) == 0 {
+        return false;
+    }
+    if cr1 & (1 << 9) != 0 && cr1 & 0x1F != channel {
+        return false;
+    }
+    let high = cells.get(&(base + 0x24)).copied().unwrap_or(0xFFF) & 0xFFF;
+    let low = cells.get(&(base + 0x28)).copied().unwrap_or(0) & 0xFFF;
+    sample > high || sample < low
+}
+
 fn adc_sample(adc: &AdcBody, channel: u32) -> u32 {
     adc.channels.get(&channel).copied().unwrap_or(adc.default_sample) & 0xFFF
 }
@@ -807,9 +834,19 @@ fn adc_write(cells: &mut BTreeMap<u32, u32>, adc: &mut AdcBody, word: u32, old: 
     };
     if local == 0x08 && new & (ADC_SWSTART | ADC_JSWSTART) != 0 {
         if new & ADC_SWSTART != 0 {
+            let base = bank as u32 * 0x100;
+            let overrun = adc.eoc[bank] && adc_overrun_detected(new);
             adc.eoc[bank] = true;
-            let channel = cells.get(&(bank as u32 * 0x100 + 0x34)).copied().unwrap_or(0) & 0x1F;
+            let channel = cells.get(&(base + 0x34)).copied().unwrap_or(0) & 0x1F;
             adc.sample[bank] = adc_sample(adc, channel);
+            let mut sr = cells.get(&base).copied().unwrap_or(0) | ADC_STRT;
+            if overrun {
+                sr |= ADC_OVR;
+            }
+            if adc_watchdog_trips(cells, base, channel, adc.sample[bank]) {
+                sr |= ADC_AWD;
+            }
+            cells.insert(base, sr);
         }
         if new & ADC_JSWSTART != 0 {
             // An injected conversion completes at once. JEOC and JSTRT stay

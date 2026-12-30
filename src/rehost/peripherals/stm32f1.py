@@ -93,7 +93,18 @@ class RccF1(Rcc):
         0x34: "CR2",
     }
     register_fields: ClassVar[dict[int, dict[int, str]]] = {
-        0x00: {0: "HSION", 1: "HSIRDY", 16: "HSEON", 17: "HSERDY", 24: "PLLON", 25: "PLLRDY"},
+        0x00: {
+            0: "HSION",
+            1: "HSIRDY",
+            16: "HSEON",
+            17: "HSERDY",
+            24: "PLLON",
+            25: "PLLRDY",
+            26: "PLL2ON",
+            27: "PLL2RDY",
+            28: "PLL3ON",
+            29: "PLL3RDY",
+        },
         0x34: {0: "HSI14ON", 1: "HSI14RDY", 16: "HSI48ON", 17: "HSI48RDY"},
         0x04: {0: "SW", 2: "SWS", 16: "PLLSRC", 18: "PLLMUL"},
         0x20: {0: "LSEON", 1: "LSERDY"},
@@ -111,7 +122,8 @@ class RccF1(Rcc):
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x00:
-            return _follow_bits(stored, ((0, 1), (16, 17), (24, 25)))
+            # PLL2RDY/PLL3RDY exist on F105/F107; the enables are reserved elsewhere.
+            return _follow_bits(stored, ((0, 1), (16, 17), (24, 25), (26, 27), (28, 29)))
         if offset == 0x04:
             return (stored & ~0xC) | ((stored & 3) << 2)
         if offset in (0x20, 0x24):
