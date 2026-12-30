@@ -151,6 +151,7 @@ impl FaultRecord {
         Self::with_kind(fault_kind, fault_addr, pc, lr, sp, xpsr, regs, fallbacks)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_kind(
         fault_kind: FaultKind,
         fault_addr: Option<u32>,

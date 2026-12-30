@@ -3811,12 +3811,6 @@ impl Engine {
 
     /// True when the Python slow path must run this block.
     pub fn consider_block(&mut self, addr: u32, size: u32) -> bool {
-        if self.continuous_blocks && (addr & !1 == 0x0800_16fc || addr & !1 == 0x0800_24d4)
-            && std::env::var_os("JIG_BLOCK_DEBUG").is_some()
-        {
-            eprintln!("[block] consider pc={:#x} size={} insns={} max={} cont={:x?} limit_running={} limit_armed={} yield={}",
-                addr,size,self.instructions,self.max_instructions,self.block_continuation,self.limit_running,self.limit_armed,self.block_must_yield());
-        }
         if !self.armed {
             return false;
         }
@@ -6231,12 +6225,6 @@ impl Engine {
     /// Its clock advance is retained, and resuming the suffix does not advance
     /// time or deliver an interrupt before the original block boundary.
     pub fn suspend_block(&mut self, pc: u32) {
-        if self.continuous_blocks && std::env::var_os("JIG_BLOCK_DEBUG").is_some()
-            && ((pc & !1) == 0x0800_16fc || self.block_pc[..self.block_n as usize].iter().any(|&x| x & !1 == 0x0800_16fc))
-        {
-            eprintln!("[block] suspend pc={:#x} in_fast={} insns={} block={:x?} cont={:x?} limit={}",
-                pc,self.in_fast_block,self.instructions,&self.block_pc[..self.block_n as usize],self.block_continuation,self.limit_running);
-        }
         if !self.continuous_blocks || !self.in_fast_block {
             return;
         }
@@ -12287,19 +12275,6 @@ extern "C" fn on_block(_uc: *mut c_void, address: u64, size: u32, user: *mut c_v
         crate::diag::push(format!("BLOCK pc={:#x} size={} n={} systick={:?} acc={} cont={:x?} slow={}",address,size,e.block_n,st,e.cycle_acc,e.block_continuation,slow));
       }
     }
-    unsafe {
-        let e=&*eng;
-        if let Ok(v)=std::env::var("JIG_TRACE_BLOCK") {
-            let parts:Vec<u32>=v.split(',').filter_map(|x|u32::from_str_radix(x,16).ok()).collect();
-            if e.continuous_blocks && parts.contains(&(address as u32 & !1)) {
-                let st=e.systick_index.and_then(|i|match &e.devs[i]{Dev::SysTick(st)=>Some((st.ctrl,st.load,st.val,st.irq_pending)),_=>None});
-                let dwt=e.dwt_index.and_then(|i|match &e.devs[i]{Dev::Dwt(d)=>Some(d.cyccnt),_=>None});
-                eprintln!("[clock] systick={:?} dwt={:?} acc={} loop={:x?} repeats={} saw={} non={}",st,dwt,e.cycle_acc,&e.timer_loop_pcs[..e.timer_loop_len as usize],e.timer_loop_repeats,e.timer_loop_saw_timer,e.timer_loop_non_timer_mmio);
-                eprintln!("[tb] eng={:p} pc={:#x} size={} insns={} max={} saved={:?} slow={} fast={} cont={:x?} armed_timer={}",
-                eng,address,size,e.instructions,e.max_instructions,saved_limit,slow,e.in_fast_block,e.block_continuation,e.has_armed_timer());
-            }
-        }
-    }
     // A stale shadow asks consider_block to return true so Python can
     // publish and the same block can be retried. The bridge treats every
     // true as the slow path, which publishes and re-enters via the block
@@ -15254,8 +15229,20 @@ mod tests {
         assert_eq!(eng.ext_pending[28], 1, "timer irq");
         assert_ne!(after.uart_phase, before.uart_phase, "uart phase");
         assert_ne!(after.dwt, before.dwt, "dwt cyccnt");
-        assert_ne!(after.adc_seq, before.adc_seq, "adc sequence index");
         assert_eq!(eng.ext_pending[37], 1, "uart rx irq");
+        // A conversion takes its sampling time plus 12.5 ADC clocks, which is
+        // longer than the 4-cycle chunk above. Advance one full conversion on
+        // a fresh fixture so the other assertions keep their timing.
+        {
+            let mut adc_eng = clock_fixture();
+            arm_clock_fixture(&mut adc_eng);
+            let adc_before = capture_clock_view(&adc_eng);
+            let _ = adc_eng.on_mmio_read(0x4001_244C, 4);
+            let index = adc_eng.adc_index[0];
+            let cycles = adc_eng.adc_conversion_cycles(index);
+            adc_eng.clock_chunk(2, cycles);
+            assert_ne!(capture_clock_view(&adc_eng).adc_seq, adc_before.adc_seq, "adc sequence index");
+        }
         eng.clock_chunk(1, 8);
         assert!(eng.systick_nvic);
         match &eng.devs[eng.tim_index[0]] {

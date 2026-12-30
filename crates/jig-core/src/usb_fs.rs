@@ -377,7 +377,9 @@ impl UsbFs {
     }
 
     pub fn write(&mut self, offset: u32, size: u32, value: u32) -> bool {
-        let before = if std::env::var_os("JIG_USB_TRACE").is_some() && offset < USB_FS_WINDOW {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *TRACE.get_or_init(|| std::env::var_os("JIG_USB_TRACE").is_some());
+        let before = if trace && offset < USB_FS_WINDOW {
             Some(self.debug_state())
         } else { None };
         let result = self.write_inner(offset, size, value);

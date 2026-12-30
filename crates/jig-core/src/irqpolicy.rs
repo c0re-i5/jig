@@ -251,7 +251,7 @@ impl IrqState {
     pub fn begin_execution(&mut self) {
         self.events.clear();
         self.pc_hits.clear();
-        for line in &mut self.lines {
+        for line in self.lines.iter_mut() {
             line.handler_edges = 0;
             line.set(F_FIRED, false);
             line.set(F_ARMED, false);
@@ -267,7 +267,7 @@ impl IrqState {
         if !self.enabled {
             return;
         }
-        for line in &mut self.lines {
+        for line in self.lines.iter_mut() {
             let fired = line.has(F_FIRED);
             let completed = line.has(F_COMPLETED);
             if faulted && fired && !completed {

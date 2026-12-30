@@ -245,6 +245,9 @@ pub struct Campaign {
     all_buses: Vec<(String, u32)>,
     all_usbs: Vec<String>,
     writable_flash_pages: Vec<u32>,
+    // Each context is boxed so its address stays fixed after it is handed to
+    // a Unicorn write hook; growing the Vec must not move it.
+    #[allow(clippy::vec_box)]
     _ro_sink_ctxs: Vec<Box<RoSinkCtx>>,
     vector_base: u32,
     boot_warnings: Vec<String>,

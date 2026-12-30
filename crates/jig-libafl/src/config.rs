@@ -1640,7 +1640,7 @@ fn expand_generic_cortex_m(
     let load_base = root
         .get("load")
         .and_then(Value::as_mapping)
-        .and_then(|m| m.get(&Value::String("base".to_string())))
+        .and_then(|m| m.get(Value::String("base".to_string())))
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0x0000_0000);

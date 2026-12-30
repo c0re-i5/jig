@@ -322,7 +322,7 @@ struct BackingSpec {
 impl MachineMemory {
     /// Allocate the machine's single host memory backing, populate flash +
     /// firmware + seeds, and map every region into Unicorn.
-    pub fn build_and_map(
+    pub(crate) fn build_and_map(
         uc: *mut c_void,
         config: &MachineConfig,
         load_base: u32,
@@ -862,7 +862,7 @@ impl MachineMemory {
     /// Erase `[base, base + size)` in flash to `0xFF` directly in the shared
     /// flash backing (instantaneously updating `flash_alias` too) and flush
     /// Unicorn's TB/TLB caches.
-    pub fn erase_flash_range(&mut self, uc: *mut c_void, base: u32, size: u32) -> bool {
+    pub(crate) fn erase_flash_range(&mut self, uc: *mut c_void, base: u32, size: u32) -> bool {
         if self.flash_ptr.is_null() || size == 0 {
             return false;
         }
@@ -924,7 +924,7 @@ impl MachineMemory {
 
     /// Restore flash pages and append every actually-modified 4 KiB flash page
     /// address to `changed_pages` so callers can invalidate only those pages.
-    pub fn restore_flash_pages_tracking(
+    pub(crate) fn restore_flash_pages_tracking(
         &mut self,
         uc: *mut c_void,
         snap_pages: &[(u32, Vec<u8>)],
@@ -996,7 +996,7 @@ impl MachineMemory {
 
     /// Dynamically map one 4 KiB RW data page under `unmapped.action == "log"`
     /// using shared host backing so Unicorn and JIT see the same bytes.
-    pub fn map_dynamic_page(
+    pub(crate) fn map_dynamic_page(
         &mut self,
         uc: *mut c_void,
         addr: u32,
@@ -1062,7 +1062,7 @@ impl MachineMemory {
     /// Restore dynamically mapped writable pages to match `snap_pages`.
     /// Returns `(added_pages, removed_pages)` so execution backends can sync
     /// their page tables.
-    pub fn restore_dynamic_pages(
+    pub(crate) fn restore_dynamic_pages(
         &mut self,
         uc: *mut c_void,
         snap_pages: &[(u32, Vec<u8>)],
@@ -1105,7 +1105,7 @@ impl MachineMemory {
     }
 
     /// Unmap and release all temporary dynamic data pages.
-    pub fn unmap_dynamic_pages(&mut self, uc: *mut c_void) {
+    pub(crate) fn unmap_dynamic_pages(&mut self, uc: *mut c_void) {
         for (pg, ptr) in self.dynamic_pages.drain(..) {
             if !uc.is_null() {
                 unsafe {
@@ -1355,7 +1355,7 @@ impl MachineMemory {
     /// Rebind the boot alias host pages to the source selected by `value`.
     /// The alias host address stays fixed, so Unicorn and the JIT keep the
     /// same pointer and observe the new physical pages immediately.
-    pub fn apply_boot_map(&mut self, uc: *mut c_void, value: u32) -> bool {
+    pub(crate) fn apply_boot_map(&mut self, uc: *mut c_void, value: u32) -> bool {
         if self.remap.is_none() || self.alias_ptr.is_null() || value == self.boot_map {
             return false;
         }
@@ -1442,7 +1442,7 @@ impl MachineMemory {
 
     /// Apply guest permissions for the current boot-alias source.
     /// Not safe to call from inside a memory write hook.
-    pub fn refresh_alias_perms(&mut self, uc: *mut c_void) {
+    pub(crate) fn refresh_alias_perms(&mut self, uc: *mut c_void) {
         let Some(alias) = self.flash_alias_base else { return };
         if self.remap.is_none() || uc.is_null() {
             return;
