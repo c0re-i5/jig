@@ -292,19 +292,26 @@ class Rcc(RegFile):
 
 @register("stm32_pwr")
 class Pwr(RegFile):
-    """PWR. ``VOSRDY`` reads set once ``VOS`` is not zero, which is SystemInit's wait."""
+    """PWR. The regulator is always ready (``VOSRDY``) at whatever scale ``VOS``
+    selects, over-drive is ready once enabled, and the backup regulator once on."""
 
     modeled_offsets = frozenset({0x00, 0x04})
+    reset_values: ClassVar[dict[int, int]] = {0x00: 1 << 14}  # VOS scale 1 (F405/407)
     register_names: ClassVar[dict[int, str]] = {0x00: "CR", 0x04: "CSR"}
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x00: {8: "DBP", 14: "VOS"}, 0x04: {14: "VOSRDY"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x00: {8: "DBP", 14: "VOS", 16: "ODEN", 17: "ODSWEN"},
+        0x04: {3: "BRR", 9: "BRE", 14: "VOSRDY", 16: "ODRDY", 17: "ODSWRDY"},
+    }
 
     def transform_read(self, offset: int, stored: int) -> int:
-        if offset == 0x04:
-            vos = (self.cells.get(0x00, 0) >> 14) & 3
-            if vos:
-                return stored | (1 << 14)
-            return stored & ~(1 << 14)
-        return stored
+        if offset != 0x04:
+            return stored
+        cr = self.cells.get(0x00, 0)
+        value = stored | (1 << 14)
+        for bit in (16, 17):  # ODRDY follows ODEN, ODSWRDY follows ODSWEN
+            value = value | (1 << bit) if cr & (1 << bit) else value & ~(1 << bit)
+        # BRR follows BRE.
+        return value | (1 << 3) if stored & (1 << 9) else value & ~(1 << 3)
 
 
 @register("stm32_flash")
@@ -679,6 +686,7 @@ class Tim(RegFile):
         self.apb2 = apb2
         self._acc = 0
         self._rcc = None
+        self._update_edge = False
 
     def bind_rcc(self, rcc: Rcc | None) -> None:
         self._rcc = rcc
@@ -694,13 +702,37 @@ class Tim(RegFile):
             return old & new
         if offset == 0x24:
             self._acc = 0
+        if offset == 0x14:
+            # EGR is write-only and its event bits clear themselves.
+            if new & 1:
+                self._generate_update()
+            return 0
         return new
+
+    def _generate_update(self) -> None:
+        """EGR.UG: reinitialize the counter and prescaler. The counter clears,
+        or reloads ARR when counting down in edge-aligned mode. Unless UDIS or
+        URS is set this is an update event, so UIF sets."""
+        self._acc = 0
+        cr1 = self.cells.get(0x00, 0)
+        mask = 0xFFFFFFFF if self.bits == 32 else 0xFFFF
+        down = bool(cr1 & (1 << 4)) and not (cr1 >> 5) & 3
+        self.cells[0x24] = self.cells.get(0x2C, 0) & mask if down else 0
+        if cr1 & 0b110:
+            return
+        sr = self.cells.get(0x10, 0)
+        self.cells[0x10] = sr | 1
+        if not sr & 1 and self.cells.get(0x0C, 0) & 1:
+            self._update_edge = True
 
     def clock_active(self) -> bool:
         """True while CEN is set, so the machine knows when a store inside a block starts this counter."""
         return bool(self.cells.get(0x00, 0) & 1)
 
     def on_instructions(self, steps: int, cycles: int):
+        if self._update_edge:
+            self._update_edge = False
+            return self.irq
         if steps <= 0 or not (self.cells.get(0x00, 0) & 1):
             return None
         cpu_hz = 1

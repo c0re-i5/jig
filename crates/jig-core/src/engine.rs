@@ -8439,6 +8439,13 @@ impl Engine {
         if !ok {
             return Effect::Fallback;
         }
+        if let Dev::Tim(tim) = &mut self.devs[index] {
+            if offset & !3 == 0x14 && insert(0, offset, size, 0x14, value) & 1 != 0 {
+                if let Some(irq) = tim.generate_update() {
+                    self.pend_irq(irq);
+                }
+            }
+        }
         // Compare registers are unmodeled timer words, so CCR writes land
         // here instead of `write_tim`. A compare rewrite is still a
         // reschedule and must drop the CNT spin count.
@@ -11716,11 +11723,31 @@ impl Tim {
         } else {
             new
         };
-        self.set_word(word, stored);
+        // EGR is write-only and its event bits clear themselves.
+        self.set_word(word, if word == 0x14 { 0 } else { stored });
         if (0x34..=0x40).contains(&word) && word & 3 == 0 {
             self.ccr[((word - 0x34) >> 2) as usize] = stored;
         }
         true
+    }
+
+    /// EGR.UG: reinitialize the counter and prescaler. The counter clears,
+    /// or reloads ARR when counting down in edge-aligned mode. Unless UDIS or
+    /// URS is set this is an update event, so UIF sets. Returns the IRQ to
+    /// pend when UIE newly sees it.
+    fn generate_update(&mut self) -> Option<i32> {
+        self.acc = 0;
+        let cr1 = self.word_value(0);
+        let down = cr1 & (1 << 4) != 0 && (cr1 >> 5) & 3 == 0;
+        let cnt = if down { self.word_value(0x2C) & tim_width_mask(self.bits32) } else { 0 };
+        self.set_word(0x24, cnt);
+        if cr1 & 0b110 != 0 {
+            return None;
+        }
+        let sr = self.word_value(0x10);
+        self.set_word(0x10, sr | 1);
+        let uie = self.word_value(0x0C) & 1 != 0;
+        (self.irq >= 0 && uie && sr & 1 == 0).then_some(self.irq)
     }
 }
 
@@ -11843,6 +11870,10 @@ impl F4Block {
                 let (cr_off, lock_bit) = flash_lock_bits(self.flash_layout);
                 self.cells.insert(cr_off, 1 << lock_bit);
             }
+            F4_PWR => {
+                // VOS is never zero out of reset on any F4 (scale 1 on F405/407).
+                self.cells.insert(0, 1 << 14);
+            }
             F4_RTC => {
                 self.cells.insert(0x0C, 0x27);
             }
@@ -11912,12 +11943,8 @@ impl F4Block {
         match self.kind {
             F4_PWR if word == 0x04 => {
                 let cr = self.word_value(0);
-                let mut value = stored;
-                if (cr >> 14) & 3 != 0 {
-                    value |= 1 << 14;
-                } else {
-                    value &= !(1 << 14);
-                }
+                // The regulator is always ready at whatever scale VOS selects.
+                let mut value = stored | (1 << 14);
                 if cr & (1 << 16) != 0 {
                     value |= 1 << 16;
                 } else {
@@ -12839,6 +12866,12 @@ mod tests {
         let mut eng = Engine::new();
         let pwr = eng.add_f4(F4_PWR, 0x4000_7000, 0x400, 0).unwrap();
         assert_eq!(pwr, 0);
+        // Out of reset VOS selects scale 1 and the regulator is ready, and it
+        // stays ready at the lowest scale too.
+        assert_eq!(eng.on_mmio_read(0x4000_7000, 4).unwrap(), 1 << 14);
+        assert_ne!(eng.on_mmio_read(0x4000_7004, 4).unwrap() & (1 << 14), 0);
+        assert!(matches!(eng.on_mmio_write(0x4000_7000, 4, 0), Effect::Done));
+        assert_ne!(eng.on_mmio_read(0x4000_7004, 4).unwrap() & (1 << 14), 0);
         assert!(matches!(
             eng.on_mmio_write(0x4000_7000, 4, 3 << 14),
             Effect::Done
@@ -13659,9 +13692,9 @@ mod tests {
 
     #[test]
     fn tim_capture_and_event_words_stay_in_the_core() {
-        // TIM5.EGR, TIM8.CCMR2, TIM1.CCMR1. Python's RegFile stores them.
+        // TIM5.CCMR1, TIM8.CCMR2, TIM1.CCMR1. Python's RegFile stores them.
         let cases = [
-            (0x4000_0C00u32, 50, 0u32, 0x14u32, 0x01u32),
+            (0x4000_0C00u32, 50, 0u32, 0x18u32, 0x01u32),
             (0x4001_3400, 44, 1, 0x1C, 0x99),
             (0x4001_2C00, 25, 1, 0x18, 0xAA),
         ];
@@ -13677,6 +13710,35 @@ mod tests {
             assert_eq!(eng.on_mmio_read(base + 0x100, 4), Some(0x55));
             assert!(eng.on_mmio_read(base + 0x400, 4).is_none());
         }
+    }
+
+    #[test]
+    fn tim_ug_is_an_update_event() {
+        let mut eng = Engine::new();
+        eng.add_tim(&JigTimInfo { base: 0x4000_0000, size: 0x400, irq: 28, bits32: 0, apb2: 0, rcc_index: -1 });
+        eng.ext_enabled[28] = 1;
+        let tim = |eng: &Engine| match &eng.devs[eng.tim_index[0]] {
+            Dev::Tim(t) => (t.cells.get(0x24), t.cells.get(0x10), t.cells.get(0x14)),
+            _ => panic!("timer"),
+        };
+        assert!(eng.guest_write(0x4000_002C, 4, 999));
+        assert!(eng.guest_write(0x4000_0024, 4, 123));
+        assert!(eng.guest_write(0x4000_000C, 4, 1)); // UIE
+        assert!(matches!(eng.on_mmio_write(0x4000_0014, 4, 1), Effect::Done));
+        let (cnt, sr, egr) = tim(&eng);
+        assert_eq!(cnt, 0, "UG clears the up-counter");
+        assert_eq!(sr & 1, 1, "UG sets UIF");
+        assert_eq!(egr, 0, "EGR bits clear themselves");
+        assert_eq!(eng.on_mmio_read(0x4000_0014, 4), Some(0));
+        assert_eq!(eng.ext_pending[28], 1, "update IRQ");
+
+        // Down-counting reloads ARR; URS keeps UG from setting UIF.
+        assert!(eng.guest_write(0x4000_0010, 4, 0));
+        assert!(eng.guest_write(0x4000_0000, 4, (1 << 4) | (1 << 2)));
+        assert!(matches!(eng.on_mmio_write(0x4000_0014, 4, 1), Effect::Done));
+        let (cnt, sr, _) = tim(&eng);
+        assert_eq!(cnt, 999, "UG reloads the down-counter");
+        assert_eq!(sr & 1, 0, "URS blocks UIF from UG");
     }
 
     #[test]
