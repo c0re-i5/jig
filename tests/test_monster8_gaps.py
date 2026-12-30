@@ -831,3 +831,89 @@ def test_gap24_tim_ug_is_an_update_event():
     _wr(machine, TIM2 + 0x14, 1)
     assert _rd(machine, TIM2 + 0x24) == 999, "UG reloads the down-counter"
     assert not _rd(machine, TIM2 + 0x10) & 1, "URS blocks UIF from UG"
+
+
+def test_parity_f4_rcc_pllsairdy_follows_pllsaion():
+    machine = _board()
+    _wr(machine, RCC, _rd(machine, RCC) | (1 << 28))
+    assert _rd(machine, RCC) & (1 << 29), "PLLSAIRDY follows PLLSAION"
+    _wr(machine, RCC, _rd(machine, RCC) & ~(1 << 28))
+    assert not _rd(machine, RCC) & (1 << 29), "PLLSAIRDY drops with PLLSAION"
+
+
+def test_parity_f0_rcc_cr2_hsi14_and_hsi48_ready_follow_their_enables():
+    from rehost.peripherals.stm32f1 import RccF1
+
+    rcc = RccF1(name="rcc", base=0x40021000, size=0x400, config={})
+    rcc.write(0x34, 4, (1 << 0) | (1 << 16))
+    assert rcc.read(0x34, 4) == 0b11 | 0b11 << 16
+    rcc.write(0x34, 4, 1 << 16)
+    assert rcc.read(0x34, 4) == 0b11 << 16
+
+
+def test_parity_v2_usart_teack_and_reack_follow_ue_with_te_and_re():
+    from rehost.peripherals.uart import Uart
+
+    uart = Uart(
+        name="lpuart1",
+        base=0x40008000,
+        size=0x400,
+        config={"data_offset": 0x28, "rx_data_offset": 0x24, "status_offset": 0x1C, "cr1_offset": 0},
+    )
+    teack, reack = 1 << 21, 1 << 22
+    assert uart.read(0x1C, 4) & (teack | reack) == 0
+    uart.write(0x00, 4, 0x1 | 0x8)  # UE | TE
+    assert uart.read(0x1C, 4) & (teack | reack) == teack
+    uart.write(0x00, 4, 0x1 | 0x8 | 0x4)  # UE | TE | RE
+    assert uart.read(0x1C, 4) & (teack | reack) == teack | reack
+    uart.write(0x00, 4, 0x8 | 0x4)  # UE off
+    assert uart.read(0x1C, 4) & (teack | reack) == 0
+
+
+def test_parity_f4_flash_erase_sets_eop_and_cr_ignores_writes_while_locked():
+    machine = _board()
+    sr, cr = FLASH_IF + 0x0C, FLASH_IF + 0x10
+    _wr(machine, cr, (1 << 1) | (1 << 16))  # SER | STRT while locked
+    assert _rd(machine, sr) & 1 == 0 and _rd(machine, cr) & (1 << 31), "locked CR ignores the erase"
+    _wr(machine, FLASH_IF + 0x04, 0x45670123)
+    _wr(machine, FLASH_IF + 0x04, 0xCDEF89AB)
+    assert not _rd(machine, cr) & (1 << 31)
+    _wr(machine, cr, (1 << 1) | (2 << 3) | (1 << 16))  # sector 2 erase
+    assert _rd(machine, sr) & 1, "EOP after the erase"
+    assert not _rd(machine, sr) & (1 << 16), "BSY stays clear"
+    assert not _rd(machine, cr) & (1 << 16), "STRT reads 0"
+    _wr(machine, sr, 1)
+    assert _rd(machine, sr) & 1 == 0, "EOP is rc_w1"
+
+
+def _tim(cr1: int, arr: int, cnt: int):
+    from rehost.peripherals.stm32f4 import Tim
+
+    tim = Tim(name="tim2", base=TIM2, size=0x400, config={})
+    tim.write(0x2C, 4, arr)
+    tim.write(0x24, 4, cnt)
+    tim.write(0x00, 4, cr1 | 1)
+    return tim
+
+
+def test_parity_tim_down_counter_reloads_arr_and_sets_uif():
+    tim = _tim(1 << 4, 10, 10)
+    tim.on_instructions(1, 3)
+    assert tim.read(0x24, 4) == 7 and not tim.read(0x10, 4) & 1
+    tim.on_instructions(1, 8)
+    assert tim.read(0x24, 4) == 10, "underflow reloads ARR"
+    assert tim.read(0x10, 4) & 1, "underflow is an update"
+
+
+def test_parity_tim_center_aligned_turns_at_arr_and_flags_compare_by_mode():
+    tim = _tim(1 << 5, 10, 0)  # CMS=01: compare flags only counting down
+    tim.write(0x34, 4, 3)
+    tim.on_instructions(1, 4)
+    assert tim.read(0x24, 4) == 4 and not tim.read(0x00, 4) & (1 << 4), "counting up"
+    tim.on_instructions(1, 6)
+    assert tim.read(0x24, 4) == 10 and tim.read(0x10, 4) & 1, "overflow at ARR is an update"
+    tim.on_instructions(1, 3)
+    assert tim.read(0x24, 4) == 7 and tim.read(0x00, 4) & (1 << 4), "DIR reads down"
+    assert not tim.read(0x10, 4) & 2, "CC1 matched counting up, CMS=01 ignores it"
+    tim.on_instructions(1, 4)
+    assert tim.read(0x24, 4) == 3 and tim.read(0x10, 4) & 2, "CC1 matches counting down"

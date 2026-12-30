@@ -465,6 +465,13 @@ class Uart(Peripheral):
             flags |= 1 << 11
         if self._idle:
             flags |= 1 << 4
+        # v2 USART/UART/LPUART: TEACK and REACK follow UE with TE or RE (RM0351).
+        if self._v2():
+            cr1 = self._cr1()
+            if cr1 & 0x9 == 0x9:
+                flags |= 1 << 21
+            if cr1 & 0x5 == 0x5:
+                flags |= 1 << 22
         return flags
 
     def _write_status(self, size: int, value: int) -> None:

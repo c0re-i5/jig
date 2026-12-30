@@ -229,6 +229,8 @@ class Rcc(RegFile):
             25: "PLLRDY",
             26: "PLLI2SON",
             27: "PLLI2SRDY",
+            28: "PLLSAION",
+            29: "PLLSAIRDY",
         },
         0x08: {0: "SW", 2: "SWS"},
         0x70: {0: "LSEON", 1: "LSERDY"},
@@ -245,7 +247,7 @@ class Rcc(RegFile):
 
     def transform_read(self, offset: int, stored: int) -> int:
         if offset == 0x00:
-            return _follow_bits(stored, ((0, 1), (16, 17), (24, 25), (26, 27)))
+            return _follow_bits(stored, ((0, 1), (16, 17), (24, 25), (26, 27), (28, 29)))
         if offset == 0x08:
             sw = stored & 3
             return (stored & ~0xC) | (sw << 2)
@@ -320,7 +322,10 @@ class Flash(RegFile):
 
     modeled_offsets = frozenset({0x00, 0x04, 0x08, 0x0C, 0x10})
     register_names: ClassVar[dict[int, str]] = {0x00: "ACR", 0x04: "KEYR", 0x08: "OPTKEYR", 0x0C: "SR", 0x10: "CR"}
-    register_fields: ClassVar[dict[int, dict[int, str]]] = {0x0C: {16: "BSY"}, 0x10: {31: "LOCK"}}
+    register_fields: ClassVar[dict[int, dict[int, str]]] = {
+        0x0C: {0: "EOP", 16: "BSY"},
+        0x10: {1: "SER", 2: "MER", 16: "STRT", 31: "LOCK"},
+    }
     _KEY1 = 0x45670123
     _KEY2 = 0xCDEF89AB
 
@@ -349,6 +354,22 @@ class Flash(RegFile):
         if offset == 0x0C:
             # rc_w1 status flags. BSY is not writable.
             return old & ~new & ~(1 << 16)
+        if offset == 0x10:
+            return self._write_cr(old, new)
+        return new
+
+    def _write_cr(self, old: int, new: int) -> int:
+        """CR ignores writes while LOCK is set. A sector or mass erase started
+        with STRT completes at once: EOP sets, BSY stays clear, STRT reads 0."""
+        lock, strt, ser, mer = 1 << 31, 1 << 16, 1 << 1, 1 << 2
+        if old & lock:
+            return old
+        if new & lock:
+            return (new | lock) & ~strt
+        if new & strt:
+            if new & (ser | mer):
+                self.cells[0x0C] = (self.cells.get(0x0C, 0) | 1) & ~(1 << 16)
+            return new & ~strt
         return new
 
     def snapshot_state(self) -> dict[str, Any]:
@@ -637,6 +658,65 @@ class _GpioSerial:
         self.link.restore_state(state["link"])
 
 
+
+class _TimerPhase:
+    """Phase of a down-counting or center-aligned timer, the same model as the
+    Rust core's ``TimerPhase``. Up-counting timers keep the plain path.
+
+    Center-aligned timers run a ``2 * ARR`` cycle: phase ``p`` in ``1..=ARR``
+    is ``CNT = p`` counting up, and the rest counts down from ``ARR``."""
+
+    def __init__(self, arr: int, phase: int, period: int, cr1: int) -> None:
+        self.arr, self.phase, self.period, self.cr1 = arr, phase, period, cr1
+
+    @classmethod
+    def of(cls, cr1: int, pos: int, arr: int) -> _TimerPhase | None:
+        if cr1 & 0x70 == 0:
+            return None
+        if pos > arr:
+            pos = 0
+        if cr1 & 0x60:
+            if arr == 0:
+                return None
+            period = arr * 2
+            phase = (period - pos) % period if cr1 & 0x10 else pos
+            return cls(arr, phase, period, cr1)
+        return cls(arr, arr - pos, arr + 1, cr1)
+
+    def _distance(self, target: int) -> int:
+        d = (target + self.period - self.phase) % self.period
+        return d or self.period
+
+    def until_update(self) -> int:
+        if self.cr1 & 0x60:
+            return min(self._distance(self.arr), self._distance(0))
+        return self._distance(0)
+
+    def until_compare(self, ccr: int) -> int | None:
+        if ccr > self.arr:
+            return None
+        cms = (self.cr1 >> 5) & 3
+        if cms == 0:
+            return self._distance(self.arr - ccr)
+        best = None
+        # Phase 0 is reached counting down; ARR is reached counting up.
+        if cms != 1 and ccr != 0:
+            best = self._distance(ccr)
+        if cms != 2 and ccr != self.arr:
+            d = self._distance((self.period - ccr) % self.period)
+            best = d if best is None else min(best, d)
+        return best
+
+    def advance(self, ticks: int) -> tuple[int, int]:
+        """``(CNT, CR1)`` after ``ticks``. Center-aligned timers report DIR."""
+        nxt = (self.phase + ticks) % self.period
+        if self.cr1 & 0x60:
+            if nxt != 0 and nxt <= self.arr:
+                return nxt, self.cr1 & ~0x10
+            return (self.period - nxt) % self.period, self.cr1 | 0x10
+        return self.arr - nxt, self.cr1
+
+
 @register("stm32_tim")
 class Tim(RegFile):
     """General-purpose timer with a counter that advances in virtual cycles.
@@ -666,7 +746,7 @@ class Tim(RegFile):
         0x40: "CCR4",
     }
     register_fields: ClassVar[dict[int, dict[int, str]]] = {
-        0x00: {0: "CEN"},
+        0x00: {0: "CEN", 1: "UDIS", 2: "URS", 4: "DIR", 5: "CMS"},
         0x0C: {0: "UIE", 1: "CC1IE", 2: "CC2IE", 3: "CC3IE", 4: "CC4IE"},
         0x10: {0: "UIF", 1: "CC1IF", 2: "CC2IF", 3: "CC3IF", 4: "CC4IF"},
     }
@@ -753,18 +833,30 @@ class Tim(RegFile):
         pos = self.cells.get(0x24, 0) & mask
         if pos > arr:
             pos = 0
-        total = pos + ticks
-        wraps = total // period
-        self.cells[0x24] = total % period
         sr = self.cells.get(0x10, 0)
         dier = self.cells.get(0x0C, 0)
         before = sr & dier & 0x1F
-        if wraps:
-            sr |= 1
-        for channel in range(4):
-            ccr = self.cells.get(0x34 + 4 * channel, 0) & mask
-            if _compare_crossed(pos, ticks, ccr, arr):
-                sr |= 1 << (channel + 1)
+        phase = _TimerPhase.of(self.cells.get(0x00, 0), pos, arr)
+        if phase is not None:
+            # Down-counting or center-aligned (CR1.DIR / CR1.CMS).
+            cnt, cr1 = phase.advance(ticks)
+            self.cells[0x24] = cnt
+            self.cells[0x00] = cr1
+            if ticks >= phase.until_update():
+                sr |= 1
+            for channel in range(4):
+                need = phase.until_compare(self.cells.get(0x34 + 4 * channel, 0) & mask)
+                if need is not None and ticks >= need:
+                    sr |= 1 << (channel + 1)
+        else:
+            total = pos + ticks
+            self.cells[0x24] = total % period
+            if total // period:
+                sr |= 1
+            for channel in range(4):
+                ccr = self.cells.get(0x34 + 4 * channel, 0) & mask
+                if _compare_crossed(pos, ticks, ccr, arr):
+                    sr |= 1 << (channel + 1)
         self.cells[0x10] = sr
         after = sr & dier & 0x1F
         # A still-latched enabled flag does not raise a second edge. The NVIC
