@@ -175,6 +175,57 @@ struct SavedRam {
     bytes: Vec<u8>,
 }
 
+/// SPI or I2C device that receives fuzz input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusFeed {
+    pub index: u32,
+    pub max: usize,
+    pub fallback: u8,
+    pub address: Option<u32>,
+}
+
+impl BusFeed {
+    pub fn arm(&self, eng: &mut Engine, input: &[u8]) -> Result<(), String> {
+        let input = if self.max > 0 && input.len() > self.max { &input[..self.max] } else { input };
+        if eng.arm_bus_feed(self.index, input, self.fallback, self.address) {
+            Ok(())
+        } else {
+            Err("bus feed rejected the seed".to_string())
+        }
+    }
+}
+
+/// RAM window that receives fuzz input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferFeed {
+    pub address: u32,
+    pub max: usize,
+    pub length: Option<u32>,
+}
+
+impl BufferFeed {
+    /// Zero-fill the window, copy the input in, and store its length.
+    pub fn write(&self, input: &[u8], mut write: impl FnMut(u32, &[u8]) -> bool) -> Result<(), String> {
+        let input = &input[..input.len().min(self.max)];
+        let mut ok = write(self.address, input);
+        let zeros = [0u8; 256];
+        let mut at = input.len();
+        while ok && at < self.max {
+            let n = (self.max - at).min(zeros.len());
+            ok = write(self.address.wrapping_add(at as u32), &zeros[..n]);
+            at += n;
+        }
+        if let (true, Some(length)) = (ok, self.length) {
+            ok = write(length, &(input.len() as u32).to_le_bytes());
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("fuzz.buffer at {:#x} is not writable RAM", self.address))
+        }
+    }
+}
+
 pub struct Campaign {
     uc: *mut c_void,
     memory: Box<MachineMemory>,
@@ -216,6 +267,7 @@ pub struct Campaign {
     bus_max: usize,
     bus_fallback: u8,
     bus_address: Option<u32>,
+    buffer: Option<BufferFeed>,
     exec_max: u64,
     exec_timeout_ms: u64,
     exec_idle: Option<u64>,
@@ -887,6 +939,8 @@ impl Campaign {
                     fuzz.usb_newline,
                 )
             }
+            // The configured bus or buffer is the only input channel.
+            Some("i2c") | Some("spi") | Some("buffer") => (None, None, String::new(), 0, false),
             _ => (uart, None, String::new(), 0, false),
         };
         let (bus_index, bus_max, bus_fallback, bus_address) = match mode_name {
@@ -927,6 +981,22 @@ impl Campaign {
                 )
             }
             _ => (None, 0, 0xFF, None),
+        };
+        let buffer = match fuzz.and_then(|f| Some((f.buffer_address?, f.buffer_max?, f.buffer_length))) {
+            Some((address, max, length)) if mode_name == Some("buffer") => {
+                let rams: &Vec<SavedRam> = &rams;
+                let inside = |a: u32, n: usize| {
+                    rams.iter().any(|r| {
+                        a >= r.base && u64::from(a - r.base) + n as u64 <= r.bytes.len() as u64
+                    })
+                };
+                if !inside(address, max) || length.is_some_and(|l| !inside(l, 4)) {
+                    unsafe { uc_close(uc) };
+                    return Err(format!("fuzz.buffer at {address:#x} is not inside saved RAM"));
+                }
+                Some(BufferFeed { address, max, length })
+            }
+            _ => None,
         };
         boot_cpu(uc, config, vector_base)?;
         let vtor = vector_base & 0xFFFF_FF80;
@@ -995,6 +1065,7 @@ impl Campaign {
             bus_max,
             bus_fallback,
             bus_address,
+            buffer,
             exec_max,
             exec_timeout_ms,
             exec_idle,
@@ -1751,18 +1822,18 @@ impl Campaign {
                 ));
             }
         }
-        if let Some(index) = self.bus {
-            let input = if self.bus_max > 0 && input.len() > self.bus_max {
-                &input[..self.bus_max]
-            } else {
-                input
-            };
-            if !self
-                .eng
-                .arm_bus_feed(index, input, self.bus_fallback, self.bus_address)
-            {
-                return Err("bus feed rejected the seed".to_string());
-            }
+        if let Some(feed) = self.fuzz_bus() {
+            feed.arm(&mut self.eng, input)?;
+        }
+        if let Some(feed) = self.buffer {
+            let (uc, eng) = (self.uc, &mut self.eng);
+            feed.write(input, |addr, bytes| {
+                let ok = write_mem(uc, addr, bytes).is_ok();
+                if ok && !bytes.is_empty() {
+                    eng.mark_dirty(addr, bytes.len() as u32);
+                }
+                ok
+            })?;
         }
         let idle = self.exec_idle;
         let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle, true)?;
@@ -1869,18 +1940,18 @@ impl Campaign {
                 ));
             }
         }
-        if let Some(index) = self.bus {
-            let input = if self.bus_max > 0 && input.len() > self.bus_max {
-                &input[..self.bus_max]
-            } else {
-                input
-            };
-            if !self
-                .eng
-                .arm_bus_feed(index, input, self.bus_fallback, self.bus_address)
-            {
-                return Err("bus feed rejected the seed".to_string());
-            }
+        if let Some(feed) = self.fuzz_bus() {
+            feed.arm(&mut self.eng, input)?;
+        }
+        if let Some(feed) = self.buffer {
+            let (uc, eng) = (self.uc, &mut self.eng);
+            feed.write(input, |addr, bytes| {
+                let ok = write_mem(uc, addr, bytes).is_ok();
+                if ok && !bytes.is_empty() {
+                    eng.mark_dirty(addr, bytes.len() as u32);
+                }
+                ok
+            })?;
         }
         let idle = self.exec_idle;
         let stop = self.execute(self.exec_max, self.exec_timeout_ms, idle, true)?;
@@ -1970,6 +2041,33 @@ impl Campaign {
     /// UART selected for fuzz input, including a USB CDC fallback.
     pub fn fuzz_uart(&self) -> Option<u32> {
         self.uart
+    }
+
+    /// SPI or I2C device selected for fuzz input.
+    pub fn fuzz_bus(&self) -> Option<BusFeed> {
+        self.bus.map(|index| BusFeed {
+            index,
+            max: self.bus_max,
+            fallback: self.bus_fallback,
+            address: self.bus_address,
+        })
+    }
+
+    /// Execute with no input delivered, for a fixed span of instructions.
+    /// Used to learn whether an outcome happens without any input.
+    pub fn exec_without_input(&mut self, max_instructions: u64) -> Result<SeedReport, String> {
+        let saved = (self.exec_max, self.exec_idle, self.usb_newline);
+        self.exec_max = max_instructions.max(1);
+        self.exec_idle = None;
+        self.usb_newline = false;
+        let res = self.exec_from_current_state(&[]);
+        (self.exec_max, self.exec_idle, self.usb_newline) = saved;
+        res
+    }
+
+    /// RAM window selected for fuzz input.
+    pub fn fuzz_buffer(&self) -> Option<BufferFeed> {
+        self.buffer
     }
 
     pub fn fuzz_usb(&self) -> Option<usize> {
