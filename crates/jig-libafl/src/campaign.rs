@@ -2430,6 +2430,14 @@ impl Campaign {
                 start_pc = u64::from(pc & !1) | 1;
                 continue;
             }
+            // With continuous blocks a block is charged whole at entry. When
+            // the core stops inside it (an instruction cap, a flash page that
+            // has to be opened, a remap), the instructions from the stop PC on
+            // have not run yet. Hand them back now, so every check below sees
+            // the instructions that really retired, and the next start resumes
+            // them without charging them twice.
+            let pc_after = read_reg(self.uc, unicorn_ffi::UC_ARM_REG_PC)? as u32;
+            self.eng.suspend_block(pc_after);
             let mut limit_hit = false;
             // If we stopped mid-limit-slice solely to open a flash page for
             // unlocked programming, keep `limit_until` and `limit_running`
