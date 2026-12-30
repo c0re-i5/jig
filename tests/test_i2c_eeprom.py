@@ -44,6 +44,42 @@ class Bus:
         assert self.rd(SR1) & RXNE
         return self.rd(DR)
 
+    def read(self, addr8: int, count: int) -> bytes:
+        """START, a read address, and ``count`` bytes the way STM32F4 HAL
+        receives them: ACK/POS set before ADDR clears, ACK cleared so the last
+        byte is NACKed, and STOP before the final DR reads."""
+        pos = 1 << 11
+        cr1 = self.rd(CR1)
+        self.wr(CR1, cr1 | ACK if count > 1 else cr1 & ~ACK)
+        if count == 2:
+            self.wr(CR1, self.rd(CR1) | pos)
+        self.wr(CR1, self.rd(CR1) | START)
+        assert self.rd(SR1) & SB
+        self.wr(DR, addr8)
+        assert self.rd(SR1) & ADDR
+        self.rd(SR2)
+        out = bytearray()
+        if count == 1:
+            self.stop()
+            out.append(self.get())
+        elif count == 2:
+            self.wr(CR1, self.rd(CR1) & ~ACK)
+            assert self.rd(SR1) & BTF
+            self.stop()
+            out += bytes([self.rd(DR), self.rd(DR)])
+            self.wr(CR1, self.rd(CR1) & ~pos)
+        else:
+            while count - len(out) > 3:
+                out.append(self.get())
+            assert self.rd(SR1) & BTF
+            self.wr(CR1, self.rd(CR1) & ~ACK)
+            out.append(self.rd(DR))
+            assert self.rd(SR1) & BTF
+            self.stop()
+            out += bytes([self.rd(DR), self.rd(DR)])
+        assert not self.rd(SR1) & RXNE, "no byte past the last one"
+        return bytes(out)
+
     def stop(self) -> None:
         self.wr(CR1, self.rd(CR1) | STOP)
 
@@ -84,10 +120,7 @@ def _read(bus: Bus, address: int, count: int, *, width: int = 2, dev: int = 0x50
     if width == 2:
         bus.put(address >> 8)
     bus.put(address & 0xFF)
-    bus.start((dev << 1) | 1)  # repeated START
-    out = bytes(bus.get() for _ in range(count))
-    bus.stop()
-    return out
+    return bus.read((dev << 1) | 1, count)  # repeated START
 
 
 # --- device on its own ------------------------------------------------------------
@@ -227,9 +260,7 @@ def test_current_address_read_continues_from_the_pointer():
     bus, _dev = _bus(size_bytes=4096, address_bytes=2)
     _write(bus, 0x0010, bytes([1, 2, 3, 4]))
     assert _read(bus, 0x0010, 2) == bytes([1, 2])
-    bus.start(0xA1)  # current address read: no word address
-    assert bytes(bus.get() for _ in range(2)) == bytes([3, 4])
-    bus.stop()
+    assert bus.read(0xA1, 2) == bytes([3, 4])  # current address read: no word address
 
 
 def test_master_tx_sets_btf_after_dr_write_then_stop_allows_a_read():

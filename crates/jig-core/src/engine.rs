@@ -15122,6 +15122,37 @@ mod tests {
     }
 
     #[test]
+    fn i2c_master_rx_ack_set_just_after_addr_clears_still_receives_more_bytes() {
+        // Bare-metal reads often set ACK after clearing ADDR. The hardware
+        // samples ACK at the end of the first byte, so that byte is ACKed.
+        let base = 0x2000u32;
+        let mut eng = bus_engine();
+        i2c_begin_master_read(&mut eng, base);
+        assert!(matches!(eng.on_mmio_write(base, 4, I2C_PE), Effect::Done));
+        i2c_clear_addr(&mut eng, base);
+        let snap = eng.capture_buses();
+        assert!(matches!(eng.on_mmio_write(base, 4, I2C_PE | I2C_ACK), Effect::Done));
+        let sr1 = eng.on_mmio_read(base + 0x14, 4).unwrap();
+        assert_ne!(sr1 & I2C_RXNE, 0);
+        assert_ne!(sr1 & I2C_BTF, 0, "the ACKed first byte lets a second one in");
+        assert_eq!(eng.on_mmio_read(base + 0x10, 4), Some(0xFF));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_RXNE, 0, "more bytes follow");
+
+        // The undecided first byte survives a snapshot.
+        assert!(eng.restore_buses(&snap));
+        assert!(matches!(eng.on_mmio_write(base, 4, I2C_PE | I2C_ACK), Effect::Done));
+        assert_ne!(eng.on_mmio_read(base + 0x14, 4).unwrap() & I2C_BTF, 0, "restore keeps the pending decision");
+        let state = match eng.capture_buses().iter().find_map(|snap| match snap {
+            BusSnap::I2c { state, .. } => Some(state.rx_full),
+            _ => None,
+        }) {
+            Some(bits) => bits,
+            None => panic!("i2c snap"),
+        };
+        assert_eq!(state & 0b110, 0b010, "decided: shifter full, nothing pending");
+    }
+
+    #[test]
     fn i2c_master_tx_dr_write_sets_btf_then_stop_allows_a_later_read() {
         let mut eng = bus_engine();
         let base = 0x2000u32;

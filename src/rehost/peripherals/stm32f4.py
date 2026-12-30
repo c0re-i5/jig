@@ -1317,7 +1317,7 @@ class I2c(RegFile):
     ``i2c_devices`` (the ``i2c_eeprom`` kind in a board file's ``devices:``)
     puts slaves with a data phase on the bus. The bus has no bit timing: a
     byte written to DR is delivered at once, and a byte the slave sends is
-    waiting in DR as soon as the address phase is done. SR1 reports TXE and
+    waiting in DR as soon as ADDR is cleared. SR1 reports TXE and
     BTF for a transmitter and RXNE and BTF for a receiver, and AF when the
     addressed slave does not acknowledge.
     """
@@ -1345,6 +1345,7 @@ class I2c(RegFile):
     _START = 1 << 8
     _STOP = 1 << 9
     _ACK = 1 << 10
+    _POS = 1 << 11
     # CR2 interrupt enables.
     _ITERREN = 1 << 8
     _ITEVTEN = 1 << 9
@@ -1374,6 +1375,12 @@ class I2c(RegFile):
         self._expect_address = False
         self._rx_byte = 0xFF
         self._rx_full = False
+        # A second received byte waits in the shift register (receiver BTF).
+        self._shift_full = False
+        self._shift_byte = 0xFF
+        # Whether a second byte follows is decided when firmware first looks at
+        # the received byte: ACK set just after ADDR clears still counts.
+        self._shift_pending = False
         # Master-mode state for SR2 (MSL, BUSY, TRA) and the interrupt lines.
         self._master = False
         self._tra = False
@@ -1408,8 +1415,8 @@ class I2c(RegFile):
         value = self.sr1 | self._TXE
         if self._reading and self._rx_full:
             value |= self._RXNE
-        elif self._acked and not self._reading and self._master and not self.sr1 & self._SB:
-            value |= self._BTF  # DR and the shift register are both empty: the byte went out at once
+            if self._shift_full:
+                value |= self._BTF
         return value
 
     def interrupt_lines(self) -> tuple[bool, bool]:
@@ -1477,23 +1484,50 @@ class I2c(RegFile):
         self._reading = read
         self._tra = not read
         self._rx_full = False
+        self._shift_full = False
+        self._shift_pending = False
         self.sr1 &= ~self._BTF
         if acked:
             self.sr1 = (self.sr1 | self._ADDR) & ~self._AF
-            if read and slave is not None:
-                self._rx_byte = slave.peek_byte()
-                self._rx_full = True
         else:
             self.sr1 = (self.sr1 | self._AF) & ~self._ADDR
 
+    def _clock_in(self) -> int:
+        """Clock one byte off the bus: the slave sends it and moves its pointer
+        on. An acknowledged address with no slave model reads as an idle bus."""
+        if self._slave is None:
+            return 0xFF
+        byte = self._slave.peek_byte() & 0xFF
+        self._slave.advance()
+        return byte
+
+    def _rx_start(self) -> None:
+        self._rx_byte = self._clock_in()
+        self._rx_full = True
+        self._shift_full = False
+        self._shift_pending = True
+
+    def _decide_shift(self) -> None:
+        """ACK, or POS with ACK cleared, clocks a second byte into the shifter (BTF)."""
+        self._shift_pending = False
+        if self._reading and self._rx_full and self.cells.get(0x00, 0) & (self._ACK | self._POS):
+            self._shift_full = True
+            self._shift_byte = self._clock_in()
+
     def transform_read(self, offset: int, stored: int) -> int:
+        if offset in (0x10, 0x14) and self._shift_pending:
+            self._decide_shift()
         if offset == 0x14:
             self._sr1_read = True
             return self._sr1_view()
         if offset == 0x18:
             if self._sr1_read:
+                armed = bool(self.sr1 & self._ADDR)
                 self.sr1 &= ~self._ADDR  # reading SR2 clears ADDR
                 self._sr1_read = False
+                # Reception starts once ADDR is cleared, with ACK/POS programmed.
+                if armed and self._reading and self._master:
+                    self._rx_start()
             value = 0
             if self._master:
                 value |= self._MSL | self._BUSY
@@ -1503,11 +1537,17 @@ class I2c(RegFile):
         if offset == 0x10:
             if self._reading and self._rx_full:
                 value = self._rx_byte
-                if self._slave is not None:
-                    self._slave.advance()  # the master took the byte: move the pointer on
-                    self._rx_byte = self._slave.peek_byte()
+                if self._shift_full:
+                    # The shifter byte moves into DR. While the master still
+                    # receives, the next byte is clocked into the shifter; after
+                    # STOP nothing more arrives.
+                    self._rx_byte = self._shift_byte
+                    if self._master:
+                        self._shift_byte = self._clock_in()
+                    else:
+                        self._shift_full = False
                 else:
-                    self._rx_full = False  # the STOP ended the transfer: nothing more arrives
+                    self._rx_full = False
                 return value
             return 0xFF
         return stored
@@ -1530,9 +1570,11 @@ class I2c(RegFile):
             byte = new & 0xFF
             if self._expect_address or (self.sr1 & self._SB):
                 self._address(byte)
-            elif self._slave is not None and not self._reading:
-                self._slave.write_byte(byte)
-            if self._acked and self._master and self._tra and not self._reading:
+            elif self._acked and self._master and self._tra and not self._reading:
+                if self._slave is not None:
+                    self._slave.write_byte(byte)
+                # The data byte leaves at once, so DR and the shifter are both
+                # empty. The address byte does not set BTF (RM0090 EV8_1).
                 self.sr1 |= self._BTF
             return byte
         if offset == 0x14:
@@ -1551,10 +1593,13 @@ class I2c(RegFile):
         if self.devices:
             state["devices"] = [device.snapshot_state() for device in self.devices]
             state["slave"] = next((i for i, d in enumerate(self.devices) if d is self._slave), None)
-            state["reading"] = self._reading
-            state["expect_address"] = self._expect_address
-            state["rx_byte"] = self._rx_byte
-            state["rx_full"] = self._rx_full
+        state["reading"] = self._reading
+        state["expect_address"] = self._expect_address
+        state["rx_byte"] = self._rx_byte
+        state["rx_full"] = self._rx_full
+        state["shift_full"] = self._shift_full
+        state["shift_byte"] = self._shift_byte
+        state["shift_pending"] = self._shift_pending
         return state
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -1574,6 +1619,9 @@ class I2c(RegFile):
         self._expect_address = bool(state.get("expect_address", False))
         self._rx_byte = int(state.get("rx_byte", 0xFF)) & 0xFF
         self._rx_full = bool(state.get("rx_full", False))
+        self._shift_full = bool(state.get("shift_full", False))
+        self._shift_byte = int(state.get("shift_byte", 0xFF)) & 0xFF
+        self._shift_pending = bool(state.get("shift_pending", False))
 
 
 @register("stm32_adc")
